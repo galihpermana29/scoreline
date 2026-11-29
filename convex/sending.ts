@@ -102,7 +102,7 @@ export const ingest = internalMutation({
 });
 
 /**
- * Brevo's verdict. `sent` and `rejected` are the only outcomes this records:
+ * The mail provider's verdict. `sent` and `rejected` are the only outcomes this records:
  * a lost answer ("unknown") leaves the row `sending` forever, because the
  * mail may have gone out and a lost mail is preferred over a duplicate.
  */

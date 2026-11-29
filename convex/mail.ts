@@ -1,6 +1,6 @@
 import { alertTitle, type AlertRow } from "../shared/alerts";
 import { matchPath } from "../shared/route";
-import type { Mail } from "./brevo";
+import type { Mail } from "./resend";
 
 const escapeHtml = (value: string): string =>
   value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");

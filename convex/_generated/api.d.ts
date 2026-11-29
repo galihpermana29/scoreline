@@ -10,13 +10,13 @@
 
 import type * as alerts from "../alerts.js";
 import type * as auth from "../auth.js";
-import type * as brevo from "../brevo.js";
 import type * as crons from "../crons.js";
 import type * as feed from "../feed.js";
 import type * as feedState from "../feedState.js";
 import type * as http from "../http.js";
 import type * as mail from "../mail.js";
 import type * as pairing from "../pairing.js";
+import type * as resend from "../resend.js";
 import type * as sending from "../sending.js";
 import type * as signing from "../signing.js";
 import type * as source from "../source.js";
@@ -31,13 +31,13 @@ import type {
 declare const fullApi: ApiFromModules<{
   alerts: typeof alerts;
   auth: typeof auth;
-  brevo: typeof brevo;
   crons: typeof crons;
   feed: typeof feed;
   feedState: typeof feedState;
   http: typeof http;
   mail: typeof mail;
   pairing: typeof pairing;
+  resend: typeof resend;
   sending: typeof sending;
   signing: typeof signing;
   source: typeof source;

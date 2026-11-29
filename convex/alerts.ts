@@ -9,7 +9,7 @@ import {
   type AlertSport,
 } from "../shared/alerts";
 import type { Doc, Id } from "./_generated/dataModel";
-import { internalMutation, internalQuery, mutation, query, type MutationCtx } from "./_generated/server";
+import { internalMutation, mutation, query, type MutationCtx, type QueryCtx } from "./_generated/server";
 
 const clubIds: ReadonlySet<string> = new Set(CLUBS.map((club) => club.id));
 const sportIds: ReadonlySet<string> = new Set(ALERT_SPORTS.map((sport) => sport.id));
@@ -42,6 +42,8 @@ export const mine = query({
  * Saves the picker. A choice that was already on keeps its `enabledAt`, a new
  * one is stamped now - the send rules compare a match's first appearance in
  * the stream list against it, so re-saving never makes an old choice "new".
+ * A new choice can bring fixtures the schedule cache has never seen, so the
+ * cache's freshness is cleared: the next tick refreshes instead of skipping.
  */
 export const save = mutation({
   args: { clubs: v.array(v.string()), sports: v.array(v.string()) },
@@ -58,6 +60,7 @@ export const save = mutation({
       .map((sport) => ({ sport, enabledAt: existing?.sports.find((entry) => entry.sport === sport)?.enabledAt ?? now }));
     if (existing === null) await ctx.db.insert("alertChoices", { userId, clubs, sports, prompted: true });
     else await ctx.db.patch(existing._id, { clubs, sports, prompted: true });
+    await invalidateSchedule(ctx);
   },
 });
 
@@ -80,23 +83,27 @@ export const clearAll = internalMutation({
     const existing = await byUser(ctx, userId);
     if (existing === null) await ctx.db.insert("alertChoices", { userId, clubs: [], sports: [], prompted: true });
     else await ctx.db.patch(existing._id, { clubs: [], sports: [], prompted: true });
+    await invalidateSchedule(ctx);
   },
 });
 
-/** The feed sports the cron has to fetch this minute: only what somebody chose. */
-export const demand = internalQuery({
-  args: {},
-  handler: async (ctx) => {
-    const sportTypes = new Set<number>();
-    for (const row of await ctx.db.query("alertChoices").collect()) {
-      if (row.clubs.length > 0) sportTypes.add(FOOTBALL_SPORT_ID);
-      for (const { sport } of row.sports) {
-        if (sport === "badminton") sportTypes.add(BADMINTON_SPORT_ID);
-        else sportTypes.add(MOTORSPORT_SPORT_ID);
-      }
+/** The demand change can retire fixtures from the schedule, so its freshness cannot be trusted anymore. */
+const invalidateSchedule = async (ctx: MutationCtx): Promise<void> => {
+  const state = await ctx.db.query("feedState").first();
+  if (state !== null) await ctx.db.patch(state._id, { scheduleAt: 0 });
+};
+
+/** The feed sports somebody chose: the sports a full pass has to fetch. */
+export const demandedSportTypes = async (ctx: Pick<QueryCtx, "db">): Promise<number[]> => {
+  const sportTypes = new Set<number>();
+  for (const row of await ctx.db.query("alertChoices").collect()) {
+    if (row.clubs.length > 0) sportTypes.add(FOOTBALL_SPORT_ID);
+    for (const { sport } of row.sports) {
+      if (sport === "badminton") sportTypes.add(BADMINTON_SPORT_ID);
+      else sportTypes.add(MOTORSPORT_SPORT_ID);
     }
-    return [...sportTypes].sort((a, b) => a - b);
-  },
-});
+  }
+  return [...sportTypes].sort((a, b) => a - b);
+};
 
 export type AlertChoicesDoc = Doc<"alertChoices">;

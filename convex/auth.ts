@@ -2,7 +2,7 @@ import { ConvexCredentials } from "@convex-dev/auth/providers/ConvexCredentials"
 import { Email } from "@convex-dev/auth/providers/Email";
 import { convexAuth } from "@convex-dev/auth/server";
 import { internal } from "./_generated/api";
-import { sendMail } from "./brevo";
+import { sendMail } from "./resend";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const CODE_TTL_SECONDS = 10 * 60;
