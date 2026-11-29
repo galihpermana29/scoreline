@@ -1,11 +1,16 @@
 /**
- * The one place that talks to Brevo. The outcome keeps the two failure kinds
+ * The one place that talks to Resend. The outcome keeps the two failure kinds
  * apart on purpose (docs/match-alerts.md, "Never twice"): `rejected` means
- * Brevo answered with an error, so it definitely did not send; `unknown`
+ * Resend answered with an error, so it definitely did not send; `unknown`
  * means no answer, so the mail may have gone out and must never be retried.
+ *
+ * Migrated from Brevo 2026-11-26: Brevo never delivered a single mail in
+ * production (73 of 73 ledger sends failed - every one rejected, three
+ * attempts each; AGENTS.md dated facts), and the account gates its API by an
+ * Authorised-IPs allow-list that Convex's dynamic egress can never satisfy.
  */
 
-const BREVO_URL = "https://api.brevo.com/v3/smtp/email";
+const RESEND_URL = "https://api.resend.com/emails";
 const SEND_TIMEOUT_MS = 15_000;
 
 export type MailOutcome =
@@ -28,25 +33,25 @@ export const sendMail = async (mail: Mail): Promise<MailOutcome> => {
   if (!from) return { kind: "rejected", status: 0, body: "MAIL_FROM is not set." };
 
   // Dev deployments only: print the mail instead of sending it, so the
-  // sign-in code can be read from the Convex logs without a Brevo key.
+  // sign-in code can be read from the Convex logs without a Resend key.
   if (process.env.MAIL_DRY_RUN === "1") {
     console.log(`[mail dry run] to=${mail.to} subject=${JSON.stringify(mail.subject)}\n${mail.text}`);
     return { kind: "sent" };
   }
 
-  const apiKey = process.env.BREVO_API_KEY;
-  if (!apiKey) return { kind: "rejected", status: 0, body: "BREVO_API_KEY is not set." };
+  const apiKey = process.env.RESEND_API_KEY;
+  if (!apiKey) return { kind: "rejected", status: 0, body: "RESEND_API_KEY is not set." };
 
   try {
-    const response = await fetch(BREVO_URL, {
+    const response = await fetch(RESEND_URL, {
       method: "POST",
-      headers: { "api-key": apiKey, "content-type": "application/json", accept: "application/json" },
+      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json", accept: "application/json" },
       body: JSON.stringify({
-        sender: { name: SENDER_NAME, email: from },
-        to: [{ email: mail.to }],
+        from: `${SENDER_NAME} <${from}>`,
+        to: [mail.to],
         subject: mail.subject,
-        htmlContent: mail.html,
-        textContent: mail.text,
+        html: mail.html,
+        text: mail.text,
         ...(mail.headers ? { headers: mail.headers } : {}),
       }),
       signal: AbortSignal.timeout(SEND_TIMEOUT_MS),

@@ -30,7 +30,7 @@ Signing in on a watch URL keeps the visitor on that screen.
 ### One modal for login and signup
 
 Signup and sign-in are the same step, so the modal has no tabs.
-The visitor enters an email, Convex Auth emails a 6-digit code through Brevo, and they type it back.
+The visitor enters an email, Convex Auth emails a 6-digit code through Resend, and they type it back.
 The first success creates the account; every later success opens the same account.
 A code expires after 10 minutes.
 
@@ -137,22 +137,22 @@ The ledger holds one row per viewer per match, and only one cron tick can create
 
 1. A mutation inserts the row as `sending`, or moves a `failed` row with fewer than 3 attempts back to `sending`.
    The insert is the claim: a concurrent tick finds the row and stops.
-2. An action calls Brevo.
+2. An action calls Resend.
 3. A 2xx answer marks the row `sent`.
-4. A non-2xx answer means Brevo definitely did not send: the row becomes `failed` and its attempt count goes up.
+4. A non-2xx answer means Resend definitely did not send: the row becomes `failed` and its attempt count goes up.
    A later tick may retry it, but only while every send rule above still holds.
 5. Anything else - the connection dies, the request times out, the action crashes - leaves the row `sending` forever.
    It is never retried, because the mail may have gone out.
    A lost mail is preferred over a duplicate.
 
 A daily job counts rows stuck in `sending` and includes the count in the operator health mail if it is not zero.
-The Brevo helper therefore has to keep the two failure kinds apart: "Brevo answered with an error" and "no answer" are different outcomes, not one thrown error.
+The Resend helper therefore has to keep the two failure kinds apart: "Resend answered with an error" and "no answer" are different outcomes, not one thrown error.
 
 ## The email
 
-Brevo delivers it from `admin@scoreline.sbs`, a domain authenticated in Brevo (verification code, both DKIM records and DMARC are in DNS as of 2026-10-17).
+Resend delivers it from `admin@scoreline.sbs`, a domain authenticated in Resend (its DKIM records must replace the Brevo-era ones in DNS; the Brevo records were never proven - not one mail was ever delivered through Brevo, AGENTS.md dated facts 2026-11-26).
 Sign-in codes come from the same sender.
-`BREVO_API_KEY` lives in the Convex env, because Convex sends, not a Vercel route.
+`RESEND_API_KEY` lives in the Convex env, because Convex sends, not a Vercel route.
 
 Content:
 
@@ -177,6 +177,29 @@ It fetches only what somebody has chosen: `sportType` 1 when any club is chosen,
 Requests are spaced at least 1700ms apart, as the client does, to stay under the Cloudflare burst limit.
 The path and parameters are the client's: `FEED_PATH`, `language=8`, `stream=false`.
 
+### When the cron skips (the idle-skip pre-flight)
+
+Fetching every demanded sport every minute was the account's biggest Convex cost, so the tick opens with one cheap query that can end it there.
+Each full pass records the subscribed fixtures it saw in a `schedule` cache (match id, sport, listed kick-off), and the cache stays fresh for 30 minutes.
+The minute is skipped when the cache is fresh and no cached fixture sits inside a fetch window, which opens 30 minutes before a listed kick-off and closes 3 hours after it.
+A skipped minute does no fetching and no writes: while nothing subscribed is near kick-off, the cron's cost is one query instead of a multi-sport feed pull (the football feed alone was ~280 MB per day at the old always-fetch cadence).
+
+The cadence rules:
+
+- While idle, a full pass still runs whenever the cache goes stale, at most once per 30 minutes, which is how fixtures appearing in the feed later get discovered.
+  The feed lists fixtures at least an hour before kick-off, so discovery always beats the window opening.
+- A pass marks the cache fresh only when every demanded sport answered, because a missing sport's rows would be stale.
+  A sport that keeps failing therefore degrades to the old always-fetch behavior, never to skipping.
+- Saving or clearing choices invalidates the cache immediately, so a new club alert refreshes the schedule on the very next tick.
+- Rows with a null kick-off (open-ended session feeds) always count as in-window until a pass drops them.
+
+The trade-offs, both accepted deliberately:
+
+- Alert latency at kick-off is unchanged while a window is open (one-minute fetches as before).
+  The only delayed case is a match whose stream appears more than 3 hours after its listed kick-off while no other window is open: it is then caught by the half-hourly refresh instead of within a minute.
+- The health alarm counts failed passes, not failed minutes.
+  During an outage it still fires within minutes while a window is open, and within a few hours while idle (no alert can be lost while idle - nothing subscribed is near kick-off by definition).
+
 The stream list is data field 2 of the same response the app already fetches (`PBMatchLiveResp`, root field 10, beside the match rows at field 1 and odds at field 3).
 Each entry is `{2: 1, 5: 1, 50: matchId}`, one per channel.
 `stream=true` changes nothing in the response; the list ships either way.
@@ -199,7 +222,8 @@ The working host order is cached in a Convex table instead of `localStorage`, an
 
 ### The health alarm
 
-After 10 consecutive ticks in which every requested sport failed for real (499s do not count), Convex mails `OPERATOR_EMAIL` once.
+After 10 consecutive passes in which every requested sport failed for real (499s do not count), Convex mails `OPERATOR_EMAIL` once.
+Skipped minutes do not count as failures - only passes that actually fetched can fail (see "When the cron skips" for what that means for the alarm's timing).
 When the feed answers again, it mails once more to say so.
 
 Once a day the cron also reads the league standings (`/api/league/team/standing/list?leagueId=…&seasonId=…&language=8&sportType=1`, season ids from `/api/league/season/list?leagueId=…`) and checks that every club's team id is still in its league's table.
@@ -225,7 +249,7 @@ Tables:
 - **Ledger**: user, match, watch path, status (`sending`, `sent`, `failed`), attempts, claimed time.
 - **Feed state**: the discovered host order, the consecutive-failure count, and whether the alarm is raised.
 
-Convex env: `BREVO_API_KEY`, `MAIL_FROM` (`admin@scoreline.sbs`), `APP_ORIGIN` (`https://scoreline.sbs`), `SCORELINE_ENTRY_HOSTS`, `SCORELINE_API_HOSTS`, `OPERATOR_EMAIL`, `UNSUBSCRIBE_SECRET`, plus Convex Auth's own keys.
+Convex env: `RESEND_API_KEY`, `MAIL_FROM` (`admin@scoreline.sbs`), `APP_ORIGIN` (`https://scoreline.sbs`), `SCORELINE_ENTRY_HOSTS`, `SCORELINE_API_HOSTS`, `OPERATOR_EMAIL`, `UNSUBSCRIBE_SECRET`, plus Convex Auth's own keys.
 Vercel env adds `VITE_CONVEX_URL`.
 
 ## UI and performance
@@ -252,9 +276,9 @@ The watch screen is the performance priority:
 ## Build order
 
 1. Shared pieces: the pure feed module (raw rows plus stream list) adopted by the app, and the club constant with team ids. Then a throwaway Convex action that fetches and parses the feed, proving reachability.
-2. Access: Convex Auth with the Brevo email code and session durations, the gate modal with its per-screen layouts, the embed held back behind it, and QR pairing with the `/link` route.
+2. Access: Convex Auth with the Resend email code and session durations, the gate modal with its per-screen layouts, the embed held back behind it, and QR pairing with the `/link` route.
 3. Choices: the alert-choices table, the bell, the picker, and the first-sign-in prompt.
-4. Alerts: the cron (discovery, spaced fetches, 499 handling, the streams table), the send rules, the ledger, the Brevo send with its two failure kinds, the email template, the unsubscribe endpoint, the health alarm, and the daily standings check.
+4. Alerts: the cron (discovery, spaced fetches, 499 handling, the streams table), the send rules, the ledger, the Resend send with its two failure kinds, the email template, the unsubscribe endpoint, the health alarm, and the daily standings check.
 
 `npm run typecheck` is the gate; there is no test suite.
 Each step ends with live verification in the browser, phone and TV included for the access step.

@@ -48,11 +48,22 @@ export default defineSchema({
     .index("by_user_match", ["userId", "matchId"])
     .index("by_status", ["status", "claimedAt"]),
 
-  /** A single row: the discovered feed host order and the health-alarm state. */
+  /** A single row: the discovered feed host order, the health-alarm state, and the schedule cache's freshness. */
   feedState: defineTable({
     hosts: v.array(v.string()),
     hostsAt: v.number(),
     failureStreak: v.number(),
     alarmRaised: v.boolean(),
+    /** When the schedule cache was last refreshed by a pass where every demanded sport answered; missing/stale forces a full pass. */
+    scheduleAt: v.optional(v.number()),
   }),
+
+  /** The subscribed fixtures one full pass saw in the feed: the tick's idle-skip cache (see feed.ts). */
+  schedule: defineTable({
+    sportId: v.number(),
+    matchId: v.number(),
+    /** The feed's listed kick-off, or null for open-ended rows, which always count as in-window. */
+    kickoffMs: v.union(v.null(), v.number()),
+  })
+    .index("by_sport", ["sportId"]),
 });

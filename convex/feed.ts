@@ -4,7 +4,7 @@ import { parseProto } from "../shared/protobuf";
 import { internal } from "./_generated/api";
 import type { ActionCtx } from "./_generated/server";
 import { internalAction } from "./_generated/server";
-import { sendMail } from "./brevo";
+import { sendMail } from "./resend";
 import { HOSTS_TTL_MS } from "./feedState";
 import type { SendJob } from "./sending";
 import { alertMail, operatorMail, unsubscribeUrl } from "./mail";
@@ -42,9 +42,9 @@ const operatorSend = async (subject: string, lines: readonly string[]): Promise<
 
 /**
  * Mails the claimed jobs, one mail per viewer: matches that started
- * streaming in the same tick share a message. Brevo's verdict is recorded on
- * every ledger row of that mail; a lost answer leaves them all `sending` and
- * they are never retried.
+ * streaming in the same tick share a message. The provider's verdict is
+ * recorded on every ledger row of that mail; a lost answer leaves them all
+ * `sending` and they are never retried.
  */
 export const sendJobs = async (ctx: ActionCtx, jobs: readonly SendJob[]): Promise<void> => {
   const appOrigin = process.env.APP_ORIGIN ?? "";
@@ -59,10 +59,10 @@ export const sendJobs = async (ctx: ActionCtx, jobs: readonly SendJob[]): Promis
     const ids = group.map((job) => job.ledgerId);
     if (outcome.kind === "unknown") {
       // The mail may have gone out: leave the rows `sending`, never retry.
-      console.error(`[alerts] no answer from Brevo for ledger ${ids.join(",")}: ${outcome.error}`);
+      console.error(`[alerts] no answer from Resend for ledger ${ids.join(",")}: ${outcome.error}`);
       continue;
     }
-    if (outcome.kind === "rejected") console.error(`[alerts] Brevo rejected ledger ${ids.join(",")}: ${outcome.status} ${outcome.body}`);
+    if (outcome.kind === "rejected") console.error(`[alerts] Resend rejected ledger ${ids.join(",")}: ${outcome.status} ${outcome.body}`);
     for (const ledgerId of ids) {
       await ctx.runMutation(internal.sending.finish, { ledgerId, outcome: outcome.kind === "sent" ? "sent" : "rejected" });
     }
@@ -70,20 +70,32 @@ export const sendJobs = async (ctx: ActionCtx, jobs: readonly SendJob[]): Promis
 };
 
 /**
- * The every-minute cron. Fetches only the sports somebody chose, spaced
- * apart for Cloudflare, records each match's first stream appearance, applies
- * the send rules and mails the claimed jobs.
+ * The every-minute cron, with an idle-skip pre-flight. A fresh schedule cache
+ * (the subscribed fixtures the last full pass saw, SCHEDULE_TTL_MS old at
+ * most) and no fixture inside a fetch window (kick-off minus half an hour to
+ * kick-off plus three hours) lets the minute pass with one query and no
+ * fetches - the football feed alone was the account's biggest cost when it
+ * was pulled 1440 times a day. Otherwise the pass runs in full: it fetches
+ * only the sports somebody chose, spaced apart for Cloudflare, records each
+ * match's first stream appearance, applies the send rules, mails the claimed
+ * jobs, and refreshes the schedule cache from every subscribed row it saw
+ * (streaming or not). A subscribed match that starts streaming outside every
+ * window - a stream up more than three hours after its listed kick-off - is
+ * then caught by the half-hourly refresh instead of within a minute, and its
+ * mail is late by that much; no other alert is delayed.
  */
 export const tick = internalAction({
   args: {},
   handler: async (ctx) => {
-    const sportTypes = await ctx.runQuery(internal.alerts.demand, {});
-    if (sportTypes.length === 0) return;
+    const { sportTypes, skip } = await ctx.runQuery(internal.feedState.plan, {});
+    if (skip) return;
 
     let hosts = await resolveHosts(ctx);
     let anyAnswered = false;
     // Claimed across every sport of this tick, so a viewer whose football and badminton picks start together get one mail.
     const claimed: SendJob[] = [];
+    // The schedule cache refresh: every subscribed row of every fetched sport, streaming or not.
+    const scheduleSports: { sportId: number; rows: { matchId: number; kickoffMs: number | null }[] }[] = [];
 
     for (const [index, sportType] of sportTypes.entries()) {
       if (index > 0) await sleep(REQUEST_SPACING_MS);
@@ -98,18 +110,29 @@ export const tick = internalAction({
         hosts = [result.host, ...hosts.filter((host) => host !== result.host)];
         await ctx.runMutation(internal.feedState.setHosts, { hosts });
       }
-      if (result.kind === "empty") continue;
+      if (result.kind === "empty") {
+        // An empty answer still refreshes that sport's schedule: it has no subscribed fixture right now.
+        scheduleSports.push({ sportId: sportType, rows: [] });
+        continue;
+      }
 
       const streaming = new Set(result.feed.streamIds);
+      const subscribedRows: AlertRow[] = [];
       const rows: AlertRow[] = result.feed.rows.filter((row) => {
-        if (!streaming.has(row.matchId)) return false;
         const hit = matchingChoices(row);
         const eligible = hit.clubs.length > 0 || hit.sports.length > 0;
+        if (!eligible) return false;
+        subscribedRows.push(row);
+        if (!streaming.has(row.matchId)) return false;
         // Pin the series' competition ids from the first race weekend, then drop the name rule.
-        if (eligible && (hit.sports.includes("f1") || hit.sports.includes("motogp"))) {
+        if (hit.sports.includes("f1") || hit.sports.includes("motogp")) {
           console.log(`[feed] motorsport match ${row.matchId} competition=${row.competition?.id} name=${row.competition?.name} title=${row.title}`);
         }
-        return eligible;
+        return true;
+      });
+      scheduleSports.push({
+        sportId: sportType,
+        rows: subscribedRows.map((row) => ({ matchId: row.matchId, kickoffMs: row.kickoffMs })),
       });
       if (rows.length === 0) continue;
 
@@ -129,6 +152,13 @@ export const tick = internalAction({
 
       claimed.push(...jobs);
     }
+
+    // Refresh the schedule cache from this pass - but fresh only when every
+    // demanded sport answered, because a missing sport's rows would be stale.
+    await ctx.runMutation(internal.feedState.setSchedule, {
+      sports: scheduleSports,
+      refreshAt: scheduleSports.length === sportTypes.length ? Date.now() : null,
+    });
 
     await sendJobs(ctx, claimed);
 
@@ -195,7 +225,7 @@ export const daily = internalAction({
     const now = Date.now();
     const { stuckSending } = await ctx.runMutation(internal.sending.maintain, { now });
     const problems: string[] = [];
-    if (stuckSending > 0) problems.push(`${stuckSending} alert mail(s) are stuck in "sending": the answer from Brevo was lost, so they were not retried.`);
+    if (stuckSending > 0) problems.push(`${stuckSending} alert mail(s) are stuck in "sending": the mail provider never answered, so they were not retried.`);
 
     const hosts = await resolveHosts(ctx);
     const leagueIds = [...new Set(CLUBS.map((club) => club.leagueId))];
