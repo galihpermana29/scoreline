@@ -120,6 +120,41 @@ export type TimStream = {
   url: string;
 };
 
+/**
+ * The tim iframe's sandbox tokens for THIS visitor's client class, or
+ * undefined when the frame must mount unsandboxed. Their guard's WASM probe
+ * (plum.js/plum.wasm, AGENTS.md dated facts 2026-11-25) injects a hidden
+ * PDF object into every play page and nukes sandboxed frames as "Sandbox
+ * Detected" when the browser cannot boot it - but it SKIPS the probe for
+ * phone, TV and legacy clients, where in-frame PDF handling is unreliable.
+ * In every skipped class a sandboxed frame passes their guard (verified
+ * live 2026-12-02: gate "allowed:skip:android", video playing, zero ad
+ * tabs across repeated clicks) and the sandbox blocks every ad tab their
+ * popunder would otherwise open - the muted-autoplay flow that needs an
+ * unmute tap is what makes those tabs unbearable on a phone. The desktop
+ * classes are probed, so there the frame must stay unsandboxed and the
+ * ad-tab warning notice rides on the mount instead. The classification
+ * mirrors the probe's own skip list exactly; if the operator ever extends
+ * the probe to a skipped class, the sandboxed mount dies visibly (the red
+ * "Sandbox Detected" stub) and the watch screen's "Load with their ads"
+ * affordance remounts the channel unsandboxed.
+ */
+const probeSkippedClient = (() => {
+  const ua = navigator.userAgent;
+  if (/Android|Andr0id/.test(ua)) return true; // phones, and Android TV browsers plus WebView shells
+  if (/iPad|iPhone|iPod/.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)) {
+    return true; // iOS, and iPadOS masquerading as desktop Mac
+  }
+  if (/WebOS|Web0S|webOS/.test(ua)) return true;
+  if (/NetCast/.test(ua)) return true;
+  if (/WhaleTV/.test(ua)) return true;
+  if (/OPR/.test(ua) && /Mobile Safari/.test(ua)) return true; // Opera Mobile
+  if (/Edge\/\d/.test(ua)) return true; // legacy Edge only; Chromium Edge spells it "Edg/"
+  return false;
+})();
+
+export const timSandboxTokens: string | undefined = probeSkippedClient ? "allow-scripts allow-same-origin" : undefined;
+
 /** A watch-screen tim channel: one of an event's streams, with provenance. */
 export type TimChannel = TimStream & {
   /** The tim event's id, for provenance only (event slug's trailing number). */
