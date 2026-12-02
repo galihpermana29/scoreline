@@ -57,22 +57,24 @@ All in `src/screens/StreamScreen.tsx`, additive:
 - Clicking a tim entry **swaps the whole stage** - there is no postMessage contract into tim's player.
  It unmounts the source embed and mounts the tim stream URL in its own iframe.
  Clicking a source entry swaps back: the source embed remounts fresh (same machinery as a mode switch, bumping `embedEpoch`), the clicked server is recorded as a pending choice and delivered via the existing `postStreamSwitch` once the mirror has settled (the `embedSettled` signal the auto-start already waits on).
-- The tim iframe mount rules are hard requirements, re-derived live 2026-11-25 (`docs/tim-ad-popups.md`):
- **no `sandbox` attribute at all** (their guard's WASM probe injects a hidden PDF `<object>` and nukes the page as `SANDBOX DETECTED` when the browser's PDF viewer cannot boot; Chromium's PDF viewer cannot boot inside any sandboxed frame, verified with every allow-token), `allow="autoplay; encrypted-media; picture-in-picture; fullscreen"`, and the default referrer policy (never a no-referrer one - an empty `document.referrer` kills their player).
- The old 2026-10-18 sandboxed mount (and its "Load with their ads" escape hatch) is deleted; no sandbox token set passes the probe.
+- The tim iframe mount rules are hard requirements, re-derived live 2026-12-02 (`docs/tim-ad-popups.md`):
+ the sandbox is **client-class adaptive** (`timSandboxTokens` in `src/api/timstreams.ts`) - `sandbox="allow-scripts allow-same-origin"` on the classes their guard's WASM PDF probe skips (phones, TVs, legacy clients - the sandbox passes there and blocks every ad tab), and **no sandbox attribute at all** on the probed desktop classes (their probe injects a hidden PDF `<object>` and nukes the page as `SANDBOX DETECTED` when the browser's PDF viewer cannot boot, and Chromium's cannot boot inside any sandboxed frame, verified with every allow-token).
+ Either way: `allow="autoplay; encrypted-media; picture-in-picture; fullscreen"`, and the default referrer policy (never a no-referrer one - an empty `document.referrer` kills their player).
  Do not reuse the source iframe element; a separate mount is the whole point.
 - The tim player fills its frame, so none of the page-mode machinery applies to it: no zoom crop, no kick cover, no mask bars, no ads-guard probe.
  Suppress the source load watchdog while the tim frame is on stage (its 15s stall logic would pointlessly remount the hidden source pipeline).
 - State handling: stop, embed-mode switch and retry all drop a mounted tim channel; the auto-best-server logic stays source-only and never fires while a tim channel is mounted; the stream flag reads distinctly (for example label `TS stream`) so the visitor can tell what is on stage.
-- Ad popups (`docs/tim-ad-popups.md`): the sandbox that used to block every ad tab is gone (the operator's PDF probe made it unpassable), so the tim frame mounts unsandboxed and the dismissible ad-tab warning shows on every tim mount - their popunder eats the first trusted click and every re-armed later one.
- Picking another channel or swapping back remounts and re-shows the warning; nothing is persisted.
+- Ad popups (`docs/tim-ad-popups.md`), per mount class:
+ the sandboxed (skipped-class) mounts block every ad tab outright, so they carry the quiet dismissible "Not playing? Load with their ads" affordance instead of a warning - their player cannot be diagnosed across the origin boundary, so the hatch remounting unsandboxed is the recovery if the operator ever extends the probe to a skipped class;
+ the unsandboxed (desktop) mounts carry the dismissible ad-tab warning, because their popunder eats the first trusted click and every re-armed later one.
+ Picking another channel or swapping back remounts at the class default; nothing is persisted.
 - The menu's phone behaviour stays inside the existing toolbar dropdown; no new sections may disturb the phone per-child-inset contract documented for `.watch`.
 
 ## Out of scope
 
 - No home-screen or card-level indicators that a match has tim channels (phase 2).
 - No motorsport/combat matching, no vip streams, no native stream extraction.
-- No ads-guard equivalents for tim; the unsandboxed mount plus the ad-tab warning is the handling (`docs/tim-ad-popups.md`).
+- No ads-guard equivalents for tim; the client-class sandbox (ads blocked on skipped classes) plus the ad-tab warning on desktop is the handling (`docs/tim-ad-popups.md`).
 - No changes to quality measurement, auto-start, or the Convex alert pipeline.
 
 ## Verification

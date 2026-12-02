@@ -12,7 +12,7 @@ import { useEntryOrigin } from "../lib/useEntryOrigin";
 import { pickPlayerUrl } from "../api/player";
 import { pickNoAdMirrorUrl } from "../api/no-ad-mirror";
 import { fetchMatchStreams, postStreamSwitch, type StreamOption } from "../api/streams";
-import { fetchTimEvents, type TimChannel } from "../api/timstreams";
+import { fetchTimEvents, timSandboxTokens, type TimChannel } from "../api/timstreams";
 import { timChannelsFor } from "../domain/timMatch";
 import { bestMeasured, compareQuality, streamQuality } from "../domain/streamQuality";
 import { ServerMenu } from "../components/ServerMenu";
@@ -76,15 +76,14 @@ import { useTvFocusGuard } from "../lib/useTvFocusGuard";
  * can also offer tim-streams channels for the watched match, listed first -
  * matched by sport, kick-off window and team-name score against their
  * curated list. Clicking one swaps the whole stage to that channel's own
- * player in a separate iframe. That frame is unsandboxed by necessity
- * (2026-11-25, docs/tim-ad-popups.md): their guard now boots a WASM probe
- * that injects a hidden PDF object and nukes the page as "Sandbox
- * Detected" when the browser's PDF viewer cannot boot, and Chromium's
- * PDF viewer cannot boot inside any sandboxed frame at all (live-verified
- * with every allow-token) - so no sandbox attribute can pass it, and the
- * ad-tab block the sandbox used to provide is gone. Unsandboxed, their
- * popunder eats the first trusted click and every re-armed later one, so
- * every tim mount carries the dismissible ad-tab warning instead.
+ * player in a separate iframe. That frame's sandbox is client-class adaptive
+ * (2026-12-02, docs/tim-ad-popups.md): their guard's WASM PDF probe nukes
+ * every sandboxed frame on desktop classes (no allow-token passes, the
+ * ad-tab block is impossible there), but it skips phone, TV and legacy
+ * clients - so those classes mount sandboxed with every ad tab blocked,
+ * desktop mounts unsandboxed with the dismissible ad-tab warning, and a
+ * quiet "Load with their ads" affordance on sandboxed classes is the
+ * visible escape hatch if the probe is ever extended to them.
  * Clicking a source server swaps back: the
  * source embed remounts fresh, and the picked server is delivered once
  * the mirror settles. Purely additive - a match with no counterpart shows
@@ -314,21 +313,31 @@ export const StreamScreen = ({
   // menu at the top, and clicking one swaps the whole stage to that
   // channel's own player. No postMessage contract exists into their player,
   // so the tim channel mounts in its own iframe and "switching back" remounts
-  // the source embed fresh. That frame is unsandboxed by necessity
-  // (docs/tim-ad-popups.md, 2026-11-25): their guard's new WASM probe
-  // injects a hidden PDF object and nukes the page when the browser's PDF
-  // viewer cannot boot, and Chromium's PDF viewer cannot boot inside any
-  // sandboxed frame (live-verified with every allow-token), so the sandboxed
-  // ad-tab block shipped 2026-10-18 is dead. A match with no counterpart
-  // renders exactly as before; a failed fetch means "no extra channels",
-  // never an error.
+  // the source embed fresh. The frame's sandbox is client-class adaptive
+  // (`timSandboxTokens`, 2026-12-02): their guard's WASM PDF probe nukes
+  // every sandboxed frame on desktop, but it skips phones, TVs and legacy
+  // clients - so those classes mount sandboxed, their popunder's ad tabs are
+  // blocked outright, and the desktop classes mount unsandboxed with the
+  // ad-tab warning riding on top. A match with no counterpart renders
+  // exactly as before; a failed fetch means "no extra channels", never an
+  // error.
   const [timChannels, setTimChannels] = useState<readonly TimChannel[]>([]);
   // The tim channel currently on stage, when one is.
   const [timChannel, setTimChannel] = useState<TimChannel | null>(null);
-  // The ad-tab warning for the tim mount (AGENTS.md dated facts:
-  // unsandboxed, their popunder eats the first trusted play click and
-  // every re-armed later one). Dismissible, shown on every tim mount.
+  // The ad-tab warning for an unsandboxed tim mount (desktop classes, or a
+  // sandboxed-class channel remounted through the affordance below). Their
+  // popunder eats the first trusted play click and every re-armed later one.
   const [timNoticeOpen, setTimNoticeOpen] = useState(false);
+  // The "their ads" fallback for this mount only, on client classes that
+  // mount sandboxed: true means the channel was remounted unsandboxed after
+  // the sandboxed frame would not play - the insurance if the operator ever
+  // extends their PDF probe to a skipped class. Never persisted, and every
+  // path that changes the stage (another channel, swap back, stop/play,
+  // retry, mode switch) returns to the sandboxed default.
+  const [timFallback, setTimFallback] = useState(false);
+  // While a sandboxed-class mount is on stage, the quiet "not playing?"
+  // affordance that offers the fallback above. Dismissible, per mount.
+  const [timHintOpen, setTimHintOpen] = useState(false);
   // A source-server pick made while a tim channel is on stage. The
   // swap-back remounts the source embed, so the pick is held until the
   // mirror has settled and then delivered over the postMessage switch.
@@ -358,17 +367,37 @@ export const StreamScreen = ({
   }, [playing]);
 
   const timMounted = playing && timChannel !== null;
+  // True when the current mount carries the sandbox (the client class is in
+  // their probe's skip list and the visitor has not used the fallback).
+  const timSandboxed = timSandboxTokens !== undefined && !timFallback;
   const chooseTimChannel = (channel: TimChannel) => {
     // Swapping to or between tim channels is only a frame swap - none of
     // the source machinery (probe, crop, watchdog, ads guard) takes part.
-    // Every mount is unsandboxed (their guard's PDF probe leaves no sandbox
-    // that can pass), so the ad-tab warning is the first thing shown on it.
+    // The sandbox default depends on the client class: sandboxed classes
+    // open with the quiet escape hatch, unsandboxed ones with the ad warning.
     setEmbedReady(false);
     setTimChannel(channel);
+    setTimFallback(false);
+    setTimHintOpen(timSandboxTokens !== undefined);
+    setTimNoticeOpen(timSandboxTokens === undefined);
+  };
+  // The "Load with their ads" affordance (client classes that mount
+  // sandboxed only): their player cannot be diagnosed across the origin
+  // boundary, and the one way a sandboxed-class mount can die - the operator
+  // extending their PDF probe to a skipped class - shows the same red
+  // "Sandbox Detected" stub, indistinguishable from a slow boot. The escape
+  // hatch remounts the same channel unsandboxed, which always plays, at the
+  // cost of their ad tabs returning (the warning notice follows it).
+  const useTimFallback = () => {
+    setEmbedReady(false);
+    setTimFallback(true);
+    setTimHintOpen(false);
     setTimNoticeOpen(true);
   };
   const clearTimChannel = () => {
     setTimChannel(null);
+    setTimFallback(false);
+    setTimHintOpen(false);
     setTimNoticeOpen(false);
   };
 
@@ -1219,25 +1248,30 @@ export const StreamScreen = ({
             <>
               {timMounted && timChannel !== null ? (
                 <iframe
-                  key={`tim-${timChannel.url}`}
+                  key={`tim-${timChannel.url}-${timFallback ? "ads" : "sb"}`}
                   className="player-embed"
                   src={timChannel.url}
-                  // The mount contract, re-derived live 2026-11-25
-                  // (docs/tim-ad-popups.md): their guard now boots a WASM
-                  // probe (plum.js/plum.wasm) that injects a hidden PDF
-                  // object; when the browser's PDF viewer cannot boot, its
-                  // onerror fires window.sandDetect() and the page is nuked
-                  // with the red "Sandbox Detected" stub (reproduced with
-                  // the old tokens). Chromium's built-in PDF viewer cannot
-                  // boot inside any sandboxed frame - verified with
-                  // allow-plugins and then a kitchen-sink of every
-                  // allow-token, all refused - so no sandbox attribute can
-                  // pass the probe. The frame mounts unsandboxed, exactly
-                  // like their own watch page, and the ad-tab warning rides
-                  // on top because unsandboxed their popunder eats the
-                  // first trusted play click and every re-armed later one.
-                  // Keep the default referrer policy: an empty
-                  // document.referrer still kills their player outright.
+                  // The mount contract, re-derived live 2026-12-02
+                  // (docs/tim-ad-popups.md): their guard's WASM probe
+                  // (plum.js/plum.wasm) injects a hidden PDF object and
+                  // nukes sandboxed frames as "Sandbox Detected" when the
+                  // browser cannot boot it - but it SKIPS the probe for
+                  // phone, TV and legacy clients, where in-frame PDF
+                  // handling is unreliable. So the sandbox is client-class
+                  // adaptive (timSandboxTokens in timstreams.ts): those
+                  // classes mount sandboxed, which blocks their popunder's
+                  // ad tabs outright (verified live: gate
+                  // "allowed:skip:android", zero tabs across repeated
+                  // clicks - the unmute tap included), while the probed
+                  // desktop classes mount unsandboxed, exactly like their
+                  // own watch page, and the ad-tab warning rides on top
+                  // because unsandboxed their popunder eats the first
+                  // trusted play click and every re-armed later one. The
+                  // "Load with their ads" affordance remounts unsandboxed
+                  // on sandboxed classes only. Keep the default referrer
+                  // policy either way: an empty document.referrer still
+                  // kills their player outright.
+                  sandbox={timSandboxed ? timSandboxTokens : undefined}
                   allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
                   title={`Live channel ${timChannel.name} from the tim-streams second source, in its own player`}
                   onLoad={() => {
@@ -1341,14 +1375,18 @@ export const StreamScreen = ({
                   {quietNotice}
                 </div>
               ) : null}
-              {/* The second source's stage note, per docs/tim-ad-popups.md.
-                  Their guard's PDF probe (2026-11-25) makes every sandboxed
-                  mount die as "Sandbox Detected" in Chromium, so the tim
-                  frame mounts unsandboxed - and unsandboxed their popunder
-                  eats the first trusted play click and every re-armed later
-                  one (AGENTS.md dated facts). This warning shows on every
-                  tim mount and is dismissible. */}
-              {timMounted && timNoticeOpen ? (
+              {/* The second source's stage notes, per docs/tim-ad-popups.md.
+                  Two mounts, two notes. Unsandboxed (probed desktop classes,
+                  or a sandboxed-class channel remounted through the
+                  affordance): the ad-tab warning, because unsandboxed their
+                  popunder eats the first trusted play click and every
+                  re-armed later one. Sandboxed (their probe skips phones,
+                  TVs and legacy clients, so the sandbox passes and blocks
+                  every ad tab): the quiet escape hatch instead - their
+                  player cannot be diagnosed across the origin boundary, so
+                  a dead sandboxed mount is indistinguishable from a slow
+                  boot, and the hatch remounts unsandboxed. Both dismissible. */}
+              {timMounted && !timSandboxed && timNoticeOpen ? (
                 <div className="player-embed-denied player-tim-notice" role="status" data-tv-row="stage">
                   <span className="player-tim-notice-text">
                     Second-source stream without the ad block: the first play click may open an ad tab. Close it and click play again.
@@ -1356,6 +1394,27 @@ export const StreamScreen = ({
                   <button
                     className="player-tim-notice-close"
                     onClick={() => setTimNoticeOpen(false)}
+                    aria-label="Dismiss note"
+                  >
+                    <Icon name="close" size={12} />
+                  </button>
+                </div>
+              ) : null}
+              {timMounted && timSandboxed && timHintOpen ? (
+                <div className="player-embed-denied player-tim-notice" role="status" data-tv-row="stage">
+                  <span className="player-tim-notice-text">
+                    Second-source stream with their ads blocked. Not playing?
+                  </span>
+                  <button
+                    type="button"
+                    className="player-tim-notice-action"
+                    onClick={useTimFallback}
+                  >
+                    Load with their ads
+                  </button>
+                  <button
+                    className="player-tim-notice-close"
+                    onClick={() => setTimHintOpen(false)}
                     aria-label="Dismiss note"
                   >
                     <Icon name="close" size={12} />

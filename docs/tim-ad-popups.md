@@ -4,9 +4,24 @@ A proposal for an agent with an empty context window, written after a live inves
 Read `AGENTS.md` first, in particular the 2026-10-18 evening tim-streams facts and the night correction that follows them.
 Scope is the tim channel mount on the watch screen (`src/screens/StreamScreen.tsx`), nothing else.
 
-## Update 2026-11-25: the sandbox is dead, the mount is unsandboxed again
+## Update 2026-12-02: the ads are blocked on phones and TVs; desktop keeps them
 
-The sandboxed mount this doc shipped was killed by the operator's next move, and the fix (branch `cursor/tim-plum-unsandbox`) reverts the tim iframe to the unsandboxed mount.
+The complaint that drove this: every click in the tim player opens an ad tab, the muted-autoplay flow needs an unmute click (another ad), and on a phone or TV the experience is unbearable.
+Re-measured live on a current NBA play page (evidence under `.scratch/tim-streams/buffering-2026-11-25/`, `admount-verify.mjs`): desktop unsandboxed, 3 clicks over 36 seconds opened 3 ad tabs and the video never got unmuted.
+
+The fix ships in the finding from 2026-11-25: the guard's WASM PDF probe, which kills every sandboxed frame on desktop, **skips phone, TV and legacy clients** (their `detectClient` classes: android, ios incl. iPadOS-as-Mac, webos, netcast, whaletv, opera mobile, legacy edge - browser PDF handling is too unreliable there to probe).
+So the tim iframe's sandbox is now client-class adaptive (`timSandboxTokens` in `src/api/timstreams.ts`, mirroring the probe's own skip list):
+
+- **Skipped classes (phones, TVs, legacy)**: the frame mounts with `sandbox="allow-scripts allow-same-origin"`, passes their guard (verified live in-app: gate `allowed:skip:android`, video playing), and the sandbox blocks every ad tab outright - verified: 3 in-frame clicks, zero popups, including the unmute tap.
+  A quiet dismissible "Not playing? Load with their ads" affordance sits on these mounts only: their player cannot be diagnosed across the origin boundary, so a dead sandboxed mount (the operator extending the probe to a skipped class) is indistinguishable from a slow boot, and the hatch remounts the channel unsandboxed for that mount.
+- **Probed classes (desktop)**: no sandbox attribute - the PDF probe leaves no sandbox that can pass there (2026-11-25) - and the dismissible ad-tab warning rides on the mount instead, because their popunder eats the first trusted click and every re-armed later one (re-measured: 3 clicks, 3 tabs).
+
+Re-verification after any operator change: drive a current stream URL through `admount-verify.mjs --profile phone` (harness `../tim-harness.html`) and check for `nuked: true` or ad popups; the desktop profile reproduces the old behavior as the control.
+If the operator ever extends the probe to a skipped class, the sandboxed mounts there die as the red "Sandbox Detected" stub and the escape hatch is the recovery until the class list is re-mirrored.
+
+## Update 2026-11-25: the sandbox is dead on desktop, the mount is unsandboxed there
+
+The sandboxed mount this doc shipped was killed by the operator's next move, and the fix (branch `cursor/tim-plum-unsandbox`) reverts the tim iframe to the unsandboxed mount on desktop classes.
 What changed on their side, all re-derived live from a current play page (evidence under `.scratch/tim-streams/sandbox-2026-11-25/`):
 
 - Every play page now ships a new guard, `sandGuard` v2.1 (inline, obfuscated; deobfuscated to `deob-inline-1/deobfuscated.js`).
