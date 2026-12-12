@@ -17,7 +17,7 @@
  */
 
 export type PlayerProbe =
-  | { kind: "reachable"; status: number; finalUrl: string | null }
+  | { kind: "reachable"; status: number; finalUrl: string | null; frameBlocked: boolean }
   | { kind: "refused"; status: number }
   | { kind: "unreachable"; status: number }
   | { kind: "unknown" };
@@ -29,6 +29,12 @@ export type PlayerProbe =
  * page. A missing endpoint (404 - e.g. a static production build) or a
  * failed probe is "unknown", which callers must treat as "no evidence" and
  * fall back to their normal behaviour, never as a failure.
+ *
+ * `frameBlocked` (the framing-lock era, 2026-12-12): the source started
+ * answering 200 with `X-Frame-Options: SAMEORIGIN` + `frame-ancestors
+ * 'self'`, so a "reachable" verdict can still be a frame the browser will
+ * refuse to render. An older middleware that does not report the field is
+ * treated as frameable - absence of evidence, as everywhere else here.
  */
 export const probePlayerUrl = async (url: string): Promise<PlayerProbe> => {
   try {
@@ -42,12 +48,21 @@ export const probePlayerUrl = async (url: string): Promise<PlayerProbe> => {
       // unreachable from this machine as the iframe would find it.
       return response.status === 502 ? { kind: "unreachable", status: 502 } : { kind: "unknown" };
     }
-    const body = (await response.json().catch(() => null)) as Partial<{ status: number; url: string }> | null;
+    const body = (await response.json().catch(() => null)) as Partial<{
+      status: number;
+      url: string;
+      frameBlocked: boolean;
+    }> | null;
     if (body === null || typeof body.status !== "number") {
       return { kind: "unknown" };
     }
     if (body.status >= 200 && body.status < 300) {
-      return { kind: "reachable", status: body.status, finalUrl: typeof body.url === "string" ? body.url : null };
+      return {
+        kind: "reachable",
+        status: body.status,
+        finalUrl: typeof body.url === "string" ? body.url : null,
+        frameBlocked: body.frameBlocked === true,
+      };
     }
     if (body.status === 401 || body.status === 403) return { kind: "refused", status: body.status };
     return { kind: "unreachable", status: body.status };

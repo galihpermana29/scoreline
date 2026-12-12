@@ -30,11 +30,12 @@ const stayedOnOrigin = (finalUrl: string | null, origin: string): boolean => {
 };
 
 /**
- * The first listed origin whose match page answers 2xx without leaving that
- * origin. "unknown" (no prober deployed) embeds the first candidate: absence
- * of evidence is not failure, and the load watchdog still judges the frame.
- * Every candidate refused, redirected away, or unreachable: "unavailable",
- * and the caller mounts the entry page instead.
+ * The first listed origin whose match page answers 2xx, stays on that origin,
+ * and still allows itself to be framed. "unknown" (no prober deployed)
+ * embeds the first candidate: absence of evidence is not failure, and the
+ * load watchdog still judges the frame. Every candidate refused, redirected
+ * away, framing-locked (the 2026-12-12 lock covers every mirror front) or
+ * unreachable: "unavailable", and the caller mounts the entry page instead.
  */
 export const pickNoAdMirrorUrl = async (
   origins: readonly string[],
@@ -44,7 +45,9 @@ export const pickNoAdMirrorUrl = async (
     const url = sourceUrl(routePath, origin);
     const probe = await probePlayerUrl(url);
     if (probe.kind === "unknown") return { kind: "embed", url };
-    if (probe.kind === "reachable" && stayedOnOrigin(probe.finalUrl, origin)) return { kind: "embed", url };
+    if (probe.kind === "reachable" && !probe.frameBlocked && stayedOnOrigin(probe.finalUrl, origin)) {
+      return { kind: "embed", url };
+    }
   }
   return { kind: "unavailable" };
 };
