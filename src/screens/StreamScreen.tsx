@@ -7,9 +7,9 @@ import { MORPH_SPRING, MatchCard, Shelf, StatusBadge, kickoffLabel, type OpenMat
 import { Icon } from "../components/icons";
 import { Crest, Notice } from "../components/ui";
 import { parseMatchRoute, sourceUrl } from "../lib/route";
-import { cachedPlaySiteDomains, isEmbedOriginAllowlisted } from "../api/source-sites";
+import { cachedPlaySiteDomains } from "../api/source-sites";
 import { useEntryOrigin } from "../lib/useEntryOrigin";
-import { pickPlayerUrl } from "../api/player";
+import { gateSpoofOrigin, pickPlayerUrl, playerProxyUrl } from "../api/player";
 import { pickNoAdMirrorUrl } from "../api/no-ad-mirror";
 import { checkPageEmbed, type PageEmbedCheck } from "../api/page-embed";
 import { fetchMatchStreams, postStreamSwitch, type StreamOption } from "../api/streams";
@@ -407,27 +407,25 @@ export const StreamScreen = ({
   // direct player needs the route's language and match id plus the feed's
   // numeric sport id to build mdata; without any of those the page mode is
   // the only constructible option.
-  // The play-site allowlist rides the same params decode as the player
-  // hosts: the source's player page checks the referrer's root domain
-  // against it, and the referer-less hole this gate seemed to have was
-  // REFUTED 2026-12-12 late evening (see the dated fact): their referrer
-  // getter falls back to the parent's origin when document.referrer is
-  // empty (behaviorally proven from a non-allowlisted origin with both
-  // no-referrer and same-origin iframe policies - the 201 stub fired with
-  // the parent origin in the report either way), so the direct-player
-  // toggle only exists where the allowlist says it can work.
+  // The gate spoof's claimed origin (rung 3, built 2026-12-12 night): the
+  // player mode mounts the same-origin proxy (/api/live-player), whose
+  // injected window.URL wrap needs an allowlisted origin to claim. It comes
+  // from the same decodes the rest of the pipeline uses - a quiet mirror
+  // origin when one exists, else an operator domain off the playSiteDomains
+  // list. Player mode exists wherever the route's numeric ids and a
+  // claimable origin are both available; the allowlist no longer gates the
+  // toggle because the proxy settles the gate itself.
   const [playSiteDomains, setPlaySiteDomains] = useState<readonly string[] | null>(() => cachedPlaySiteDomains());
   useEffect(() => {
     setPlaySiteDomains(cachedPlaySiteDomains());
     // playerHosts changes exactly when a fresh decode has been cached.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [playerHosts]);
-  const directPlayerAllowed =
-    playSiteDomains === null || isEmbedOriginAllowlisted(playSiteDomains, window.location.hostname);
+  const spoofOrigin = gateSpoofOrigin(noAdOrigins, playSiteDomains);
 
   const route = parseMatchRoute(href);
-  const canPlayer = route !== null && match.sportId !== undefined && directPlayerAllowed;
-  const [mode, setMode] = useState<"player" | "page">("page");
+  const canPlayer = route !== null && match.sportId !== undefined && spoofOrigin !== null;
+  const [mode, setMode] = useState<"player" | "page">(canPlayer ? "player" : "page");
   const embedMode = canPlayer ? mode : "page";
   const setEmbedMode = (next: "player" | "page") => {
     setMode(next);
@@ -461,10 +459,16 @@ export const StreamScreen = ({
 
   // Direct-player selection: probe each listed host's exact embed URL
   // server-side (see pickPlayerUrl) and mount only the first one that
-  // provably serves the page. Candidate order rotates with the epoch so a
-  // remount does not retry the same dead host first.
+  // provably serves the page. What mounts is the same-origin PROXY URL
+  // wrapping the picked host (playerProxyUrl): the proxy carries the
+  // Referer to the player host and injects the gate spoof, so the edge's
+  // referer moods and the client referer gate are both settled server-side
+  // of the frame. Candidate order rotates with the epoch so a remount does
+  // not retry the same dead host first.
   useEffect(() => {
     if (!playing || embedMode !== "player" || route === null || match.sportId === undefined) return;
+    const claimedOrigin = spoofOrigin;
+    if (claimedOrigin === null) return;
     const key = `${embedEpoch}:${route.lang}:${route.matchId}:${match.sportId}`;
     if (playerPick !== null && playerPick.key === key) return;
     let cancelled = false;
@@ -474,7 +478,7 @@ export const StreamScreen = ({
     void pickPlayerUrl(candidates, source).then((pick) => {
       if (cancelled) return;
       if (pick.kind === "embed") {
-        setPlayerPick({ key, url: pick.url });
+        setPlayerPick({ key, url: playerProxyUrl({ ...source, host: pick.host }, claimedOrigin) });
         return;
       }
       // Every listed host refused the embed or none answered: the direct
@@ -1176,7 +1180,7 @@ export const StreamScreen = ({
       : pageBlocked
       ? { label: "Source locked", tone: "warn" as const, title: "The source's pages refuse to be embedded (framing locked to their own site) - the stage offers their page in a new tab instead" }
       : embedMode === "player"
-        ? { label: "Live player", tone: "live" as const, title: "The source site's bare player page is embedded directly, on the first listed player host that provably serves it" }
+        ? { label: "Live player", tone: "live" as const, title: "The source's bare player page, served through our own proxy with their gate satisfied - on the first listed player host that provably serves it" }
         : { label: "Live page embed", tone: "live" as const, title: "The source site's full match page is embedded, on its currently resolved domain" }
     : { label: "Simulated", tone: "idle" as const, title: "This frame plays no video until you press play - it is a local simulation" };
 
@@ -1198,14 +1202,12 @@ export const StreamScreen = ({
           className={embedMode === "player" ? "player-embed-mode-on" : undefined}
           onClick={() => setEmbedMode("player")}
           disabled={!canPlayer}
-          hidden={!directPlayerAllowed}
+          hidden={spoofOrigin === null}
           aria-label="Player embed"
           title={
-            directPlayerAllowed
-              ? canPlayer
-                ? "Embed the source site's bare player page - no ads, full frame"
-                : "Needs the feed's numeric match and sport ids for this match"
-              : "Not available: the source's player only accepts embeds from its own allowlisted domains"
+            canPlayer
+              ? "Embed the source's bare player page through our own proxy - the full frame, ads and all"
+              : "Needs the feed's numeric match and sport ids for this match"
           }
         >
           <Icon name="player" size={16} />
@@ -1370,17 +1372,20 @@ export const StreamScreen = ({
                         ? "Live match page from a mirror whose banner config is empty"
                         : "Live match page embedded from the source site"
                   }
-                  sandbox="allow-scripts allow-same-origin"
+                  // Player mode mounts the same-origin proxy (/api/live-player):
+                  // keep the frame opaque - sandbox WITHOUT allow-same-origin
+                  // plus the response's CSP sandbox header - so their ad and
+                  // player code can never touch the app's origin or storage
+                  // (the proxy's injected shims give their code in-memory
+                  // stores instead). Page mode keeps allow-same-origin: the
+                  // match page's handoff is their own code and needs it.
+                  sandbox={embedMode === "player" ? "allow-scripts allow-popups" : "allow-scripts allow-same-origin"}
                   allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
-                  // Default policy sends our origin as Referer. The source's
-                  // player JS allowlists referrer domains (params
-                  // playSiteDomains; the direct-player toggle is hidden when
-                  // we are not on it), and the page embed passes because its
-                  // nested player carries the source's own domain instead.
-                  // The referer-less variant of this frame was tried and
-                  // refuted 2026-12-12: their referrer getter falls back to
-                  // the parent's origin when document.referrer is empty, so
-                  // stripping the Referer buys nothing - see the dated fact.
+                  // Default policy both modes: the referer gate is settled
+                  // by the proxy's injected spoof, not by the navigation -
+                  // referer tricks were tried and refuted 2026-12-12 (see
+                  // the dated fact); their getter reads the unforgeable
+                  // window.location.ancestorOrigins first either way.
                   referrerPolicy="no-referrer-when-downgrade"
                   onLoad={() => {
                     setEmbedLoads((count) => count + 1);

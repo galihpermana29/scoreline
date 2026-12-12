@@ -46,13 +46,16 @@ It must never run with the app's origin (auth tokens live in localStorage) - any
 - **Status:** dead by the same refutation as S3 - the client gate fires on the parent origin via the fallback even when the frame is referer-less.
 - Listed only so it is not re-derived: the "lite" proxy without referrer spoofing solves nothing the attribute did not.
 
-### S5 - Full rung 3: subdomain reverse proxy + `document.referrer` redefinition
-- **Mechanism:** an edge function serves `player.html` (plus its same-origin API paths) on a dedicated subdomain; an injected script runs before their bundles and redefines `document.referrer` to an allowlisted mirror URL (`Object.defineProperty` on the document instance); the frame is ours, so no framing gate applies; the spoofed referrer is non-empty, so the fallback never fires; the server-side fetch carries a Referer, so the edge is satisfied.
-- **Clears:** framing (we serve the frame), client gate (spoofed referrer is allowlisted), edge (fetch carries referer), security (subdomain isolates their JS from the app origin).
-- **Status:** not built. This is the only viable in-site path today.
-- **Needs:** a DNS addition for the subdomain (operator action) and a Vercel edge function.
-- **Cost:** moderate to build; arms-race maintenance - every change to their gate input starts a new round (this is why it is last resort and must not be built until the user asks).
-- **Kills it:** their gate reading something we cannot redefine in time, or a server-side verdict.
+### S5 - Same-origin proxy with the window.URL gate wrap - **BUILT 2026-12-12 night**
+- **Mechanism (the layers, in the order they were refuted, all proven from a non-allowlisted origin):**
+referrer-policy tricks on the iframe (no-referrer / same-origin) - dead, their getter prefers `window.location.ancestorOrigins` over `document.referrer`;
+`document.referrer` redefine alone - dead, same reason;
+`document.location` shadow with a faked `ancestorOrigins` - dead, they read `window.location`, which is unforgeable;
+**`window.URL` wrap - WORKS**: the verdict resolves the referrer string through `new URL(referrer).host`, ordinary global JS, so the injected script rewrites the parent origin into a claimed allowlisted mirror.
+- **Hard requirements discovered on the way:** the proxy must serve the page path-mirrored at `/{lang}/player.html` (the page's NUXT router never mounts its player component at any other path), and the injection runs before any of their code.
+- **Isolation:** the response carries `CSP sandbox allow-scripts allow-popups` - their ad code runs in an opaque origin, off the app's storage, with in-memory storage/cookie shims so their player loses nothing (the sandboxed variant booted identically in the harness).
+- **Status:** shipped and verified in-app (the "Live player" flag, their player component's own UI in the frame). Works against the current player-host generation - the proxy carries the Referer itself, so no dependence on any dying host.
+- **Maintenance:** every change to their gate's input path starts a new round; re-derive from the current statics, and read the stub's `ref`/`cur` report for what the gate saw.
 
 ### S6 - Own player over their stream API
 - **Mechanism:** no embed at all - decode the `stream/detail` response (encrypted blob decrypted client-side into `mil`, per the 2026-10-17 facts), reimplement the `rb-session` chain, play the stream in our own `<video>` + hls.js.
@@ -80,10 +83,10 @@ It must never run with the app's origin (auth tokens live in localStorage) - any
 |---|---|---|---|---|
 | S1 page embed | yes | no (framing lock) | none | none - self-healing on their change |
 | S2 direct player, allowlisted | yes | dev only | none | none - reacts to playSiteDomains |
-| S3 referer-less frame | yes | NO - refuted | - | only if their getter changes (re-verify first) |
+| S3 referer-less frame | yes | NO - refuted | - | never (getter reads ancestorOrigins first) |
 | S4 proxy lite | yes | NO - same refutation | - | never |
-| S5 proxy + referrer spoof | yes | buildable | arms race | user asks + subdomain DNS |
-| S6 own player | yes | buildable | deep arms race | S5 rounds get tiring, user asks |
+| S5 proxy + URL wrap | yes | **YES - built 2026-12-12** | arms race | built; rounds start when their gate moves off `new URL` |
+| S6 own player | yes | buildable | deep arms race | if S5 rounds get tiring, user asks |
 | S7 allowlist | yes | no (operator) | none | never (murky) |
 | S8 tim second source | yes | yes (additive) | already carried | none |
 | S9 open-on-source | no | yes | none | none - shipped |

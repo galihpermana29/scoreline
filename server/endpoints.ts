@@ -234,3 +234,150 @@ export const resolveRedirectEndpoint = async (request: Request): Promise<Respons
     return jsonResponse({ message }, 502);
   }
 };
+
+/**
+ * The gate spoof injected into the proxied player page (rung 3, built
+ * 2026-12-12 night - every layer below is behaviorally proven from a
+ * non-allowlisted origin, `.scratch/rung3-player/`):
+ *
+ * 1. `window.URL` wrap - THE layer that passes the verdict. Their gate's
+ *    referrer getter reads window.location.ancestorOrigins (unforgeable in
+ *    Chromium; referrer-policy tricks and document.referrer redefinition
+ *    change nothing), but the verdict path resolves that string through
+ *    `new URL(referrer).host` - ordinary global JS. The wrap rewrites any
+ *    string starting with the real parent origin (read live from this very
+ *    page's ancestorOrigins) into the spoofed allowlisted mirror URL.
+ * 2. Storage and cookie shims - the response carries `CSP sandbox` without
+ *    allow-same-origin, so the frame is an opaque origin and real
+ *    sessionStorage/localStorage/document.cookie access THROWS; their
+ *    rb-session caching would die there. The shims give their code plain
+ *    in-memory stores instead, so the isolation costs nothing.
+ * 3. document.location shadow (ancestorOrigins faked) and document.referrer
+ *    redefine - belt and braces for any other read path their code grows.
+ */
+const gateSpoofScript = (spoof: string): string => `<script>(function(){
+try {
+  var SPOOF = ${JSON.stringify(spoof)};
+  var realAncestor = null;
+  try { realAncestor = window.location.ancestorOrigins && window.location.ancestorOrigins[0] || null; } catch (e) {}
+  var RealURL = window.URL;
+  function FakeURL(u, b) {
+    if (typeof u === "string" && realAncestor && u.indexOf(realAncestor) === 0) return Reflect.construct(RealURL, [SPOOF, b]);
+    return Reflect.construct(RealURL, [u, b]);
+  }
+  FakeURL.prototype = RealURL.prototype;
+  FakeURL.createObjectURL = RealURL.createObjectURL;
+  FakeURL.revokeObjectURL = RealURL.revokeObjectURL;
+  window.URL = FakeURL;
+  var makeStore = function () {
+    var m = new Map();
+    return {
+      getItem: function (k) { return m.get(String(k)) || null; },
+      setItem: function (k, v) { m.set(String(k), String(v)); },
+      removeItem: function (k) { m.delete(String(k)); },
+      clear: function () { m.clear(); },
+      key: function (i) { return Array.from(m.keys())[i] || null; },
+      get length() { return m.size; }
+    };
+  };
+  var ssStore = makeStore();
+  var lsStore = makeStore();
+  try { Object.defineProperty(window, "sessionStorage", { get: function () { return ssStore; }, configurable: true }); } catch (e) {}
+  try { Object.defineProperty(window, "localStorage", { get: function () { return lsStore; }, configurable: true }); } catch (e) {}
+  try {
+    var jar = "";
+    Object.defineProperty(document, "cookie", { get: function () { return jar; }, set: function (v) { jar = v; }, configurable: true });
+  } catch (e) {}
+  var real = document.location;
+  var list = { length: 1, 0: SPOOF, item: function (i) { return i === 0 ? SPOOF : null; }, contains: function (s) { return s === SPOOF; } };
+  var fakeLocation = new Proxy(real, {
+    get: function (t, k) {
+      if (k === "ancestorOrigins") return list;
+      var v = t[k];
+      return typeof v === "function" ? v.bind(t) : v;
+    },
+    set: function (t, k, v) { t[k] = v; return true; }
+  });
+  Object.defineProperty(document, "location", { get: function () { return fakeLocation; }, configurable: true });
+  Object.defineProperty(document, "referrer", { get: function () { return SPOOF; }, configurable: true });
+} catch (e) {}
+})();</script>`;
+
+/**
+ * GET /api/live-player?host=<player host>&mdata=<base64>&ilang=<lang>&spoof=<allowlisted mirror url>
+ * - the rung-3 in-site player embed. Serves the source's bare player page
+ * same-origin to the app, path-mirrored (/id/player.html) so the page's NUXT
+ * router still matches its route (a path-mangled copy boots the layout but
+ * never mounts the player), with the gate spoof injected before any of their
+ * code runs and the relative /js/ assets rewritten onto the upstream host.
+ * The response carries `CSP sandbox allow-scripts allow-popups`: their
+ * ad/player code then runs in an opaque origin and can never touch the app's
+ * storage, while the storage shims inside the spoof keep their player
+ * working - the isolation costs nothing (verified live, both modes back to
+ * back from a non-allowlisted origin).
+ */
+export const livePlayerEndpoint = async (request: Request): Promise<Response> => {
+  const params = new URL(request.url).searchParams;
+  const host = params.get("host") ?? "";
+  const mdata = params.get("mdata") ?? "";
+  const ilang = params.get("ilang") ?? "id";
+  const spoof = params.get("spoof") ?? "";
+
+  if (host === "" || mdata === "" || spoof === "") {
+    return new Response("Missing host, mdata or spoof parameter.", { status: 400 });
+  }
+  if (!/^[A-Za-z0-9.-]+$/.test(host) || !/^[A-Za-z0-9+/=]+$/.test(mdata)) {
+    return new Response("Malformed parameter.", { status: 400 });
+  }
+  let spoofUrl: URL;
+  let target: URL;
+  try {
+    spoofUrl = new URL(spoof);
+    target = new URL(`https://${host}/id/player.html`);
+  } catch {
+    return new Response("Malformed parameter.", { status: 400 });
+  }
+  if (spoofUrl.protocol !== "https:" || !isProbeable(spoofUrl) || !isProbeable(target)) {
+    return new Response("Only public https spoofs and public hosts are allowed.", { status: 400 });
+  }
+  target.searchParams.set("mdata", mdata);
+  target.searchParams.set("ilang", ilang);
+
+  try {
+    const response = await fetch(target.href, {
+      headers: {
+        "user-agent": BROWSER_UA,
+        accept: "text/html,application/xhtml+xml",
+        "accept-language": "en",
+        // The edge answers referer-less navigations per mood; carry ours.
+        referer: `${new URL(request.url).origin}/`,
+        "sec-fetch-dest": "iframe",
+        "sec-fetch-mode": "navigate",
+        "sec-fetch-site": "cross-site",
+      },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (!response.ok) {
+      return new Response(`The player host answered ${response.status}.`, { status: 502 });
+    }
+    let html = await response.text();
+    if (!/<head/i.test(html)) {
+      return new Response("The player host did not answer a player page.", { status: 502 });
+    }
+    html = html.replace(/<head([^>]*)>/i, (match) => match + gateSpoofScript(spoofUrl.href));
+    // Relative player-host assets (mtg.js) must stay on the upstream host.
+    html = html.replace(/(src|href)="\/js\//g, `$1="https://${host}/js/`);
+    return new Response(html, {
+      status: 200,
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+        // Opaque-origin isolation: their code runs sandboxed, off the app's origin.
+        "content-security-policy": "sandbox allow-scripts allow-popups",
+      },
+    });
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : "Live player proxy failed.";
+    return new Response(message, { status: 502 });
+  }
+};

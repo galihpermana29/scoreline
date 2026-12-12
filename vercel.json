@@ -1,3 +1,6 @@
 {
-  "rewrites": [{ "source": "/((?!api/).*)", "destination": "/index.html" }]
+  "rewrites": [
+    { "source": "/:lang([a-z][a-z])/player.html", "destination": "/api/live-player" },
+    { "source": "/((?!api/).*)", "destination": "/index.html" }
+  ]
 }
