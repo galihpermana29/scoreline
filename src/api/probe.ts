@@ -30,6 +30,16 @@ export type PlayerProbe =
  * failed probe is "unknown", which callers must treat as "no evidence" and
  * fall back to their normal behaviour, never as a failure.
  *
+ * `options.referrerless` (the referer-gate hole, 2026-12-12): the watch
+ * screen mounts the bare player with referrerPolicy="same-origin", so the
+ * browser's iframe navigation carries NO Referer - and the source's edge
+ * answers the referer-less navigation differently from the referer-carrying
+ * one (the current player hosts 401/403 it; the previous generation serves
+ * it). A probe that sends a Referer would approve hosts the browser then
+ * cannot load, so player-mode probes must mirror the frame exactly and omit
+ * it. An older middleware that ignores the extra parameter degrades to the
+ * referer-carrying verdict - same "no evidence" philosophy as everywhere.
+ *
  * `frameBlocked` (the framing-lock era, 2026-12-12): the source started
  * answering with `X-Frame-Options: SAMEORIGIN` + `frame-ancestors 'self'`,
  * so a "reachable" verdict can still be a frame the browser will refuse to
@@ -41,9 +51,13 @@ export type PlayerProbe =
  * the status says. An older middleware that does not report the field is
  * treated as frameable - absence of evidence, as everywhere else here.
  */
-export const probePlayerUrl = async (url: string): Promise<PlayerProbe> => {
+export const probePlayerUrl = async (
+  url: string,
+  options?: { referrerless?: boolean },
+): Promise<PlayerProbe> => {
   try {
-    const response = await fetch(`/api/probe-player?url=${encodeURIComponent(url)}`);
+    const referrerless = options?.referrerless === true ? "&referrerless=1" : "";
+    const response = await fetch(`/api/probe-player?url=${encodeURIComponent(url)}${referrerless}`);
     if (response.status === 404) {
       // The endpoint is not deployed: no evidence either way.
       return { kind: "unknown" };

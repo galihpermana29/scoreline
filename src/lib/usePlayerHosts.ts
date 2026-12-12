@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { cachedPlayerHosts, resolvePlayerHosts } from "../api/source-sites";
+import { cachedPlayerHosts, playerHostDefaults, resolvePlayerHosts } from "../api/source-sites";
 
 /**
  * The live bare-player host list for the watch screen's direct player embed.
@@ -10,6 +10,15 @@ import { cachedPlayerHosts, resolvePlayerHosts } from "../api/source-sites";
  * has to be re-read from scratch. The resolving flag is exposed for status
  * hints, not gating - the embed mounts against the last known host either
  * way, and the watchdog decides whether that host actually answered.
+ *
+ * The resolved list is the union of the params-decoded hosts and the
+ * env-seeded defaults (the previous generation - 2026-12-12: the current
+ * hosts 401/403 referer-less iframe navigations while the previous
+ * generation still serves them, and the referer-gate hole in their player
+ * JS makes that navigation exactly what player mode needs). Discovery
+ * remains the real path - the defaults ride behind it, and pickPlayerUrl's
+ * probe (mirroring the referer-less frame) decides which candidate the
+ * browser can actually load.
  */
 export const usePlayerHosts = (): {
   hosts: readonly string[];
@@ -23,19 +32,21 @@ export const usePlayerHosts = (): {
   const reload = (fresh = false): Promise<readonly string[]> => {
     const current = ++generation.current;
     setResolving(true);
-    return resolvePlayerHosts(fresh).then(
-      (resolved) => {
-        if (current === generation.current) setHosts(resolved);
-        return resolved;
-      },
-      (error: unknown) => {
+    return resolvePlayerHosts(fresh)
+      .then(async (resolved) => {
+        const defaults = await playerHostDefaults();
+        const merged = [...new Set([...resolved, ...defaults])];
+        if (current === generation.current) setHosts(merged);
+        return merged;
+      })
+      .catch((error: unknown) => {
         // resolvePlayerHosts never throws by contract; kept as a hard guard.
         if (current === generation.current) setResolving(false);
         throw error;
-      },
-    ).finally(() => {
-      if (current === generation.current) setResolving(false);
-    });
+      })
+      .finally(() => {
+        if (current === generation.current) setResolving(false);
+      });
   };
 
   useEffect(() => {

@@ -83,6 +83,17 @@ const loadServerDefaults = (): Promise<ServerDefaults> => {
  */
 export const timApiOrigins = async (): Promise<readonly string[]> => (await loadServerDefaults()).timApiHosts;
 
+/**
+ * The env-seeded player hosts - the previous generation(s) the operator has
+ * rotated past but that may still serve (verified 2026-12-12: the previous
+ * generation answers referer-less iframe navigations while the current one
+ * 401/403s them, so the old host is exactly the one the player-mode embed
+ * can still use). usePlayerHosts appends these after the discovered list;
+ * the probe pipeline decides which candidate actually serves.
+ */
+export const playerHostDefaults = async (): Promise<readonly string[]> =>
+  (await loadServerDefaults()).playerHosts;
+
 /** Path probed on entry hosts; any language root proves the site is served. */
 const ENTRY_PROBE_PATH = "/id";
 
