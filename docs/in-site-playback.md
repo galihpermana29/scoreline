@@ -101,3 +101,15 @@ Read the stub's payload - it names exactly what their gate saw.
 - **Probes cannot see client-side gates.** The probe sees edge and framing only; the referer gate is invisible until a browser runs it.
 - **Deploy ops:** Vercel dedupes a merge whose tree matches the just-built branch preview (no production build appears; the merge looks "stuck").
 Remedy: `vercel promote <preview-url>` (piped `y`), which builds production from that source in the usual ~40s.
+
+## The media relay gate (2026-12-12 late night)
+
+Rung 3's proxy passes the referer gate and their player boots fully inside it - but live-match playback exposed a second, deeper gate.
+The chain after `stream/detail` (origin-agnostic, ACAO open) decrypts the token URL: the token host 302s (origin-agnostically) to the playlist host, and the PLAYLIST host checks the browser's Origin - only the player host's own origin gets 200 + CORS; foreign origins get 403/442 with no ACAO, so hls dies with `ERR_FAILED` on every attempt.
+The direct embed plays the same match fine; no page-level trick can fix this, because the browser's Origin on fetches is the one thing the injection cannot write.
+
+Continuations:
+
+- **S5a - media proxy through the edge.** Inject fetch/XHR wrappers mapping their media URLs to our endpoint, which fetches upstream with the player-host Origin/Referer server-side and streams back.
+OPEN QUESTION (measure before building): do the SEGMENTS ride the same gated relay - then all video bytes flow through Vercel and the plan's bandwidth limit is the constraint - or an open CDN after the playlist - then only the tiny playlist proxies through and the cost is nothing.
+- **S6 - own player.** Replicate the stream/detail blob decryption, proxy only what is gated, play the rest directly. The end state with full control; the deepest build.
