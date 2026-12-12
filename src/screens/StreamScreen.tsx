@@ -7,6 +7,7 @@ import { MORPH_SPRING, MatchCard, Shelf, StatusBadge, kickoffLabel, type OpenMat
 import { Icon } from "../components/icons";
 import { Crest, Notice } from "../components/ui";
 import { parseMatchRoute, sourceUrl } from "../lib/route";
+import { cachedPlaySiteDomains, isEmbedOriginAllowlisted } from "../api/source-sites";
 import { useEntryOrigin } from "../lib/useEntryOrigin";
 import { pickPlayerUrl } from "../api/player";
 import { pickNoAdMirrorUrl } from "../api/no-ad-mirror";
@@ -406,14 +407,27 @@ export const StreamScreen = ({
   // direct player needs the route's language and match id plus the feed's
   // numeric sport id to build mdata; without any of those the page mode is
   // the only constructible option.
-  // The direct player is available wherever the feed shipped the route's
-  // numeric ids: the source's referer gate is satisfied by mounting the
-  // frameable bare player referer-less (see the referrerPolicy on the iframe
-  // below - re-derived live 2026-12-12), so the old playSiteDomains
-  // allowlist no longer predicts anything about where it works.
+  // The play-site allowlist rides the same params decode as the player
+  // hosts: the source's player page checks the referrer's root domain
+  // against it, and the referer-less hole this gate seemed to have was
+  // REFUTED 2026-12-12 late evening (see the dated fact): their referrer
+  // getter falls back to the parent's origin when document.referrer is
+  // empty (behaviorally proven from a non-allowlisted origin with both
+  // no-referrer and same-origin iframe policies - the 201 stub fired with
+  // the parent origin in the report either way), so the direct-player
+  // toggle only exists where the allowlist says it can work.
+  const [playSiteDomains, setPlaySiteDomains] = useState<readonly string[] | null>(() => cachedPlaySiteDomains());
+  useEffect(() => {
+    setPlaySiteDomains(cachedPlaySiteDomains());
+    // playerHosts changes exactly when a fresh decode has been cached.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playerHosts]);
+  const directPlayerAllowed =
+    playSiteDomains === null || isEmbedOriginAllowlisted(playSiteDomains, window.location.hostname);
+
   const route = parseMatchRoute(href);
-  const canPlayer = route !== null && match.sportId !== undefined;
-  const [mode, setMode] = useState<"player" | "page">(canPlayer ? "player" : "page");
+  const canPlayer = route !== null && match.sportId !== undefined && directPlayerAllowed;
+  const [mode, setMode] = useState<"player" | "page">("page");
   const embedMode = canPlayer ? mode : "page";
   const setEmbedMode = (next: "player" | "page") => {
     setMode(next);
@@ -1184,11 +1198,14 @@ export const StreamScreen = ({
           className={embedMode === "player" ? "player-embed-mode-on" : undefined}
           onClick={() => setEmbedMode("player")}
           disabled={!canPlayer}
+          hidden={!directPlayerAllowed}
           aria-label="Player embed"
           title={
-            canPlayer
-              ? "Embed the source site's bare player page - no ads, full frame"
-              : "Needs the feed's numeric match and sport ids for this match"
+            directPlayerAllowed
+              ? canPlayer
+                ? "Embed the source site's bare player page - no ads, full frame"
+                : "Needs the feed's numeric match and sport ids for this match"
+              : "Not available: the source's player only accepts embeds from its own allowlisted domains"
           }
         >
           <Icon name="player" size={16} />
@@ -1355,25 +1372,16 @@ export const StreamScreen = ({
                   }
                   sandbox="allow-scripts allow-same-origin"
                   allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
-                  // The referer gate, re-derived live 2026-12-12 from their
-                  // current player bundle (initPlayerEnv + judgeValid in the
-                  // statics): a FRAMED load with a referrer is judged against
-                  // params playSiteDomains and refused with the icode-201
-                  // stub, but a framed load with NO referrer sets
-                  // isExistRef false and their judgeValid returns early -
-                  // the gate never fires. A cross-site iframe navigation
-                  // under policy "same-origin" sends no Referer header, so
-                  // document.referrer stays empty and their player boots
-                  // from ANY origin (verified live: params + match/detail
-                  // + the full hls/xgplayer script stack all loaded
-                  // referer-less, twice, back to back with "no-referrer"
-                  // and "same-origin"). The same policy also keeps the
-                  // Referer on the player's own same-origin API calls,
-                  // matching what their embedded player sends from their
-                  // own mirrors - the minimal delta. Page mode keeps the
-                  // default policy: the match page's handoff is their own
-                  // code and never needed our help passing.
-                  referrerPolicy={embedMode === "player" ? "same-origin" : "no-referrer-when-downgrade"}
+                  // Default policy sends our origin as Referer. The source's
+                  // player JS allowlists referrer domains (params
+                  // playSiteDomains; the direct-player toggle is hidden when
+                  // we are not on it), and the page embed passes because its
+                  // nested player carries the source's own domain instead.
+                  // The referer-less variant of this frame was tried and
+                  // refuted 2026-12-12: their referrer getter falls back to
+                  // the parent's origin when document.referrer is empty, so
+                  // stripping the Referer buys nothing - see the dated fact.
+                  referrerPolicy="no-referrer-when-downgrade"
                   onLoad={() => {
                     setEmbedLoads((count) => count + 1);
                     setEmbedReady(true);
