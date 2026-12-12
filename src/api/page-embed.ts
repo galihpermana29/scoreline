@@ -21,19 +21,23 @@ export type PageEmbedCheck =
   | { kind: "unknown" };
 
 /**
- * Checks the exact match-page URL the page embed would mount. Only a
- * definitive framing lock changes behaviour: "frame-blocked" means do not
- * mount, "embed" means mount (following any redirect the probe saw, exactly
- * as the navigation would), and anything else - no prober deployed, a
- * transport failure, a 401/403 that is the edge's mood toward a server-side
- * fetch rather than evidence about the iframe - is "unknown": mount as
- * always and let the load watchdog judge the frame.
+ * Checks the exact match-page URL the page embed would mount. The framing
+ * lock is definitive evidence no matter what status the probe saw: the lock
+ * headers ride every response of the locked family - the 200 the real
+ * iframe receives, and the 403 stubs their edge serves to datacenter IPs
+ * (the production probe's egress) - so a reported `frameBlocked` answers
+ * the only question that matters, "may this browser frame it?", before
+ * anything mounts. "embed" means mount (following any redirect the probe
+ * saw, exactly as the navigation would). Everything else - no prober
+ * deployed, a transport failure, a refused answer with no framing verdict -
+ * is "unknown": mount as always and let the load watchdog judge the frame;
+ * the edge's mood toward a server-side fetch is not evidence about the
+ * iframe.
  */
 export const checkPageEmbed = async (url: string): Promise<PageEmbedCheck> => {
   const probe = await probePlayerUrl(url);
   if (probe.kind === "unknown") return { kind: "unknown" };
-  if (probe.kind === "reachable") {
-    return probe.frameBlocked ? { kind: "frame-blocked" } : { kind: "embed", url: probe.finalUrl ?? url };
-  }
+  if (probe.frameBlocked) return { kind: "frame-blocked" };
+  if (probe.kind === "reachable") return { kind: "embed", url: probe.finalUrl ?? url };
   return { kind: "unknown" };
 };

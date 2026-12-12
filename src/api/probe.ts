@@ -18,8 +18,8 @@
 
 export type PlayerProbe =
   | { kind: "reachable"; status: number; finalUrl: string | null; frameBlocked: boolean }
-  | { kind: "refused"; status: number }
-  | { kind: "unreachable"; status: number }
+  | { kind: "refused"; status: number; frameBlocked: boolean }
+  | { kind: "unreachable"; status: number; frameBlocked: boolean }
   | { kind: "unknown" };
 
 /**
@@ -31,9 +31,14 @@ export type PlayerProbe =
  * fall back to their normal behaviour, never as a failure.
  *
  * `frameBlocked` (the framing-lock era, 2026-12-12): the source started
- * answering 200 with `X-Frame-Options: SAMEORIGIN` + `frame-ancestors
- * 'self'`, so a "reachable" verdict can still be a frame the browser will
- * refuse to render. An older middleware that does not report the field is
+ * answering with `X-Frame-Options: SAMEORIGIN` + `frame-ancestors 'self'`,
+ * so a "reachable" verdict can still be a frame the browser will refuse to
+ * render. It is carried on EVERY answered verdict, not just 2xx: the lock
+ * rides every response of that family - including the 403 stubs their edge
+ * serves to datacenter IPs (measured 5/5 from the production probe, while
+ * the real iframe in a browser gets the 200 with the same lock) - so the
+ * framing headers are definitive evidence about the iframe no matter what
+ * the status says. An older middleware that does not report the field is
  * treated as frameable - absence of evidence, as everywhere else here.
  */
 export const probePlayerUrl = async (url: string): Promise<PlayerProbe> => {
@@ -46,7 +51,7 @@ export const probePlayerUrl = async (url: string): Promise<PlayerProbe> => {
     if (!response.ok) {
       // 502: the prober tried and the transport failed, so the host is as
       // unreachable from this machine as the iframe would find it.
-      return response.status === 502 ? { kind: "unreachable", status: 502 } : { kind: "unknown" };
+      return response.status === 502 ? { kind: "unreachable", status: 502, frameBlocked: false } : { kind: "unknown" };
     }
     const body = (await response.json().catch(() => null)) as Partial<{
       status: number;
@@ -56,16 +61,17 @@ export const probePlayerUrl = async (url: string): Promise<PlayerProbe> => {
     if (body === null || typeof body.status !== "number") {
       return { kind: "unknown" };
     }
+    const frameBlocked = body.frameBlocked === true;
     if (body.status >= 200 && body.status < 300) {
       return {
         kind: "reachable",
         status: body.status,
         finalUrl: typeof body.url === "string" ? body.url : null,
-        frameBlocked: body.frameBlocked === true,
+        frameBlocked,
       };
     }
-    if (body.status === 401 || body.status === 403) return { kind: "refused", status: body.status };
-    return { kind: "unreachable", status: body.status };
+    if (body.status === 401 || body.status === 403) return { kind: "refused", status: body.status, frameBlocked };
+    return { kind: "unreachable", status: body.status, frameBlocked };
   } catch {
     return { kind: "unknown" };
   }
