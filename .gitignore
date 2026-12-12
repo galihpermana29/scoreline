@@ -9,3 +9,5 @@ dist
 !.env.example
 .vercel
 .env*
+# The media worker's wrangler dev/build state
+cloudflare/media-worker/.wrangler
