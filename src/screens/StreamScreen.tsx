@@ -425,7 +425,16 @@ export const StreamScreen = ({
 
   const route = parseMatchRoute(href);
   const canPlayer = route !== null && match.sportId !== undefined && spoofOrigin !== null;
-  const [mode, setMode] = useState<"player" | "page">(canPlayer ? "player" : "page");
+  // Default is page mode until the media layer is solved (2026-12-12 night):
+  // the proxy passes the referer gate and their player boots fully inside it,
+  // but the media relay family (the token/cfall hosts) refuses every browser
+  // origin except the player host's own - the playlist fetch dies with
+  // ERR_FAILED inside the proxy while the direct embed plays the same match.
+  // Until the media layer is proxied or the own-player path is built, player
+  // mode would show a booting player that never starts video, so the honest
+  // page mode (framing-lock notice -> open on source) stays the default; the
+  // toggle remains for the hosts where the media relay does answer.
+  const [mode, setMode] = useState<"player" | "page">("page");
   const embedMode = canPlayer ? mode : "page";
   const setEmbedMode = (next: "player" | "page") => {
     setMode(next);
