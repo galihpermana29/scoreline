@@ -91,18 +91,20 @@ export const fetchMatchStreams = async (matchId: number, sportType: number): Pro
 const EV_PLAYER_DATA = 104;
 
 /**
- * Ask the page embed to switch its live stream channel. Walks the embed's
- * frame tree and posts the same message their own server buttons use to every
- * frame: only the nested player listens (verified live 2026-10-17 - the
- * steady mirror page has exactly one child frame, the player; ad frames
- * ignore the message shape), and the mirror's own server row re-highlights
+ * Ask the live embed to switch its stream channel. Posts the same message
+ * their own server buttons use to the embed's window AND every frame below
+ * it: in page mode the player is the mirror's nested child frame (verified
+ * live 2026-10-17 - the steady mirror page has exactly one child frame, the
+ * player; ad frames ignore the message shape), and in player mode the player
+ * IS the embed window (their receiveParent handler only checks evType/_si
+ * with no origin check, so a direct post from its parent arrives the same
+ * way - verified live 2026-12-12). The mirror's own server row re-highlights
  * from the player's reply, so our external control never desyncs their UI.
  *
  * No confirmation channel exists back to us, so this returns only whether the
- * message could be delivered (found and reached at least one frame). If
- * their player auto-advances the channel on its own later (their
- * fail-on-invalid flow), nothing reports that upward in page mode - our
- * chip highlight tracks the last choice made from this app, and their UI
+ * message could be delivered. If their player auto-advances the channel on
+ * its own later (their fail-on-invalid flow), nothing reports that upward -
+ * our chip highlight tracks the last choice made from this app, and their UI
  * inside the frame remains the source of truth. See AGENTS.md.
  */
 export const postStreamSwitch = (embed: HTMLIFrameElement, stream: StreamOption): boolean => {
@@ -122,6 +124,11 @@ export const postStreamSwitch = (embed: HTMLIFrameElement, stream: StreamOption)
         _si: { ...stream, oriName: stream.name },
       },
     };
+    // The bare player (player mode) IS this window; the mirror (page mode)
+    // ignores FROM_PARENT_SITE on its own window - it only sends that event -
+    // so posting to both covers every mount without one ever minding.
+    mirror.postMessage(payload, "*");
+    delivered += 1;
     for (let index = 0; index < mirror.length; index++) {
       mirror.frames[index]?.postMessage(payload, "*");
       delivered += 1;

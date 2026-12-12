@@ -7,7 +7,6 @@ import { MORPH_SPRING, MatchCard, Shelf, StatusBadge, kickoffLabel, type OpenMat
 import { Icon } from "../components/icons";
 import { Crest, Notice } from "../components/ui";
 import { parseMatchRoute, sourceUrl } from "../lib/route";
-import { cachedPlaySiteDomains, isEmbedOriginAllowlisted } from "../api/source-sites";
 import { useEntryOrigin } from "../lib/useEntryOrigin";
 import { pickPlayerUrl } from "../api/player";
 import { pickNoAdMirrorUrl } from "../api/no-ad-mirror";
@@ -407,23 +406,14 @@ export const StreamScreen = ({
   // direct player needs the route's language and match id plus the feed's
   // numeric sport id to build mdata; without any of those the page mode is
   // the only constructible option.
-  // The play-site allowlist rides the same params decode as the player
-  // hosts: the source's player page checks its referrer's domain against it
-  // (see source-sites.ts), so the direct-player toggle only exists where it
-  // can actually work. Unknown (null) is treated as allowed; the value is
-  // re-read whenever the host list refreshes since one decode writes both.
-  const [playSiteDomains, setPlaySiteDomains] = useState<readonly string[] | null>(() => cachedPlaySiteDomains());
-  useEffect(() => {
-    setPlaySiteDomains(cachedPlaySiteDomains());
-    // playerHosts changes exactly when a fresh decode has been cached.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [playerHosts]);
-  const directPlayerAllowed =
-    playSiteDomains === null || isEmbedOriginAllowlisted(playSiteDomains, window.location.hostname);
-
+  // The direct player is available wherever the feed shipped the route's
+  // numeric ids: the source's referer gate is satisfied by mounting the
+  // frameable bare player referer-less (see the referrerPolicy on the iframe
+  // below - re-derived live 2026-12-12), so the old playSiteDomains
+  // allowlist no longer predicts anything about where it works.
   const route = parseMatchRoute(href);
-  const canPlayer = route !== null && match.sportId !== undefined && directPlayerAllowed;
-  const [mode, setMode] = useState<"player" | "page">("page");
+  const canPlayer = route !== null && match.sportId !== undefined;
+  const [mode, setMode] = useState<"player" | "page">(canPlayer ? "player" : "page");
   const embedMode = canPlayer ? mode : "page";
   const setEmbedMode = (next: "player" | "page") => {
     setMode(next);
@@ -633,11 +623,13 @@ export const StreamScreen = ({
   const embedSrc = playerPickUrl ?? noAdUrl ?? entryEmbedUrl ?? sourceUrl(href, origin);
   const pageVideo = noAdUrl !== null ? PAGE_EMBED_VIDEO_CLEAN : PAGE_EMBED_VIDEO;
 
-  // The stream-server chips for the page embed. The list is their own data
-  // (see src/api/streams.ts: /api/match/detail field-2 entries), and a chip
-  // click posts their own server-switch message into the embed's frame tree - we
-  // are the mirror's parent and the player's grandparent, but cross-origin
-  // frame walking reaches the player all the same (verified live 2026-10-17).
+  // The stream-server chips, for the page embed and the bare player alike.
+  // The list is their own data (see src/api/streams.ts: /api/match/detail
+  // field-2 entries), and a chip click posts their own server-switch message
+  // into the embed's frame tree - we are the mirror's parent and the player's
+  // grandparent in page mode, or the player's direct parent in player mode,
+  // and cross-origin frame walking reaches the player either way (the page
+  // mode half verified live 2026-10-17, the direct half 2026-12-12).
   // The index of the chosen server: starts unset, and the mirror picks its own
   // default (the first entry of its list) on mount - nothing reports that
   // upward to us. Two things can light a chip from here: a visitor pick, and
@@ -662,7 +654,7 @@ export const StreamScreen = ({
     visitorPickedRef.current = false;
   }, [embedEpoch, embedMode, playing]);
   useEffect(() => {
-    if (!playing || embedMode !== "page" || route === null || match.sportId === undefined) return;
+    if (!playing || route === null || match.sportId === undefined) return;
     let cancelled = false;
     fetchMatchStreams(route.matchId, match.sportId)
       .then((options) => {
@@ -843,9 +835,11 @@ export const StreamScreen = ({
   // (docs/stream-quality.md part 3). Quality is fixed per server and their
   // default pick (the first entry) is not their best one, so when we can
   // prove a better start we make it. The gate stays deliberately strict:
-  // - page mode, playing, after the server list has loaded and the embed
-  //   has settled - the zoom kick landed, or at least one load event when
-  //   the crop is off - because the mirror's nested player exists then;
+  // - playing, after the server list has loaded and the embed has settled -
+  //   the zoom kick landed in page mode, or at least one load event when the
+  //   crop is off (and always the load event in player mode), because their
+  //   player exists then - in the mirror's child frame or as the frame
+  //   itself;
   // - never after the visitor picked a server on this mount;
   // - only a provable improvement: the first entry (their default) has a
   //   measured quality and the best measured is strictly better. Anything
@@ -869,7 +863,7 @@ export const StreamScreen = ({
     // shape the auto-start below has. Until it lands, no auto-start runs.
     const pending = pendingSourceSwitchRef.current;
     if (pending !== null) {
-      if (playing && embedMode === "page" && embedSettled && chooseStream(pending, "visitor")) {
+      if (playing && embedSettled && chooseStream(pending, "visitor")) {
         pendingSourceSwitchRef.current = null;
       }
       return;
@@ -878,7 +872,7 @@ export const StreamScreen = ({
     // auto-start against (the swap-back path handles the return).
     if (timChannel !== null) return;
     if (autoStartedRef.current || visitorPickedRef.current || activeStreamId !== null) return;
-    if (!playing || embedMode !== "page" || route === null) return;
+    if (!playing || route === null) return;
     if (streamOptions.length === 0 || !embedSettled) return;
     const firstOption = streamOptions[0];
     if (firstOption === undefined) return;
@@ -1148,7 +1142,7 @@ export const StreamScreen = ({
   // re-homed, so the Servers button arriving after the list loads wins over
   // the stopgap that had focus meanwhile. The focus guard is the net
   // between these moments.
-  const hasServerMenu = playing && embedMode === "page" && (streamOptions.length > 0 || timChannels.length > 0);
+  const hasServerMenu = playing && (streamOptions.length > 0 || timChannels.length > 0);
   const autoFocusedRef = useRef<Element | null>(null);
   useEffect(() => {
     if (!tv) return;
@@ -1190,14 +1184,11 @@ export const StreamScreen = ({
           className={embedMode === "player" ? "player-embed-mode-on" : undefined}
           onClick={() => setEmbedMode("player")}
           disabled={!canPlayer}
-          hidden={!directPlayerAllowed}
           aria-label="Player embed"
           title={
-            directPlayerAllowed
-              ? canPlayer
-                ? "Embed the source site's bare player page - no ads, full frame"
-                : "Needs the feed's numeric match and sport ids for this match"
-              : "Not available: the source's player only accepts embeds from its own allowlisted domains"
+            canPlayer
+              ? "Embed the source site's bare player page - no ads, full frame"
+              : "Needs the feed's numeric match and sport ids for this match"
           }
         >
           <Icon name="player" size={16} />
@@ -1364,12 +1355,25 @@ export const StreamScreen = ({
                   }
                   sandbox="allow-scripts allow-same-origin"
                   allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
-                  // Default policy sends our origin as Referer. The source's
-                  // player JS allowlists referrer domains (params
-                  // playSiteDomains; the direct-player toggle is hidden when
-                  // we are not on it), and the page embed passes because its
-                  // nested player carries the source's own domain instead.
-                  referrerPolicy="no-referrer-when-downgrade"
+                  // The referer gate, re-derived live 2026-12-12 from their
+                  // current player bundle (initPlayerEnv + judgeValid in the
+                  // statics): a FRAMED load with a referrer is judged against
+                  // params playSiteDomains and refused with the icode-201
+                  // stub, but a framed load with NO referrer sets
+                  // isExistRef false and their judgeValid returns early -
+                  // the gate never fires. A cross-site iframe navigation
+                  // under policy "same-origin" sends no Referer header, so
+                  // document.referrer stays empty and their player boots
+                  // from ANY origin (verified live: params + match/detail
+                  // + the full hls/xgplayer script stack all loaded
+                  // referer-less, twice, back to back with "no-referrer"
+                  // and "same-origin"). The same policy also keeps the
+                  // Referer on the player's own same-origin API calls,
+                  // matching what their embedded player sends from their
+                  // own mirrors - the minimal delta. Page mode keeps the
+                  // default policy: the match page's handoff is their own
+                  // code and never needed our help passing.
+                  referrerPolicy={embedMode === "player" ? "same-origin" : "no-referrer-when-downgrade"}
                   onLoad={() => {
                     setEmbedLoads((count) => count + 1);
                     setEmbedReady(true);
@@ -1614,7 +1618,7 @@ export const StreamScreen = ({
               >
             {playing ? (
               <>
-                {embedMode === "page" && (streamOptions.length > 0 || timChannels.length > 0) ? (
+                {streamOptions.length > 0 || timChannels.length > 0 ? (
                   <ServerMenu
                     options={streamOptions}
                     activeStreamId={activeStreamId}

@@ -16,14 +16,19 @@ import { probePlayerUrl } from "./probe";
  *
  * - `mdata` is just the base64 of `{matchId}_{sportType}`, so it is
  *   constructible straight from the feed's own match data.
- * - The player page's gate is not a domain whitelist: it 401s only when the
- *   request lacks a Referer (re-verified 2026-10-16: a server-side request
- *   with any Referer, even without Sec-Fetch metadata, gets the 200 the
- *   browser gets). A browser embedding this URL as an iframe sends a Referer
- *   automatically - this app's own localhost origin passes - and the
- *   response carries no X-Frame-Options or frame-ancestors at all, so any
- *   origin may frame it. The iframe below must therefore never set
- *   referrerpolicy="no-referrer".
+ * - The player page's gate is client-side and referer-shaped (re-derived
+ *   live 2026-12-12 from their statics: initPlayerEnv reads
+ *   document.referrer, judgeValid refuses with the icode-201 stub only when
+ *   a FRAMED load carries a referrer whose root domain is outside params
+ *   playSiteDomains - isExistRef false means no verdict at all). The watch
+ *   screen mounts the frame with referrerPolicy="same-origin", so the
+ *   cross-site iframe navigation carries no Referer, document.referrer is
+ *   empty, and their player boots from any origin (their edge serves the
+ *   referer-less navigation: re-verified 2026-12-12, the 2026-10-16
+ *   "referer-less = edge 403" fact no longer holds). The iframe below must
+ *   therefore never widen that policy in player mode, and must never set
+ *   referrerpolicy="no-referrer" on the page-mode embed either - the match
+ *   page's own handoff never needed our help passing.
  *
  * One failure stays invisible from the outside (verified live): a malformed
  * `mdata` still answers 200, because the player shell parses it client-side.
@@ -61,7 +66,9 @@ export type PlayerPick =
 /**
  * Picks the first listed player host that provably serves this match's
  * player page, by probing each candidate URL exactly as the iframe will
- * request it (server-side; see src/api/probe.ts) before anything mounts.
+ * request it - referer-less, mirroring the frame's referrerPolicy="same-origin"
+ * navigation (see src/api/probe.ts and the header comment) - before anything
+ * mounts.
  *
  * - The first "reachable" host wins, so a dead listed host never costs a
  *   watchdog round-trip - the frame mounts only on verified ground.
@@ -83,11 +90,11 @@ export const pickPlayerUrl = async (
   hosts: readonly string[],
   source: Omit<PlayerSource, "host">,
 ): Promise<PlayerPick> => {
-  const candidates = hosts; // resolvePlayerHosts already degrades to env-seeded defaults.
+  const candidates = hosts; // usePlayerHosts unions the resolved list with the env-seeded previous generation.
   let refused = false;
   for (const host of candidates) {
     const url = playerUrl({ ...source, host });
-    const probe = await probePlayerUrl(url);
+    const probe = await probePlayerUrl(url, { referrerless: true });
     if (probe.kind === "unknown") return { kind: "embed", url };
     if (probe.kind === "reachable") {
       if (probe.frameBlocked) {

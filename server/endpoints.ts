@@ -112,16 +112,23 @@ const frameBlockedBy = (
 };
 
 /**
- * GET /api/probe-player?url=<https url> - requests a player embed URL exactly
- * as the browser's iframe navigation will (the app's own Referer plus real
- * Sec-Fetch metadata) and reports the HTTP status the host answered with,
- * plus whether the response's framing policy refuses this app's origin, so
- * the watch screen can tell a healthy embed from a 401 text page or a
+ * GET /api/probe-player?url=<https url>[&referrerless=1] - requests a player
+ * embed URL exactly as the browser's iframe navigation will (real Sec-Fetch
+ * metadata, and the app's own Referer - OMITTED when `referrerless=1`, which
+ * is what the watch screen's player-mode iframe actually sends: its
+ * referrerPolicy is "same-origin", so the cross-site navigation carries no
+ * Referer, and the source's edge answers referer-less and referer-carrying
+ * navigations differently per generation - measured 2026-12-12, the current
+ * player hosts 401/403 the referer-less one while the previous generation
+ * serves it) and reports the HTTP status the host answered with, plus
+ * whether the response's framing policy refuses this app's origin, so the
+ * watch screen can tell a healthy embed from a 401 text page or a
  * framing-locked blank before mounting it. 200 with
  * {url, status, ok, frameBlocked}; 502 when the transport failed.
  */
 export const probePlayerEndpoint = async (request: Request): Promise<Response> => {
-  const input = new URL(request.url).searchParams.get("url");
+  const params = new URL(request.url).searchParams;
+  const input = params.get("url");
   if (input === null || input === "") return badRequest("Missing url parameter.");
 
   let target: URL;
@@ -133,9 +140,11 @@ export const probePlayerEndpoint = async (request: Request): Promise<Response> =
   if (!isProbeable(target)) return badRequest("Only public http(s) URLs can be probed.");
 
   // The Referer the real iframe navigation will carry: this app's own origin,
-  // as the request reached the endpoint.
+  // as the request reached the endpoint. Player-mode probes ask for the
+  // referer-less variant to mirror their frame exactly.
   const refererOrigin = new URL(request.url).origin;
-  const referer = `${refererOrigin}/`;
+  const refererless = params.get("referrerless") === "1";
+  const referer = refererless ? null : `${refererOrigin}/`;
 
   try {
     const response = await fetch(target.href, {
@@ -144,7 +153,7 @@ export const probePlayerEndpoint = async (request: Request): Promise<Response> =
         "user-agent": BROWSER_UA,
         accept: "text/html,application/xhtml+xml",
         "accept-language": "en",
-        referer,
+        ...(referer === null ? {} : { referer }),
         "sec-fetch-dest": "iframe",
         "sec-fetch-mode": "navigate",
         "sec-fetch-site": "cross-site",
