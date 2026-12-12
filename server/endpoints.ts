@@ -269,16 +269,39 @@ try {
   FakeURL.createObjectURL = RealURL.createObjectURL;
   FakeURL.revokeObjectURL = RealURL.revokeObjectURL;
   window.URL = FakeURL;
+  // A real Storage object also answers bracket/property reads and writes
+  // (s["k"], s.k, s.k = v) - a bare method object loses their rb-session
+  // chain the moment their code reads a cached key that way (measured live
+  // 2026-12-12: the player booted, stream/detail answered 200, and the
+  // video never left their "signal processing" state until the store
+  // learned property access). The Proxy forwards every property get/set
+  // to the map, like the real thing.
   var makeStore = function () {
     var m = new Map();
-    return {
-      getItem: function (k) { return m.get(String(k)) || null; },
+    var api = {
+      getItem: function (k) { return m.has(String(k)) ? m.get(String(k)) : null; },
       setItem: function (k, v) { m.set(String(k), String(v)); },
       removeItem: function (k) { m.delete(String(k)); },
       clear: function () { m.clear(); },
-      key: function (i) { return Array.from(m.keys())[i] || null; },
-      get length() { return m.size; }
+      key: function (i) { return Array.from(m.keys())[i] || null; }
     };
+    return new Proxy(api, {
+      get: function (t, k) {
+        if (k in t) return t[k];
+        if (k === "length") return m.size;
+        if (typeof k === "string") return m.has(k) ? m.get(k) : null;
+        return undefined;
+      },
+      set: function (t, k, v) { if (typeof k === "string") m.set(k, String(v)); return true; },
+      has: function (t, k) { return k in t || m.has(k); },
+      deleteProperty: function (t, k) { m.delete(k); return true; },
+      getOwnPropertyDescriptor: function (t, k) {
+        if (k in t) return Object.getOwnPropertyDescriptor(t, k);
+        if (typeof k === "string" && m.has(k)) return { value: m.get(k), writable: true, enumerable: true, configurable: true };
+        return undefined;
+      },
+      ownKeys: function () { return Array.from(m.keys()); }
+    });
   };
   var ssStore = makeStore();
   var lsStore = makeStore();
