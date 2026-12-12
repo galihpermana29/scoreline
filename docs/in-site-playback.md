@@ -119,3 +119,18 @@ OPEN QUESTION (measure before building): do the SEGMENTS ride the same gated rel
 S5 is complete as `cloudflare/media-worker` - the worker origin is the isolation boundary (no sandbox), both routes (the spoof-injected player page and the /mp origin-spoofed media rescue) live on it, and the app arms player mode only when `SCORELINE_MEDIA_WORKER_URL` is configured - a staged rollout: unset keeps today's honest page-mode default, set turns in-site playback on.
 Every layer was proven live before it shipped; the full bug log (section-kill, credentials CORS, self-host poisoning, the sandbox verdict) is in `AGENTS.md`'s dated facts and `.scratch/rung3-player/NOTES.md`.
 Deploy is two commands plus one env var; see the worker's wrangler.jsonc comment.
+
+## The egress gate (2026-12-12 late night) - where S5 stands now
+
+Two "keeps spinning" causes were found and separated tonight:
+
+1. **Relative-segment playlists** - fixed in the worker (`/mp` rewrites every segment URI to an absolute `/mp` URL after sniffing `#EXTM3U`; both playlist flavors flow uniformly).
+2. **The relay's egress gate** - the wall. The controlled A/B on the same token URL with the same minimal headers: home IP = `302` accepted (even reused tokens); the deployed Cloudflare Worker = `442 Forbidden (Wan/VWE)` rejected. The rig always worked because its proxies egressed from the home IP; Cloudflare Workers egress from Cloudflare's network with `Cdn-Loop`/`Cf-Worker` headers that runtime controls, and the relay refuses them.
+
+Status:
+- **S5 (the worker) is deployed but dormant**: `SCORELINE_MEDIA_WORKER_URL` is unset, production is back on the honest page-mode default. The staged rollout absorbed the failure exactly as designed.
+- **Vercel egress is the open question**: the token relay accepts it (302), the playlist host refused the consumed test token from home and Vercel alike - token-state confounded. One clean fresh-token test decides whether the media proxy can live on the Vercel app (S5a, with the Hobby bandwidth ceiling) instead.
+- **A home-egress proxy** (any always-on device on the home connection) is proven to work - the rig's exact conditions - but is operator infrastructure.
+- **S6 (own player)** also needs the playlist served through an accepted egress; the same gate applies.
+
+Verification lesson for whoever runs the fresh-token test: the relay tolerates reused tokens from home, so a token the browser already touched is fine for an egress A/B - only the IP varies.
