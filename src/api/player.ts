@@ -16,19 +16,16 @@ import { probePlayerUrl } from "./probe";
  *
  * - `mdata` is just the base64 of `{matchId}_{sportType}`, so it is
  *   constructible straight from the feed's own match data.
- * - The player page's gate is client-side and referer-shaped (re-derived
- *   live 2026-12-12 from their statics: initPlayerEnv reads
- *   document.referrer, judgeValid refuses with the icode-201 stub only when
- *   a FRAMED load carries a referrer whose root domain is outside params
- *   playSiteDomains - isExistRef false means no verdict at all). The watch
- *   screen mounts the frame with referrerPolicy="same-origin", so the
- *   cross-site iframe navigation carries no Referer, document.referrer is
- *   empty, and their player boots from any origin (their edge serves the
- *   referer-less navigation: re-verified 2026-12-12, the 2026-10-16
- *   "referer-less = edge 403" fact no longer holds). The iframe below must
- *   therefore never widen that policy in player mode, and must never set
- *   referrerpolicy="no-referrer" on the page-mode embed either - the match
- *   page's own handoff never needed our help passing.
+ * - The player page's gate is client-side and referer-shaped: the referrer's
+ *   root domain must be inside params playSiteDomains (localhost and the
+ *   operator's own domains are; scoreline.sbs is not), and when the referrer
+ *   is EMPTY their getter falls back to the parent's origin anyway - the
+ *   referer-less hole refuted 2026-12-12, see the dated fact - so the
+ *   direct player only ever works from an allowlisted origin, and the watch
+ *   screen gates its toggle on exactly that list. The iframe must therefore
+ *   keep the default referrer policy: an empty document.referrer buys
+ *   nothing, and the page-mode embed's handoff never needed our help
+ *   passing either.
  *
  * One failure stays invisible from the outside (verified live): a malformed
  * `mdata` still answers 200, because the player shell parses it client-side.
@@ -66,9 +63,7 @@ export type PlayerPick =
 /**
  * Picks the first listed player host that provably serves this match's
  * player page, by probing each candidate URL exactly as the iframe will
- * request it - referer-less, mirroring the frame's referrerPolicy="same-origin"
- * navigation (see src/api/probe.ts and the header comment) - before anything
- * mounts.
+ * request it (server-side; see src/api/probe.ts) before anything mounts.
  *
  * - The first "reachable" host wins, so a dead listed host never costs a
  *   watchdog round-trip - the frame mounts only on verified ground.
@@ -85,6 +80,14 @@ export type PlayerPick =
  *   claims to be healthy.
  * - No host answered at all: reported the same way; their match page is the
  *   remaining path to the stream.
+ *
+ * The probe mirrors the frame's default referrer-carrying navigation. The
+ * referer-less mirror (`referrerless: true` on probePlayerUrl, kept for a
+ * future proxy rung whose frame would be referer-less) was shipped once on
+ * the theory that an empty document.referrer slips past their gate and was
+ * refuted the same evening: their referrer getter falls back to the parent's
+ * origin when the referrer is empty, so the 201 stub fires either way (see
+ * the 2026-12-12 dated fact).
  */
 export const pickPlayerUrl = async (
   hosts: readonly string[],
@@ -94,7 +97,7 @@ export const pickPlayerUrl = async (
   let refused = false;
   for (const host of candidates) {
     const url = playerUrl({ ...source, host });
-    const probe = await probePlayerUrl(url, { referrerless: true });
+    const probe = await probePlayerUrl(url);
     if (probe.kind === "unknown") return { kind: "embed", url };
     if (probe.kind === "reachable") {
       if (probe.frameBlocked) {
