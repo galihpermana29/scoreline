@@ -16,16 +16,17 @@ import { probePlayerUrl } from "./probe";
  *
  * - `mdata` is just the base64 of `{matchId}_{sportType}`, so it is
  *   constructible straight from the feed's own match data.
- * - The player page's gate is client-side and referer-shaped: the referrer's
- *   root domain must be inside params playSiteDomains (localhost and the
- *   operator's own domains are; scoreline.sbs is not), and when the referrer
- *   is EMPTY their getter falls back to the parent's origin anyway - the
- *   referer-less hole refuted 2026-12-12, see the dated fact - so the
- *   direct player only ever works from an allowlisted origin, and the watch
- *   screen gates its toggle on exactly that list. The iframe must therefore
- *   keep the default referrer policy: an empty document.referrer buys
- *   nothing, and the page-mode embed's handoff never needed our help
- *   passing either.
+ * - The player page's gate reads the referrer's root domain against params
+ *   playSiteDomains, preferring window.location.ancestorOrigins over
+ *   document.referrer (behaviorally proven 2026-12-12: referrer policies,
+ *   a document.referrer redefine and a document.location shadow all change
+ *   nothing - the getter reads the unforgeable window.location). No client
+ *   attribute passes it from a foreign origin; the watch screen therefore
+ *   mounts the same-origin proxy URL (playerProxyUrl below, served by
+ *   /api/live-player), whose injected gate spoof wraps window.URL - the one
+ *   ordinary-global choke point the verdict passes through - so the
+ *   claimed referrer resolves to an allowlisted mirror and their player
+ *   boots (rung 3, verified live from a non-allowlisted origin).
  *
  * One failure stays invisible from the outside (verified live): a malformed
  * `mdata` still answers 200, because the player shell parses it client-side.
@@ -54,9 +55,45 @@ export const playerUrl = ({ host, lang, matchId, sportType }: PlayerSource): str
   return `https://${host}/${lang}/player.html?mdata=${mdata}&ilang=${lang}`;
 };
 
+/**
+ * The same-origin proxy URL the watch screen actually MOUNTS for player
+ * mode (rung 3, built 2026-12-12 night): /{lang}/player.html?host=... is
+ * served by /api/live-player, which fetches the picked player host's page,
+ * injects the gate spoof before any of their code runs, and answers with a
+ * CSP sandbox so their ad code stays in an opaque origin off the app. The
+ * path must mirror the player page's own route shape - the page's NUXT
+ * router only mounts the player component at /{lang}/player.html, and a
+ * path-mangled copy boots the layout but never mounts the player.
+ */
+export const playerProxyUrl = ({ host, lang, matchId, sportType }: PlayerSource, spoof: string): string => {
+  const mdata = btoa(`${matchId}_${sportType}`);
+  const params = new URLSearchParams({ host, mdata, ilang: lang, spoof });
+  return `/${lang}/player.html?${params.toString()}`;
+};
+
+/**
+ * The origin the gate spoof claims to be. The verdict compares the claimed
+ * referrer's root domain against params playSiteDomains, so any of the
+ * operator's own domains passes: prefer a real mirror origin from the
+ * quiet-mirror resolution when one exists, else claim the first operator
+ * domain in the decoded allowlist (localhost and LAN entries only pass in
+ * dev, and the xxx- rows are their blocklist, not theirs-to-claim). Null
+ * when nothing is decoded: player mode then stays unavailable.
+ */
+export const gateSpoofOrigin = (
+  mirrorOrigins: readonly string[],
+  playSiteDomains: readonly string[] | null,
+): string | null => {
+  if (mirrorOrigins.length > 0) return mirrorOrigins[0] ?? null;
+  const domain = playSiteDomains?.find(
+    (entry) => entry.includes(".") && !entry.startsWith("localhost") && !entry.startsWith("xxx-") && !/^\d/.test(entry),
+  );
+  return domain === undefined ? null : `https://${domain}/`;
+};
+
 /** What pickPlayerUrl decided for one match. */
 export type PlayerPick =
-  | { kind: "embed"; url: string }
+  | { kind: "embed"; url: string; host: string }
   | { kind: "refused"; hosts: readonly string[] }
   | { kind: "unreachable"; hosts: readonly string[] };
 
@@ -81,13 +118,14 @@ export type PlayerPick =
  * - No host answered at all: reported the same way; their match page is the
  *   remaining path to the stream.
  *
- * The probe mirrors the frame's default referrer-carrying navigation. The
- * referer-less mirror (`referrerless: true` on probePlayerUrl, kept for a
- * future proxy rung whose frame would be referer-less) was shipped once on
- * the theory that an empty document.referrer slips past their gate and was
- * refuted the same evening: their referrer getter falls back to the parent's
- * origin when the referrer is empty, so the 201 stub fires either way (see
- * the 2026-12-12 dated fact).
+ * The probe mirrors what the mount actually fetches: the watch screen mounts
+ * the same-origin proxy URL, whose server-side fetch carries a Referer to the
+ * player host exactly like this probe - so a host that answers the probe
+ * answers the proxy too (the edge's referer-less 401/403 moods never apply,
+ * the proxy is the one carrying the Referer; and the client-side referer gate
+ * is handled by the spoof the proxy injects, not by the navigation). The
+ * referer-less probe variant (`referrerless: true`) stays available for a
+ * future frame that is genuinely referer-less.
  */
 export const pickPlayerUrl = async (
   hosts: readonly string[],
@@ -98,13 +136,13 @@ export const pickPlayerUrl = async (
   for (const host of candidates) {
     const url = playerUrl({ ...source, host });
     const probe = await probePlayerUrl(url);
-    if (probe.kind === "unknown") return { kind: "embed", url };
+    if (probe.kind === "unknown") return { kind: "embed", url, host };
     if (probe.kind === "reachable") {
       if (probe.frameBlocked) {
         refused = true; // served, but the browser may not frame it
         continue;
       }
-      return { kind: "embed", url };
+      return { kind: "embed", url, host };
     }
     if (probe.kind === "refused") refused = true;
     // Unreachable: this host is not serving the page; try the next listed.
