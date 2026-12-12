@@ -72,11 +72,53 @@ export const configEndpoint = (env?: Env): Response =>
   });
 
 /**
+ * True when the response's framing policy forbids this app's origin from
+ * embedding the URL. The framing-lock era arrived 2026-12-12: the source's
+ * match pages and every mirror front answer 200 but carry
+ * `X-Frame-Options: SAMEORIGIN` plus `CSP frame-ancestors 'self'`, so the
+ * browser refuses to render the frame while its load event still fires - a
+ * blank frame no client can tell from a healthy one. The probe fetch
+ * receives the same framing headers the iframe navigation will, so the
+ * verdict is decided before anything mounts. No framing headers = frameable.
+ * `ALLOW-FROM` is legacy and Chromium ignores it; so does this.
+ */
+const frameBlockedBy = (
+  xFrameOptions: string | null,
+  contentSecurityPolicy: string | null,
+  embedderOrigin: string,
+): boolean => {
+  const xfo = (xFrameOptions ?? "").toLowerCase();
+  if (xfo.includes("deny") || xfo.includes("sameorigin")) return true;
+  const directives = (contentSecurityPolicy ?? "").match(/frame-ancestors[^;]*/gi);
+  if (directives === null) return false;
+  let embedderHost = "";
+  try {
+    embedderHost = new URL(embedderOrigin).hostname;
+  } catch {
+    return false;
+  }
+  // Every frame-ancestors directive must allow us; one that lists neither `*`
+  // nor this app's origin/host is a lock.
+  for (const directive of directives) {
+    const sources = directive.replace(/frame-ancestors/gi, "").trim().split(/\s+/);
+    if (sources.includes("*")) continue;
+    const allowsUs = sources.some((source) => {
+      const bare = source.replace(/^'/, "").replace(/\/$/, "");
+      return source === embedderOrigin || bare === embedderOrigin || bare === embedderHost;
+    });
+    if (!allowsUs) return true;
+  }
+  return false;
+};
+
+/**
  * GET /api/probe-player?url=<https url> - requests a player embed URL exactly
  * as the browser's iframe navigation will (the app's own Referer plus real
- * Sec-Fetch metadata) and reports the HTTP status the host answered with, so
- * the watch screen can tell a healthy player from a 401 text page before
- * mounting it. 200 with {url, status, ok}; 502 when the transport failed.
+ * Sec-Fetch metadata) and reports the HTTP status the host answered with,
+ * plus whether the response's framing policy refuses this app's origin, so
+ * the watch screen can tell a healthy embed from a 401 text page or a
+ * framing-locked blank before mounting it. 200 with
+ * {url, status, ok, frameBlocked}; 502 when the transport failed.
  */
 export const probePlayerEndpoint = async (request: Request): Promise<Response> => {
   const input = new URL(request.url).searchParams.get("url");
@@ -92,7 +134,8 @@ export const probePlayerEndpoint = async (request: Request): Promise<Response> =
 
   // The Referer the real iframe navigation will carry: this app's own origin,
   // as the request reached the endpoint.
-  const referer = `${new URL(request.url).origin}/`;
+  const refererOrigin = new URL(request.url).origin;
+  const referer = `${refererOrigin}/`;
 
   try {
     const response = await fetch(target.href, {
@@ -110,7 +153,16 @@ export const probePlayerEndpoint = async (request: Request): Promise<Response> =
     });
     // Free the socket; only the status line matters.
     await response.body?.cancel().catch(() => undefined);
-    return jsonResponse({ url: response.url, status: response.status, ok: response.ok });
+    return jsonResponse({
+      url: response.url,
+      status: response.status,
+      ok: response.ok,
+      frameBlocked: frameBlockedBy(
+        response.headers.get("x-frame-options"),
+        response.headers.get("content-security-policy"),
+        refererOrigin,
+      ),
+    });
   } catch (error: unknown) {
     const message =
       error instanceof Error && error.name === "TimeoutError"

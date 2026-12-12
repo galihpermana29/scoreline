@@ -11,6 +11,7 @@ import { cachedPlaySiteDomains, isEmbedOriginAllowlisted } from "../api/source-s
 import { useEntryOrigin } from "../lib/useEntryOrigin";
 import { pickPlayerUrl } from "../api/player";
 import { pickNoAdMirrorUrl } from "../api/no-ad-mirror";
+import { checkPageEmbed, type PageEmbedCheck } from "../api/page-embed";
 import { fetchMatchStreams, postStreamSwitch, type StreamOption } from "../api/streams";
 import { fetchTimEvents, timSandboxTokens, type TimChannel } from "../api/timstreams";
 import { timChannelsFor } from "../domain/timMatch";
@@ -558,6 +559,34 @@ export const StreamScreen = ({
     playing && embedMode === "page" && hideAds && !noAdPending && noAdPick !== null && noAdPick.key === noAdKey
       ? noAdPick.url
       : null;
+
+  // The entry page's own pre-mount check (rung 2 of the escalation ladder,
+  // shipped 2026-12-12): the source locked framing to itself across its
+  // whole family, so a "healthy" 200 match page can still be a frame the
+  // browser refuses to render - blank white, load event fired, invisible
+  // to the load watchdog. The probe reads the framing headers the iframe
+  // navigation will receive, so the refusal is known before anything mounts.
+  // Keyed like the other picks so every remount re-checks (and self-heals
+  // the day the operator loosens the lock), a mode switch never replays the
+  // previous check, and a held verdict for the same key is a no-op.
+  const [pageCheck, setPageCheck] = useState<{ key: string; verdict: PageEmbedCheck } | null>(null);
+  const pageCheckKey = `${embedEpoch}:${href}:${origin}`;
+  useEffect(() => {
+    if (!playing || embedMode !== "page" || timChannel !== null) return;
+    if (pageCheck !== null && pageCheck.key === pageCheckKey) return;
+    let cancelled = false;
+    void checkPageEmbed(sourceUrl(href, origin)).then((verdict) => {
+      if (!cancelled) setPageCheck({ key: pageCheckKey, verdict });
+    });
+    return () => {
+      cancelled = true;
+    };
+    // origin is a fresh closure each render but stable in behaviour; the key
+    // carries every input that matters. pageCheck is the guard that makes
+    // re-runs no-ops, exactly like playerPick and noAdPick above.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playing, embedMode, pageCheckKey, timChannel, pageCheck]);
+
   const toggleHideAds = () => {
     setNoAdSuppressed(false);
     setQuietNotice(null);
@@ -577,9 +606,31 @@ export const StreamScreen = ({
 
   // The frame mounts only on verified ground in player mode, and only after
   // the quiet-mirror probe in page mode when Ads guard is on. While a probe
-  // is choosing, the loading overlay stands in for the frame.
-  const embedMounted = embedMode === "page" ? !noAdPending : playerPickUrl !== null;
-  const embedSrc = playerPickUrl ?? noAdUrl ?? sourceUrl(href, origin);
+  // is choosing, the loading overlay stands in for the frame. The entry
+  // page's own check (rung 2) gates the plain entry embed the same way: a
+  // framing-locked page never mounts at all, and the stage offers the
+  // source page in a new tab instead - top-level navigation ignores every
+  // framing rule, so that path works for exactly as long as their site does.
+  const pageBlockedPending =
+    playing &&
+    embedMode === "page" &&
+    timChannel === null &&
+    noAdUrl === null &&
+    !noAdPending &&
+    (pageCheck === null || pageCheck.key !== pageCheckKey);
+  const pageBlocked =
+    playing &&
+    embedMode === "page" &&
+    timChannel === null &&
+    noAdUrl === null &&
+    !pageBlockedPending &&
+    pageCheck !== null &&
+    pageCheck.key === pageCheckKey &&
+    pageCheck.verdict.kind === "frame-blocked";
+  const entryEmbedUrl =
+    pageCheck !== null && pageCheck.key === pageCheckKey && pageCheck.verdict.kind === "embed" ? pageCheck.verdict.url : null;
+  const embedMounted = embedMode === "page" ? !noAdPending && !pageBlockedPending && !pageBlocked : playerPickUrl !== null;
+  const embedSrc = playerPickUrl ?? noAdUrl ?? entryEmbedUrl ?? sourceUrl(href, origin);
   const pageVideo = noAdUrl !== null ? PAGE_EMBED_VIDEO_CLEAN : PAGE_EMBED_VIDEO;
 
   // The stream-server chips for the page embed. The list is their own data
@@ -1005,6 +1056,14 @@ export const StreamScreen = ({
     remountEmbed(true);
   };
 
+  // Rung 2 of the escalation ladder (2026-12-12): the source locked framing
+  // to itself, so their page is the only place the stream plays. Top-level
+  // navigation ignores X-Frame-Options and frame-ancestors entirely - a new
+  // tab works for exactly as long as their site works in a normal browser.
+  const openOnSource = () => {
+    window.open(sourceUrl(href, origin), "_blank", "noopener");
+  };
+
   // Watchdog: a mounted frame that never signals load within the window is
   // treated as a dead or rotated host. A quiet mirror that stalls is dropped
   // for this mount and the entry page takes over (mask included); that does
@@ -1020,6 +1079,10 @@ export const StreamScreen = ({
     // Nothing to watch yet while a probe is still choosing the host.
     if (embedMode === "player" && playerPickUrl === null) return;
     if (noAdPending) return;
+    // The entry page's framing check (rung 2) owns the window while it is
+    // deciding, and a framing-locked page never mounts a frame at all - the
+    // blocked notice is the state, not a stall to retry.
+    if (pageBlockedPending || pageBlocked) return;
     const timer = window.setTimeout(() => {
       if (noAdUrl !== null) {
         setQuietNotice("The quieter mirror did not answer - showing the usual page, with the banner bands masked.");
@@ -1039,7 +1102,7 @@ export const StreamScreen = ({
     // reloadOrigin is a fresh closure each render but stable in behaviour;
     // epoch is included so a remount re-arms the timer.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [playing, embedReady, embedEpoch, embedFailures, reloadOrigin, noAdPending, noAdUrl, timChannel]);
+  }, [playing, embedReady, embedEpoch, embedFailures, reloadOrigin, noAdPending, noAdUrl, timChannel, pageBlockedPending, pageBlocked]);
 
   /**
    * Maximize the shell in the best mode the browser offers. Native first -
@@ -1102,6 +1165,8 @@ export const StreamScreen = ({
       ? { label: "TS stream", tone: "live" as const, title: "A channel from the tim-streams second source is on stage, in its own player" }
       : embedFailures >= 2
       ? { label: "Source unreachable", tone: "warn" as const, title: "The live source is not answering; retrying is available below the player" }
+      : pageBlocked
+      ? { label: "Source locked", tone: "warn" as const, title: "The source's pages refuse to be embedded (framing locked to their own site) - the stage offers their page in a new tab instead" }
       : embedMode === "player"
         ? { label: "Live player", tone: "live" as const, title: "The source site's bare player page is embedded directly, on the first listed player host that provably serves it" }
         : { label: "Live page embed", tone: "live" as const, title: "The source site's full match page is embedded, on its currently resolved domain" }
@@ -1310,13 +1375,22 @@ export const StreamScreen = ({
                     setEmbedReady(true);
                   }}
                 />
+              ) : pageBlocked ? (
+                <div className="player-embed-failed" data-tv-row="stage">
+                  <Notice
+                    icon="🔒"
+                    title="The source no longer allows in-page playback"
+                    body="Their match pages refuse to be embedded by any other site, so the stream plays on their own page. It opens in a new tab; close it to come back here."
+                    action={{ label: "Open on the source", onClick: openOnSource }}
+                  />
+                </div>
               ) : null}
               {/* The kick cover: hides the shell-sized mount geometry and the
                   relayout tail until the crop has snapped in, then fades -
                   so the first thing the visitor sees is the centered video,
                   not the frame's plain page. Source embed only: a second-
                   source frame fills the shell as-is. */}
-              {!timMounted && embedMode === "page" && zoom ? (
+              {!timMounted && embedMode === "page" && zoom && embedMounted ? (
                 <div aria-hidden className={`player-embed-kick-cover${zoomKickDone ? " is-done" : ""}`} />
               ) : null}
               {!timMounted && pageZoomStyle !== undefined && embedMounted && hideAds && noAdUrl === null ? (
@@ -1338,12 +1412,12 @@ export const StreamScreen = ({
                   />
                 </>
               ) : null}
-              {!embedReady ? (
+              {!embedReady && !pageBlocked ? (
                 <div className="player-embed-loading" role="status">
                   <span className="player-note-dot" />
                   {timMounted
                     ? "Connecting to the second source…"
-                    : (embedMode === "player" && !embedMounted) || noAdPending
+                    : (embedMode === "player" && !embedMounted) || noAdPending || pageBlockedPending
                     ? "Verifying the live source…"
                     : embedFailures === 0
                       ? "Connecting to live source…"

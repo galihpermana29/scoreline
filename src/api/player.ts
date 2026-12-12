@@ -68,9 +68,14 @@ export type PlayerPick =
  * - "unknown" (no prober deployed) embeds the first candidate as before:
  *   absence of evidence is not failure, and the load watchdog still judges
  *   the mounted frame.
- * - Every host refused (401/403): the gate turned against this embed, and
- *   no host will serve it - reported so the caller falls back to their full
- *   match page instead of mounting a blank frame that claims to be healthy.
+ * - A "reachable" host whose response forbids framing (the framing-lock era,
+ *   2026-12-12: `X-Frame-Options: SAMEORIGIN` + `frame-ancestors 'self'`)
+ *   is counted with the refusals: the browser would mount a blank frame that
+ *   claims to be healthy, so no host serving that policy is ever mounted.
+ * - Every host refused (401/403, or framing-locked): the gate turned against
+ *   this embed, and no host will serve it - reported so the caller falls
+ *   back to their full match page instead of mounting a blank frame that
+ *   claims to be healthy.
  * - No host answered at all: reported the same way; their match page is the
  *   remaining path to the stream.
  */
@@ -83,7 +88,14 @@ export const pickPlayerUrl = async (
   for (const host of candidates) {
     const url = playerUrl({ ...source, host });
     const probe = await probePlayerUrl(url);
-    if (probe.kind === "reachable" || probe.kind === "unknown") return { kind: "embed", url };
+    if (probe.kind === "unknown") return { kind: "embed", url };
+    if (probe.kind === "reachable") {
+      if (probe.frameBlocked) {
+        refused = true; // served, but the browser may not frame it
+        continue;
+      }
+      return { kind: "embed", url };
+    }
     if (probe.kind === "refused") refused = true;
     // Unreachable: this host is not serving the page; try the next listed.
   }
