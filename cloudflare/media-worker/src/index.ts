@@ -182,6 +182,40 @@ const playerPage = async (request: Request, params: PageParams, pathname: string
   });
 };
 
+/**
+ * Rewrites an HLS playlist so EVERY media URI becomes an absolute /mp URL on
+ * this worker. The relay's playlists come in two flavors - absolute segment
+ * URLs on the relay host (those fail browser CORS and the injected rescue
+ * wrappers learn to send them through /mp) and RELATIVE segment names
+ * (measured live 2026-12-12 night: `1797083393692.json?...` - hls resolves
+ * those against the playlist's own URL, which is this worker's /mp route,
+ * so they land on the worker's root and 404 forever - the "keeps spinning"
+ * report). Rewriting the playlist makes both flavors uniform: every byte of
+ * media flows through the origin-spoofed proxy, no browser-side learning
+ * needed for segments. URI="..." attributes (keys, maps, renditions) are
+ * rewritten the same way.
+ */
+const rewritePlaylist = (text: string, baseUrl: string, mediaHost: string, workerOrigin: string): string => {
+  const toProxy = (raw: string): string => {
+    try {
+      const absolute = new URL(raw, baseUrl).href;
+      return `${workerOrigin}/mp?u=${encodeURIComponent(absolute)}&h=${encodeURIComponent(mediaHost)}`;
+    } catch {
+      return raw;
+    }
+  };
+  const rewriteUriAttributes = (line: string): string =>
+    line.replace(/URI="([^"]+)"/g, (_match, uri: string) => `URI="${toProxy(uri)}"`);
+  return text
+    .split(/\r?\n/)
+    .map((line) => {
+      if (line.trim() === "") return line;
+      if (line.startsWith("#")) return rewriteUriAttributes(line);
+      return toProxy(line.trim());
+    })
+    .join("\n");
+};
+
 /** GET /mp - the origin-spoofed media proxy with credentialed CORS. */
 const mediaProxy = async (request: Request): Promise<Response> => {
   const params = new URL(request.url).searchParams;
@@ -220,7 +254,67 @@ const mediaProxy = async (request: Request): Promise<Response> => {
     const value = upstreamResponse.headers.get(passthrough);
     if (value !== null) out.set(passthrough, value);
   }
-  return new Response(upstreamResponse.body, { status: upstreamResponse.status, headers: out });
+
+  // Playlist sniffing: read the first chunk of every response - a playlist
+  // starts with #EXTM3U and gets rewritten (its own content-type disguise
+  // varies: m3u8, json, even text/html, so the bytes are the only truth);
+  // anything else (segments are multi-megabyte) is streamed through
+  // untouched with the first chunk prepended.
+  if (upstreamResponse.body === null) {
+    return new Response(null, { status: upstreamResponse.status, headers: out });
+  }
+  const reader = upstreamResponse.body.getReader();
+  const first = await reader.read();
+  if (first.done) {
+    return new Response(null, { status: upstreamResponse.status, headers: out });
+  }
+  const head = new TextDecoder().decode(first.value.slice(0, 16));
+  if (head.includes("#EXTM3U")) {
+    const chunks: Uint8Array[] = [first.value];
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+    }
+    const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    const text = new TextDecoder().decode(merged);
+    const rewritten = rewritePlaylist(
+      text,
+      upstreamResponse.url,
+      mediaHost,
+      new URL(request.url).origin,
+    );
+    out.set("content-type", "application/vnd.apple.mpegurl");
+    out.delete("content-length");
+    return new Response(rewritten, { status: upstreamResponse.status, headers: out });
+  }
+  const rest = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(first.value);
+      void (async () => {
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            controller.enqueue(value);
+          }
+          controller.close();
+        } catch (error) {
+          controller.error(error);
+        }
+      })();
+    },
+    cancel() {
+      void reader.cancel();
+    },
+  });
+  return new Response(rest, { status: upstreamResponse.status, headers: out });
 };
 
 const PAGE_ROUTE = /^\/[a-z][a-z]\/player\.html$/;
