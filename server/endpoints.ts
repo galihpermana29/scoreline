@@ -36,6 +36,10 @@ const envList = (name: string, env?: Env): string[] =>
     .map((host) => host.trim())
     .filter((host) => host !== "");
 
+/** Reads one env value, trimmed (single-URL settings like the media worker). */
+const envValue = (name: string, env?: Env): string =>
+  ((env ?? processEnv())[name] ?? "").trim();
+
 const jsonResponse = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), {
     status,
@@ -69,6 +73,9 @@ export const configEndpoint = (env?: Env): Response =>
     apiHosts: envList("SCORELINE_API_HOSTS", env),
     playerHosts: envList("SCORELINE_PLAYER_HOSTS", env),
     timApiHosts: envList("SCORELINE_TIM_API_HOSTS", env),
+    // The media worker's origin (cloudflare/media-worker). Unset = player
+    // mode stays unavailable; the app degrades to the honest page mode.
+    mediaWorkerUrl: envValue("SCORELINE_MEDIA_WORKER_URL", env),
   });
 
 /**

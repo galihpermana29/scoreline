@@ -56,19 +56,26 @@ export const playerUrl = ({ host, lang, matchId, sportType }: PlayerSource): str
 };
 
 /**
- * The same-origin proxy URL the watch screen actually MOUNTS for player
- * mode (rung 3, built 2026-12-12 night): /{lang}/player.html?host=... is
- * served by /api/live-player, which fetches the picked player host's page,
- * injects the gate spoof before any of their code runs, and answers with a
- * CSP sandbox so their ad code stays in an opaque origin off the app. The
- * path must mirror the player page's own route shape - the page's NUXT
- * router only mounts the player component at /{lang}/player.html, and a
- * path-mangled copy boots the layout but never mounts the player.
+ * The MEDIA WORKER URL the watch screen actually MOUNTS for player mode
+ * (rung 3, proven live end to end 2026-12-12 night): the worker at
+ * cloudflare/media-worker serves the picked player host's page with the gate
+ * spoof injected before any of their code runs, plus the /mp media rescue.
+ * The worker's OWN origin is the isolation boundary - their ad code runs
+ * there, off the app origin - so no sandbox is used (the opaque sandbox
+ * stalls their player on its processing screen even while segments stream;
+ * measured both ways). The path must mirror the player page's own route
+ * shape - the page's NUXT router only mounts the player component at
+ * /{lang}/player.html, and a path-mangled copy boots the layout but never
+ * mounts the player.
  */
-export const playerProxyUrl = ({ host, lang, matchId, sportType }: PlayerSource, spoof: string): string => {
+export const playerProxyUrl = (
+  workerOrigin: string,
+  { host, lang, matchId, sportType }: PlayerSource,
+  spoof: string,
+): string => {
   const mdata = btoa(`${matchId}_${sportType}`);
   const params = new URLSearchParams({ host, mdata, ilang: lang, spoof });
-  return `/${lang}/player.html?${params.toString()}`;
+  return `${workerOrigin.replace(/\/+$/, "")}/${lang}/player.html?${params.toString()}`;
 };
 
 /**

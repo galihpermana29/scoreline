@@ -53,9 +53,11 @@ type ServerDefaults = {
    * an error.
    */
   timApiHosts: readonly string[];
+  /** The media worker's origin - empty when not deployed/configured. */
+  mediaWorkerUrl: string;
 };
 
-const EMPTY_DEFAULTS: ServerDefaults = { entryHosts: [], redirectingEntryHosts: [], apiHosts: [], playerHosts: [], timApiHosts: [] };
+const EMPTY_DEFAULTS: ServerDefaults = { entryHosts: [], redirectingEntryHosts: [], apiHosts: [], playerHosts: [], timApiHosts: [], mediaWorkerUrl: "" };
 
 let serverDefaults: Promise<ServerDefaults> | null = null;
 
@@ -82,6 +84,16 @@ const loadServerDefaults = (): Promise<ServerDefaults> => {
  * var is unset, and the tim feature then resolves to "no extra channels".
  */
 export const timApiOrigins = async (): Promise<readonly string[]> => (await loadServerDefaults()).timApiHosts;
+
+/**
+ * The media worker's origin (cloudflare/media-worker - the rung-3 player
+ * proxy with the media rescue, proven live end to end 2026-12-12). Env-seeded
+ * only: the worker is deployed from its own wrangler project and its URL is
+ * a deployment decision, not something to discover. Empty when the env var
+ * is unset or the middleware is absent - player mode then stays
+ * unavailable and the watch screen degrades to the honest page mode.
+ */
+export const mediaWorkerOrigin = async (): Promise<string> => (await loadServerDefaults()).mediaWorkerUrl;
 
 /**
  * The env-seeded player hosts - the previous generation(s) the operator has

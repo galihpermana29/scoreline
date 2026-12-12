@@ -113,3 +113,9 @@ Continuations:
 - **S5a - media proxy through the edge.** Inject fetch/XHR wrappers mapping their media URLs to our endpoint, which fetches upstream with the player-host Origin/Referer server-side and streams back.
 OPEN QUESTION (measure before building): do the SEGMENTS ride the same gated relay - then all video bytes flow through Vercel and the plan's bandwidth limit is the constraint - or an open CDN after the playlist - then only the tiny playlist proxies through and the cost is nothing.
 - **S6 - own player.** Replicate the stream/detail blob decryption, proxy only what is gated, play the rest directly. The end state with full control; the deepest build.
+
+## Status after the final build (2026-12-12, ~13:20 UTC)
+
+S5 is complete as `cloudflare/media-worker` - the worker origin is the isolation boundary (no sandbox), both routes (the spoof-injected player page and the /mp origin-spoofed media rescue) live on it, and the app arms player mode only when `SCORELINE_MEDIA_WORKER_URL` is configured - a staged rollout: unset keeps today's honest page-mode default, set turns in-site playback on.
+Every layer was proven live before it shipped; the full bug log (section-kill, credentials CORS, self-host poisoning, the sandbox verdict) is in `AGENTS.md`'s dated facts and `.scratch/rung3-player/NOTES.md`.
+Deploy is two commands plus one env var; see the worker's wrangler.jsonc comment.
