@@ -7,7 +7,7 @@ import { MORPH_SPRING, MatchCard, Shelf, StatusBadge, kickoffLabel, type OpenMat
 import { Icon } from "../components/icons";
 import { Crest, Notice } from "../components/ui";
 import { parseMatchRoute, sourceUrl } from "../lib/route";
-import { cachedPlaySiteDomains } from "../api/source-sites";
+import { cachedPlaySiteDomains, mediaWorkerOrigin } from "../api/source-sites";
 import { useEntryOrigin } from "../lib/useEntryOrigin";
 import { gateSpoofOrigin, pickPlayerUrl, playerProxyUrl } from "../api/player";
 import { pickNoAdMirrorUrl } from "../api/no-ad-mirror";
@@ -407,14 +407,13 @@ export const StreamScreen = ({
   // direct player needs the route's language and match id plus the feed's
   // numeric sport id to build mdata; without any of those the page mode is
   // the only constructible option.
-  // The gate spoof's claimed origin (rung 3, built 2026-12-12 night): the
-  // player mode mounts the same-origin proxy (/api/live-player), whose
+  // The gate spoof's claimed origin (rung 3, proven live 2026-12-12): the
+  // player mode mounts the MEDIA WORKER's proxied player page, whose
   // injected window.URL wrap needs an allowlisted origin to claim. It comes
   // from the same decodes the rest of the pipeline uses - a quiet mirror
   // origin when one exists, else an operator domain off the playSiteDomains
-  // list. Player mode exists wherever the route's numeric ids and a
-  // claimable origin are both available; the allowlist no longer gates the
-  // toggle because the proxy settles the gate itself.
+  // list. Player mode exists wherever the route's numeric ids, a claimable
+  // origin and the deployed media worker are all available.
   const [playSiteDomains, setPlaySiteDomains] = useState<readonly string[] | null>(() => cachedPlaySiteDomains());
   useEffect(() => {
     setPlaySiteDomains(cachedPlaySiteDomains());
@@ -423,18 +422,34 @@ export const StreamScreen = ({
   }, [playerHosts]);
   const spoofOrigin = gateSpoofOrigin(noAdOrigins, playSiteDomains);
 
+  // The media worker's origin (cloudflare/media-worker, env-seeded through
+  // /api/config; empty until it is deployed and configured). Resolves in
+  // one small config fetch - fast enough that the play click almost always
+  // finds it ready, and the arm below switches a stopped screen over.
+  const [workerOrigin, setWorkerOrigin] = useState("");
+  useEffect(() => {
+    let cancelled = false;
+    void mediaWorkerOrigin().then((origin) => {
+      if (!cancelled) setWorkerOrigin(origin);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const route = parseMatchRoute(href);
-  const canPlayer = route !== null && match.sportId !== undefined && spoofOrigin !== null;
-  // Default is page mode until the media layer is solved (2026-12-12 night):
-  // the proxy passes the referer gate and their player boots fully inside it,
-  // but the media relay family (the token/cfall hosts) refuses every browser
-  // origin except the player host's own - the playlist fetch dies with
-  // ERR_FAILED inside the proxy while the direct embed plays the same match.
-  // Until the media layer is proxied or the own-player path is built, player
-  // mode would show a booting player that never starts video, so the honest
-  // page mode (framing-lock notice -> open on source) stays the default; the
-  // toggle remains for the hosts where the media relay does answer.
+  const canPlayer = route !== null && match.sportId !== undefined && spoofOrigin !== null && workerOrigin !== "";
   const [mode, setMode] = useState<"player" | "page">("page");
+  // The worker origin arrives a beat after mount; once everything for player
+  // mode is available, arm it once - never overriding a visitor's own pick.
+  const playerArmedRef = useRef(false);
+  useEffect(() => {
+    if (canPlayer && !playerArmedRef.current) {
+      playerArmedRef.current = true;
+      setMode("player");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canPlayer]);
   const embedMode = canPlayer ? mode : "page";
   const setEmbedMode = (next: "player" | "page") => {
     setMode(next);
@@ -468,16 +483,18 @@ export const StreamScreen = ({
 
   // Direct-player selection: probe each listed host's exact embed URL
   // server-side (see pickPlayerUrl) and mount only the first one that
-  // provably serves the page. What mounts is the same-origin PROXY URL
-  // wrapping the picked host (playerProxyUrl): the proxy carries the
-  // Referer to the player host and injects the gate spoof, so the edge's
-  // referer moods and the client referer gate are both settled server-side
-  // of the frame. Candidate order rotates with the epoch so a remount does
-  // not retry the same dead host first.
+  // provably serves the page. What mounts is the MEDIA WORKER URL wrapping
+  // the picked host (playerProxyUrl): the worker carries the Referer to the
+  // player host, injects the gate spoof, and rescues the origin-gated media
+  // relay through its own /mp route - so the edge's referer moods, the
+  // client referer gate and the media origin gate are all settled. Candidate
+  // order rotates with the epoch so a remount does not retry the same dead
+  // host first.
   useEffect(() => {
     if (!playing || embedMode !== "player" || route === null || match.sportId === undefined) return;
     const claimedOrigin = spoofOrigin;
-    if (claimedOrigin === null) return;
+    const mountedOrigin = workerOrigin;
+    if (claimedOrigin === null || mountedOrigin === "") return;
     const key = `${embedEpoch}:${route.lang}:${route.matchId}:${match.sportId}`;
     if (playerPick !== null && playerPick.key === key) return;
     let cancelled = false;
@@ -487,7 +504,7 @@ export const StreamScreen = ({
     void pickPlayerUrl(candidates, source).then((pick) => {
       if (cancelled) return;
       if (pick.kind === "embed") {
-        setPlayerPick({ key, url: playerProxyUrl({ ...source, host: pick.host }, claimedOrigin) });
+        setPlayerPick({ key, url: playerProxyUrl(mountedOrigin, { ...source, host: pick.host }, claimedOrigin) });
         return;
       }
       // Every listed host refused the embed or none answered: the direct
@@ -1189,7 +1206,7 @@ export const StreamScreen = ({
       : pageBlocked
       ? { label: "Source locked", tone: "warn" as const, title: "The source's pages refuse to be embedded (framing locked to their own site) - the stage offers their page in a new tab instead" }
       : embedMode === "player"
-        ? { label: "Live player", tone: "live" as const, title: "The source's bare player page, served through our own proxy with their gate satisfied - on the first listed player host that provably serves it" }
+        ? { label: "Live player", tone: "live" as const, title: "The source's bare player page, served through our media worker with their gates satisfied and the media relay rescued - on the first listed player host that provably serves it" }
         : { label: "Live page embed", tone: "live" as const, title: "The source site's full match page is embedded, on its currently resolved domain" }
     : { label: "Simulated", tone: "idle" as const, title: "This frame plays no video until you press play - it is a local simulation" };
 
@@ -1211,12 +1228,12 @@ export const StreamScreen = ({
           className={embedMode === "player" ? "player-embed-mode-on" : undefined}
           onClick={() => setEmbedMode("player")}
           disabled={!canPlayer}
-          hidden={spoofOrigin === null}
+          hidden={canPlayer ? false : true}
           aria-label="Player embed"
           title={
             canPlayer
-              ? "Embed the source's bare player page through our own proxy - the full frame, ads and all"
-              : "Needs the feed's numeric match and sport ids for this match"
+              ? "Embed the source's bare player page through our media worker - the full frame, ads and all"
+              : "Unavailable: needs the feed's route ids and the media worker (SCORELINE_MEDIA_WORKER_URL)"
           }
         >
           <Icon name="player" size={16} />
@@ -1381,14 +1398,14 @@ export const StreamScreen = ({
                         ? "Live match page from a mirror whose banner config is empty"
                         : "Live match page embedded from the source site"
                   }
-                  // Player mode mounts the same-origin proxy (/api/live-player):
-                  // keep the frame opaque - sandbox WITHOUT allow-same-origin
-                  // plus the response's CSP sandbox header - so their ad and
-                  // player code can never touch the app's origin or storage
-                  // (the proxy's injected shims give their code in-memory
-                  // stores instead). Page mode keeps allow-same-origin: the
+                  // Player mode mounts the MEDIA WORKER origin: their ad and
+                  // player code runs on the worker's domain, off the app
+                  // origin - that IS the isolation, so no sandbox attribute
+                  // (the opaque sandbox stalls their player on its
+                  // processing screen even while segments stream; measured
+                  // both ways 2026-12-12). Page mode keeps its sandbox: the
                   // match page's handoff is their own code and needs it.
-                  sandbox={embedMode === "player" ? "allow-scripts allow-popups" : "allow-scripts allow-same-origin"}
+                  sandbox={embedMode === "player" ? undefined : "allow-scripts allow-same-origin"}
                   allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
                   // Default policy both modes: the referer gate is settled
                   // by the proxy's injected spoof, not by the navigation -

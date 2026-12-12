@@ -1,0 +1,11 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "scoreline-media-worker",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-12"
+  // Deploy (after `npx wrangler login` in this directory):
+  //   npx wrangler deploy
+  // The worker answers on its *.workers.dev URL; set that URL as
+  // SCORELINE_MEDIA_WORKER_URL in the Vercel project's env and the app's
+  // player mode starts using it (unset = player mode stays unavailable).
+}
