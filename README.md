@@ -86,7 +86,9 @@ Environment (all values also documented inline in `docker-compose.yml`):
 | `SCORELINE_MEDIA_WORKER_URL` | no | When unset, the server self-seeds it with its own origin - this deployment IS the media worker. |
 
 LAN devices (TV, tablet, phones) open the app directly in any browser; TV-first navigation
-works with the app's TV Mode. The `SCORELINE_*` seed lists are the source network's current
+works with the app's TV Mode. The remote-first shell for TV and tablet lives in [`android/`](android/README.md) -
+a thin WebView wrapper pointed at the LAN address, built and sideloaded over ADB.
+The `SCORELINE_*` seed lists are the source network's current
 addresses - they rotate, discovery re-derives them at runtime, and they never belong in the
 repo (`.env` is gitignored).
 
