@@ -1,0 +1,22 @@
+# Keep the build context lean and secret-free.
+# The source-network host lists live only in the environment (Dokploy env
+# settings / local shell), never in files that ride an image.
+.git
+.gitignore
+.dockerignore
+.vercelignore
+.vercel
+.cursor
+.scratch
+cloudflare
+node_modules
+dist
+server-dist
+docs
+agent-tools
+*.md
+.env
+.env.*
+*.png
+*.bin
+*.log

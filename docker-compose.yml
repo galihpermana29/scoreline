@@ -1,0 +1,54 @@
+# The Dokploy Compose service for the Scoreline self-hosted deployment
+# (see server/selfhost.ts for what the server does and why it must run on
+# the home connection). Deploy from the repo's root with this file as the
+# compose source; publish on a free LAN port (5188 - 80/443/3000 are taken
+# by Dokploy itself).
+#
+# Environment variables (set in Dokploy's environment settings; the values
+# are the same ones the Vercel project uses, minus what is LAN-specific):
+#
+#   VITE_CONVEX_URL          (BUILD arg, required) the Convex deployment for
+#                            accounts/alerts. Use the production deployment
+#                            (the same one scoreline.sbs uses) so accounts
+#                            and alert subscriptions match the public app.
+#   SCORELINE_ENTRY_HOSTS            comma-separated seeds (see .env.example)
+#   SCORELINE_REDIRECTING_ENTRY_HOSTS
+#   SCORELINE_API_HOSTS
+#   SCORELINE_PLAYER_HOSTS
+#   SCORELINE_TIM_API_HOSTS
+#   SCORELINE_MEDIA_WORKER_URL  (optional) when unset, /api/config serves the
+#                            request's own origin - this service IS the
+#                            media worker, so player mode arms on the LAN
+#                            origin by default. Set it explicitly to
+#                            http://192.168.1.32:5188 for belt-and-braces.
+#
+# The SCORELINE_* lists are secrets of the source network: they live in
+# Dokploy's environment settings, never in this file or the repo.
+
+services:
+  scoreline:
+    build:
+      context: .
+      args:
+        VITE_CONVEX_URL: ${VITE_CONVEX_URL:?set VITE_CONVEX_URL in the service environment (the Convex deployment URL)}
+    image: scoreline:latest
+    container_name: scoreline
+    restart: unless-stopped
+    ports:
+      - "5188:5188"
+    # The home router's upstream DNS gives hijack-shaped answers for some
+    # registries (AAAA-only); the runtime needs clean resolution for the
+    # rotating source hosts, so it resolves through public DNS.
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    environment:
+      PORT: "5188"
+      SCORELINE_ENTRY_HOSTS: ${SCORELINE_ENTRY_HOSTS:-}
+      SCORELINE_REDIRECTING_ENTRY_HOSTS: ${SCORELINE_REDIRECTING_ENTRY_HOSTS:-}
+      SCORELINE_API_HOSTS: ${SCORELINE_API_HOSTS:-}
+      SCORELINE_PLAYER_HOSTS: ${SCORELINE_PLAYER_HOSTS:-}
+      SCORELINE_TIM_API_HOSTS: ${SCORELINE_TIM_API_HOSTS:-}
+      # Unset/empty = self-derived from the request origin (the default and
+      # recommended setting for this deployment).
+      SCORELINE_MEDIA_WORKER_URL: ${SCORELINE_MEDIA_WORKER_URL:-}
