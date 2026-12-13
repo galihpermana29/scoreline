@@ -266,9 +266,19 @@ export const StreamScreen = ({
   // to labelled controls a remote viewer needs.
   const tv = useTvMode() === "on";
   const playbackSeenRef = useRef(false);
-  useTvFocusGuard(tv, () => {
-    playbackSeenRef.current = true;
-  });
+  // The tim-streams frame on stage, when one is. TV Mode hands this frame
+  // the remote (see the handoff effect below): their player autoplays muted
+  // and its unmute pill needs a pointer no TV remote has, but their player
+  // answers the D-pad directly - Up unmutes, OK pauses - so the guard below
+  // lets exactly this frame keep the keys (verified live 2026-12-13).
+  const timFrameRef = useRef<HTMLIFrameElement | null>(null);
+  useTvFocusGuard(
+    tv,
+    () => {
+      playbackSeenRef.current = true;
+    },
+    () => document.activeElement === timFrameRef.current,
+  );
   // The welcome note's seen flag lives above `playing` because the very
   // first watch usually arrives through autoplay (the Watch card click):
   // an unseen visitor gets the note instead of the stream, and
@@ -339,6 +349,10 @@ export const StreamScreen = ({
   // While a sandboxed-class mount is on stage, the quiet "not playing?"
   // affordance that offers the fallback above. Dismissible, per mount.
   const [timHintOpen, setTimHintOpen] = useState(false);
+  // TV Mode's remote-mapping hint for the second source: their player takes
+  // the D-pad over (Up unmutes, OK pauses), so the couch viewer needs the
+  // map once per channel pick. Dismissible, per mount.
+  const [timRemoteHintOpen, setTimRemoteHintOpen] = useState(false);
   // A source-server pick made while a tim channel is on stage. The
   // swap-back remounts the source embed, so the pick is held until the
   // mirror has settled and then delivered over the postMessage switch.
@@ -379,7 +393,8 @@ export const StreamScreen = ({
     setEmbedReady(false);
     setTimChannel(channel);
     setTimFallback(false);
-    setTimHintOpen(timSandboxTokens !== undefined);
+    setTimHintOpen(timSandboxTokens !== undefined && !tv);
+    setTimRemoteHintOpen(tv);
     setTimNoticeOpen(timSandboxTokens === undefined);
   };
   // The "Load with their ads" affordance (client classes that mount
@@ -393,14 +408,37 @@ export const StreamScreen = ({
     setEmbedReady(false);
     setTimFallback(true);
     setTimHintOpen(false);
+    setTimRemoteHintOpen(false);
     setTimNoticeOpen(true);
   };
   const clearTimChannel = () => {
     setTimChannel(null);
     setTimFallback(false);
     setTimHintOpen(false);
+    setTimRemoteHintOpen(false);
     setTimNoticeOpen(false);
   };
+
+  // TV Mode hands the remote to the tim player, the one player that needs
+  // it: their frame autoplays muted and its only built-in unmute is a click
+  // inside the cross-origin frame, which no D-pad can perform - but their
+  // player has document-level keydown handlers (decoded from the current
+  // bundle 2026-12-13: Up = unmute + volume up, Down = volume down,
+  // OK/Enter = pause/play, Left/Right = seek), so a focused frame is fully
+  // remote-drivable. The handoff runs on every channel pick (the frame
+  // remounts, the ref is fresh) and when TV Mode turns on with a channel
+  // already on stage; after a Back (below) the focus stays with our chrome
+  // until the next pick, which is the viewer's explicit choice.
+  useEffect(() => {
+    if (!tv || !timMounted) return;
+    const frame = window.requestAnimationFrame(() => {
+      timFrameRef.current?.contentWindow?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+    // The load-time handoff lives on the frame's onLoad below; this one
+    // covers the mount and the TV Mode flip.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tv, timMounted]);
 
   // Embed mode: their bare player page directly (default), or their full
   // match page as the fallback. Both ride the runtime-resolved hosts. The
@@ -816,6 +854,47 @@ export const StreamScreen = ({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [shellMaximized, isFaux, tv]);
+
+  // TV Mode, second source: Back is how the remote comes back out of their
+  // player. While the tim frame holds focus the D-pad drives their player,
+  // so the App-level Back chain (menu, fullscreen, leave the match) would
+  // otherwise close the whole screen on the viewer's first instinctive
+  // press. This handler runs before it (StreamScreen mounts its listeners
+  // before App's effects) and consumes the key: focus returns to the chrome
+  // control the viewer last had, and the next Back walks the normal chain.
+  const lastChromeRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (!tv) return;
+    const record = (event: FocusEvent) => {
+      const target = event.target;
+      if (target instanceof HTMLElement && target.tagName !== "IFRAME") lastChromeRef.current = target;
+    };
+    document.addEventListener("focusin", record);
+    return () => document.removeEventListener("focusin", record);
+  }, [tv]);
+  useEffect(() => {
+    if (!tv || !timMounted) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || !isBackKey(event)) return;
+      const frame = timFrameRef.current;
+      if (frame === null || document.activeElement !== frame) return;
+      if (document.querySelector('[aria-modal="true"]') !== null) return;
+      // A maximized shell keeps its own Back step (faux/native fullscreen
+      // out) - the player handoff stays in place for when it returns.
+      if (shellMaximized) return;
+      event.preventDefault();
+      focusTvHome(lastChromeRef.current);
+    };
+    // Capture, deliberately: this listener registers when the channel pick
+    // flips `timMounted`, long after App mounted its own Back chain, and a
+    // later-registered bubble listener runs AFTER it - the first rig run
+    // closed the whole screen on Back exactly that way. Capture runs before
+    // every bubble listener no matter the registration order, the consumed
+    // key reaches App's chain already defaultPrevented, and its handlers
+    // skip it (they all check `event.defaultPrevented` first).
+    window.addEventListener("keydown", onKey, { capture: true });
+    return () => window.removeEventListener("keydown", onKey, { capture: true });
+  }, [tv, timMounted, shellMaximized]);
 
   // Remote focus follows the maximize switch: into the in-frame bar on the
   // way in (it is the only chrome on screen), back to the toolbar's
@@ -1375,8 +1454,15 @@ export const StreamScreen = ({
                   sandbox={timSandboxed ? timSandboxTokens : undefined}
                   allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
                   title={`Live channel ${timChannel.name} from the tim-streams second source, in its own player`}
+                  ref={timFrameRef}
                   onLoad={() => {
                     setEmbedReady(true);
+                    // TV Mode's load-time handoff (the mount effect above
+                    // covers only mount and the TV Mode flip): the frame's
+                    // document exists now, so their keydown handlers are
+                    // about to register, and focus from here on belongs to
+                    // their player until Back takes it back.
+                    if (tv) timFrameRef.current?.contentWindow?.focus();
                   }}
                 />
               ) : embedMounted ? (
@@ -1517,7 +1603,7 @@ export const StreamScreen = ({
                   </button>
                 </div>
               ) : null}
-              {timMounted && timSandboxed && timHintOpen ? (
+              {timMounted && timSandboxed && !tv && timHintOpen ? (
                 <div className="player-embed-denied player-tim-notice" role="status" data-tv-row="stage">
                   <span className="player-tim-notice-text">
                     Second-source stream with their ads blocked. Not playing?
@@ -1532,6 +1618,35 @@ export const StreamScreen = ({
                   <button
                     className="player-tim-notice-close"
                     onClick={() => setTimHintOpen(false)}
+                    aria-label="Dismiss note"
+                  >
+                    <Icon name="close" size={12} />
+                  </button>
+                </div>
+              ) : null}
+              {/* TV Mode's second-source note (2026-12-13): the remote drives
+                  their player while the channel is on stage, and nobody
+                  guesses that from the sofa - the map has to be on screen.
+                  The sandboxed hatch rides along (a TV class is always
+                  sandboxed, and the operator extending their PDF probe to it
+                  is the one way this mount dies). */}
+              {timMounted && tv && timRemoteHintOpen ? (
+                <div className="player-embed-denied player-tim-notice" role="status" data-tv-row="stage">
+                  <span className="player-tim-notice-text">
+                    The remote now drives their player: press Up to unmute and set volume, OK pauses, Back returns to the menu.
+                  </span>
+                  {timSandboxed ? (
+                    <button
+                      type="button"
+                      className="player-tim-notice-action"
+                      onClick={useTimFallback}
+                    >
+                      Not playing? Load with their ads
+                    </button>
+                  ) : null}
+                  <button
+                    className="player-tim-notice-close"
+                    onClick={() => setTimRemoteHintOpen(false)}
                     aria-label="Dismiss note"
                   >
                     <Icon name="close" size={12} />

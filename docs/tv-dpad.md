@@ -73,14 +73,18 @@ This is exactly the switch her manual pick sends, and it was verified live to st
 Outside TV Mode the current best-beats-first rule stays as it is.
 A visitor pick still always wins (`visitorPickedRef`), and a tim channel on stage never auto-starts (unchanged).
 
-### 2. Our chrome never loses focus to an embed
+### 2. Our chrome never loses focus to an embed - one deliberate exception
 
 In TV Mode, while the watch screen is mounted, guard against embeds taking focus:
-on `window` `blur`, on the next tick, if `document.activeElement` is an `IFRAME` (the source frame or the tim frame), focus the last focused control in our chrome (tracked via `focusin`, ignoring iframes), falling back to the primary control from section 3, with `preventScroll`.
+on `window` `blur`, on the next tick, if `document.activeElement` is an `IFRAME` (the source frame), focus the last focused control in our chrome (tracked via `focusin`, ignoring iframes), falling back to the primary control from section 3, with `preventScroll`.
 Verified live: the parent can take focus back from the cross-origin player with a plain `.focus()`, the guard caught the one steal per playback start (`menu-probe.mjs --guard`, `steals=1`), focus stayed on the Servers button, keys reached our window again, and the video kept playing.
-The trade is deliberate: in TV Mode their in-player keyboard shortcuts are unreachable, which is the point (seeking a live stream by accident is the bug).
-It also keeps the tim ad SDK's keyboard triggers (`video_pops_buttons` in `docs/tim-ad-popups.md`) from ever firing on the fallback mount.
-Put the guard in its own small hook (for example `src/lib/useFocusGuard.ts`) mounted by `StreamScreen`, not inside `tvnav.ts`.
+The trade is deliberate for the source's player: in TV Mode their in-player keyboard shortcuts are unreachable, which is the point (seeking a live stream by accident is the bug).
+
+The exception (2026-12-13): the **tim frame holds the remote on purpose** while a second-source channel is on stage.
+Their player autoplays muted and its only built-in unmute is a click inside the cross-origin frame, which no D-pad can perform - but their player answers the keys directly (decoded from the current bundle: Up = unmute + volume up, Down = volume down, OK/Enter = pause/play, Left/Right = seek ±10s).
+So on every channel pick (frame mount + its `onLoad`) the app hands focus over with `frame.contentWindow.focus()`, the guard's exemption (`frameAllowed`, `useTvFocusGuard`'s third argument) matches exactly that frame and never steals it back, and a TV-mode hint maps the remote while it is held.
+Back is the exit: StreamScreen consumes the key in the capture phase (its listener registers at pick time and would otherwise sit behind App's Back chain in bubble order - the first rig run closed the whole screen that way) and returns focus to the last chrome control; the next Back walks the normal chain (menu, fullscreen, leave).
+Verified live end to end (`unmute-probe.mjs` + `app-verify.mjs` under `.scratch/tim-unmute-2026-12-13/`): frame holds focus through guard ticks and keys, Up flips `video.muted` to false inside the OOPIF, Back restores the highlight without leaving the match, and chrome-side arrows no longer touch their player.
 
 ### 3. An explicit focus map instead of geometry
 
