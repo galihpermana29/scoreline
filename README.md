@@ -3,7 +3,7 @@
 A local mirror-client for a live sports-streaming network.
 It mirrors the network's live match listings across every sport it carries, and embeds its actual video streams directly, without the ad-wrapped pages.
 
-This is a personal reverse-engineering and interoperability project, built to understand how a heavily rotating pirate sports network keeps itself alive, and to mirror it cleanly.
+This is a personal reverse-engineering and interoperability project, built to understand how a heavily rotating sports-streaming network keeps itself alive, and to mirror it cleanly.
 It serves no content of its own: every score, team, and video frame comes from the source network at runtime, and the app deliberately adapts to that network's constant domain and config rotation instead of pinning anything down.
 
 ## What it does
@@ -51,6 +51,48 @@ If the port is taken, kill the stale process rather than changing the config.
 ```bash
 npm run typecheck  # the code-quality gate; there is no test suite yet
 ```
+
+## Self-hosting on a home server
+
+The app ships a single-container self-hosted deployment: one Node process serving the static
+client build, the same-origin API endpoints, the proxied player page, and the media rescue
+routes. On a LAN it needs no external services - no Vercel, no Cloudflare - everything runs
+in one container, reachable at `http://<server-ip>:5188`.
+
+**The one hard requirement: run it on a home (residential) connection.**
+The source network's media CDN only serves video segments to clean residential egress -
+measured directly, datacenter and rented-proxy egress are refused (see `AGENTS.md`, the
+2026-12-12/13 dated facts). On a VPS the app boots, the match list fills, the player chrome
+renders - and video spins forever. The home server's own internet line is the feature.
+
+Quick start (Docker):
+
+```bash
+cp .env.example .env            # fill in the SCORELINE_* seeds and VITE_CONVEX_URL
+export VITE_CONVEX_URL=...      # the Convex deployment for accounts/alerts (build arg)
+docker compose up -d --build    # builds the client, compiles the server, starts on :5188
+```
+
+Environment (all values also documented inline in `docker-compose.yml`):
+
+| Variable | Required | What it is |
+|---|---|---|
+| `VITE_CONVEX_URL` | yes (build arg) | The Convex deployment for accounts and match alerts. |
+| `SCORELINE_ENTRY_HOSTS` | recommended | Current-generation entry host seeds (discovery refreshes them at runtime). |
+| `SCORELINE_REDIRECTING_ENTRY_HOSTS` | recommended | Old-generation entry hosts whose 301s walk to the current generation. |
+| `SCORELINE_API_HOSTS` | recommended | Data-feed host seeds. |
+| `SCORELINE_PLAYER_HOSTS` | recommended | Bare-player host seeds. |
+| `SCORELINE_TIM_API_HOSTS` | optional | Second-source (external channels) host seeds; unset disables those chips. |
+| `SCORELINE_MEDIA_WORKER_URL` | no | When unset, the server self-seeds it with its own origin - this deployment IS the media worker. |
+
+LAN devices (TV, tablet, phones) open the app directly in any browser; TV-first navigation
+works with the app's TV Mode. The `SCORELINE_*` seed lists are the source network's current
+addresses - they rotate, discovery re-derives them at runtime, and they never belong in the
+repo (`.env` is gitignored).
+
+When video spins: check the container logs for the `/mp` route - if segment fetches answer
+`4xx`, the egress is being refused (wrong network, or the source rotated something); the
+triage runbook lives in the deployment's homeserver notes.
 
 ## How to contribute
 

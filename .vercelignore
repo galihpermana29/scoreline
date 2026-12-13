@@ -1,0 +1,11 @@
+# Heavy local-only folders that must never ride a deployment upload.
+# .scratch holds investigation artifacts (decompiled APKs, captured bundles) - gigabytes.
+# cloudflare/ is deployed separately with wrangler; its nested node_modules broke the
+# CLI's 100MB upload limit (2026-12-13).
+.scratch
+cloudflare
+.git
+.cursor
+agent-tools
+*.png
+*.bin

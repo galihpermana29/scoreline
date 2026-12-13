@@ -12,3 +12,4 @@ server-dist
 .env*
 # The media worker's wrangler dev/build state
 cloudflare/media-worker/.wrangler
+.cursor/
