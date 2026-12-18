@@ -14,7 +14,14 @@ import { gateSpoofOrigin, pickPlayerUrl, playerProxyUrl } from "../api/player";
 import { pickNoAdMirrorUrl } from "../api/no-ad-mirror";
 import { checkPageEmbed, type PageEmbedCheck } from "../api/page-embed";
 import { fetchMatchStreams, postStreamSwitch, type StreamOption } from "../api/streams";
-import { fetchTimEvents, timSandboxTokens, type TimChannel } from "../api/timstreams";
+import {
+  fetchTimEvents,
+  fetchTimProxyStatus,
+  timFramePlayback,
+  timProxyUrl,
+  timSandboxTokens,
+  type TimChannel,
+} from "../api/timstreams";
 import { timChannelsFor } from "../domain/timMatch";
 import { bestMeasured, compareQuality, streamQuality } from "../domain/streamQuality";
 import { ServerMenu } from "../components/ServerMenu";
@@ -125,6 +132,18 @@ import { useTvFocusGuard } from "../lib/useTvFocusGuard";
 
 /** How long the embed may stay silent after mounting before it counts as stalled. */
 const EMBED_LOAD_TIMEOUT_MS = 15_000;
+
+/**
+ * The proxied tim mount's start window: their chain (play page, guard, wasm
+ * probe, ticket, playlist, first segments) measured 5-8 s to first frame
+ * through the proxy on 2026-12-19, so 30 s without decoded segments means
+ * the proxy is broken, not slow. Two segments, not one, so a lone segment
+ * before a dead playlist does not count as playing.
+ */
+const TIM_PROXY_START_MS = 30_000;
+const TIM_PROXY_MIN_SEGMENTS = 2;
+const TIM_PROXY_POLL_STARTING_MS = 3_000;
+const TIM_PROXY_POLL_PLAYING_MS = 10_000;
 
 /**
  * The page embed's zoom crop. Verified live 2026-10-16 on the mirror page
@@ -354,6 +373,15 @@ export const StreamScreen = ({
   // the D-pad over (Up unmutes, OK pauses), so the couch viewer needs the
   // map once per channel pick. Dismissible, per mount.
   const [timRemoteHintOpen, setTimRemoteHintOpen] = useState(false);
+  // Recording tim channels (ticket scl-lvy.3, docs/tim-record-proxy.md): on
+  // the self-hosted deployment a picked tim channel mounts through the
+  // server's tim proxy, so its media passes through the server and Record
+  // works on it. `timSession` is that mount's recording session (null when
+  // the deployment does not record); `timDirect` says the proxied mount
+  // failed for this pick and today's direct embed took over - it plays, but
+  // cannot record. Both reset on every channel pick and stage change.
+  const [timSession, setTimSession] = useState<string | null>(null);
+  const [timDirect, setTimDirect] = useState(false);
   // A source-server pick made while a tim channel is on stage. The
   // swap-back remounts the source embed, so the pick is held until the
   // mirror has settled and then delivered over the postMessage switch.
@@ -383,6 +411,8 @@ export const StreamScreen = ({
   }, [playing]);
 
   const timMounted = playing && timChannel !== null;
+  // The proxied tim mount: on stage, recording session minted, not fallen back.
+  const timProxied = timMounted && timSession !== null && !timDirect;
   // True when the current mount carries the sandbox (the client class is in
   // their probe's skip list and the visitor has not used the fallback).
   const timSandboxed = timSandboxTokens !== undefined && !timFallback;
@@ -394,6 +424,8 @@ export const StreamScreen = ({
     setEmbedReady(false);
     setTimChannel(channel);
     setTimFallback(false);
+    setTimSession(recorderOn ? newRecordingSession() : null);
+    setTimDirect(false);
     setTimHintOpen(timSandboxTokens !== undefined && !tv);
     setTimRemoteHintOpen(tv);
     setTimNoticeOpen(timSandboxTokens === undefined);
@@ -408,6 +440,8 @@ export const StreamScreen = ({
   const useTimFallback = () => {
     setEmbedReady(false);
     setTimFallback(true);
+    // A remount: a still-proxied channel gets a fresh recording session.
+    if (!timDirect) setTimSession(recorderOn ? newRecordingSession() : null);
     setTimHintOpen(false);
     setTimRemoteHintOpen(false);
     setTimNoticeOpen(true);
@@ -415,6 +449,8 @@ export const StreamScreen = ({
   const clearTimChannel = () => {
     setTimChannel(null);
     setTimFallback(false);
+    setTimSession(null);
+    setTimDirect(false);
     setTimHintOpen(false);
     setTimRemoteHintOpen(false);
     setTimNoticeOpen(false);
@@ -807,12 +843,65 @@ export const StreamScreen = ({
   // The auto-start on the best known server lives further down, after the
   // zoom-kick state it waits on (`embedSettled`, below).
 
-  // Record is offered only where it can work: a proxied source player on
-  // stage with a live recording session, on the deployment that records.
-  // Page mode, a tim channel and any fallback embed hide it.
-  const recordSession = playerPickUrl !== null ? (playerPick?.session ?? null) : null;
-  const canRecord =
-    recorderOn && playing && !timMounted && embedFailures < 2 && recordSession !== null && recordingOffFor !== recordSession;
+  // Record is offered only where it can work: a proxied player on stage -
+  // the source's player mode, or a tim channel through the tim proxy - with
+  // a live recording session, on the deployment that records. Page mode,
+  // the direct tim embed and any fallback embed hide it.
+  const recordSession = timMounted
+    ? timProxied
+      ? timSession
+      : null
+    : playerPickUrl !== null
+      ? (playerPick?.session ?? null)
+      : null;
+  const canRecord = recorderOn && playing && embedFailures < 2 && recordSession !== null && recordingOffFor !== recordSession;
+
+  // The proxied tim mount's health: it counts as playing once the server has
+  // handed their player decoded segments AND their <video> (readable - the
+  // proxied frame is same-origin) has media; segments alone are not enough,
+  // their guard's kill stub can replace the page after segments flowed
+  // (measured 2026-12-19). A page the server could not fetch, a segment it
+  // could not decode (an operator change to the disguise), no playback
+  // within TIM_PROXY_START_MS, or the video vanishing later (their kill
+  // stub) falls back to today's direct embed for this pick - it plays,
+  // Record hides, and the notice says why. Polling continues while the
+  // proxied mount stays on stage.
+  useEffect(() => {
+    if (!timProxied || timSession === null) return;
+    const session = timSession;
+    const startedAt = Date.now();
+    let cancelled = false;
+    let timer = 0;
+    let started = false;
+    let absentPolls = 0;
+    const fallBack = () => {
+      if (cancelled) return;
+      cancelled = true;
+      setEmbedReady(false);
+      setTimDirect(true);
+      setRecordToast({ text: "Recording unavailable on this channel", refusal: true });
+    };
+    const check = async () => {
+      const status = await fetchTimProxyStatus(session);
+      if (cancelled) return;
+      if (status !== null && (status.pageFailed || status.decodeFailures > 0)) return fallBack();
+      const playback = timFramePlayback(timFrameRef.current);
+      if (!started) {
+        started = status !== null && status.segments >= TIM_PROXY_MIN_SEGMENTS && (playback === "playing" || playback === "unknown");
+        if (!started && Date.now() - startedAt >= TIM_PROXY_START_MS) return fallBack();
+      } else {
+        // Two polls in a row, so a player rebuilding its element is not a death.
+        absentPolls = playback === "absent" ? absentPolls + 1 : 0;
+        if (absentPolls >= 2) return fallBack();
+      }
+      timer = window.setTimeout(() => void check(), started ? TIM_PROXY_POLL_PLAYING_MS : TIM_PROXY_POLL_STARTING_MS);
+    };
+    timer = window.setTimeout(() => void check(), TIM_PROXY_POLL_STARTING_MS);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [timProxied, timSession]);
   // The frame says its media went back to the direct path: this mount can
   // no longer record (the watching itself is unaffected).
   useEffect(() => {
@@ -834,13 +923,25 @@ export const StreamScreen = ({
   const pressRecord = () => {
     if (!canRecord || recordBusy || recordSession === null) return;
     setRecordBusy(true);
-    void createClip({
-      session: recordSession,
-      playheadLag: measurePlayheadLag(embedFrameRef.current),
-      match,
-      channels: streamOptions,
-      activeStreamId,
-    })
+    void createClip(
+      timMounted
+        ? {
+            session: recordSession,
+            playheadLag: measurePlayheadLag(timFrameRef.current),
+            match,
+            channels: [],
+            activeStreamId: null,
+            source: "tim",
+            channelLabel: timChannel?.name ?? null,
+          }
+        : {
+            session: recordSession,
+            playheadLag: measurePlayheadLag(embedFrameRef.current),
+            match,
+            channels: streamOptions,
+            activeStreamId,
+          },
+    )
       .then((outcome) => setRecordToast({ text: clipToast(outcome), refusal: outcome.kind !== "saved" }))
       .finally(() => setRecordBusy(false));
   };
@@ -1518,9 +1619,14 @@ export const StreamScreen = ({
             <>
               {timMounted && timChannel !== null ? (
                 <iframe
-                  key={`tim-${timChannel.url}-${timFallback ? "ads" : "sb"}`}
+                  key={`tim-${timChannel.url}-${timFallback ? "ads" : "sb"}-${timProxied ? `rec-${timSession}` : "direct"}`}
                   className="player-embed"
-                  src={timChannel.url}
+                  // Through the server's tim proxy when this deployment
+                  // records (same origin, so their media passes through the
+                  // recorder); their URL verbatim otherwise or after the
+                  // proxied mount fell back. The sandbox rule is the same
+                  // for both: never on desktop Chromium.
+                  src={timProxied && timSession !== null ? timProxyUrl(timChannel, timSession) : timChannel.url}
                   // The mount contract, re-derived live 2026-12-02
                   // (docs/tim-ad-popups.md): their guard's WASM probe
                   // (plum.js/plum.wasm) injects a hidden PDF object and
@@ -1540,7 +1646,11 @@ export const StreamScreen = ({
                   // "Load with their ads" affordance remounts unsandboxed
                   // on sandboxed classes only. Keep the default referrer
                   // policy either way: an empty document.referrer still
-                  // kills their player outright.
+                  // kills their player outright. The proxied mount is
+                  // same-origin, where their guard could read this
+                  // attribute through window.frameElement - the proxy's
+                  // injected script keeps that null, as it is cross-origin
+                  // (server/tim-proxy.ts).
                   sandbox={timSandboxed ? timSandboxTokens : undefined}
                   allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
                   title={`Live channel ${timChannel.name} from the tim-streams second source, in its own player`}

@@ -46,13 +46,13 @@ import { isSessionId, segmentTagFrom, streamKeyOf, type CaptureHooks } from "./r
 
 const PAGE_TIMEOUT_MS = 10_000;
 
-const BROWSER_UA =
+export const BROWSER_UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36";
 
 const badRequest = (message: string): Response =>
   new Response(message, { status: 400, headers: { "content-type": "text/plain" } });
 
-const isHostname = (value: string): boolean => /^[A-Za-z0-9.-]+$/.test(value);
+export const isHostname = (value: string): boolean => /^[A-Za-z0-9.-]+$/.test(value);
 
 /**
  * The injected gate spoof - each section isolated, because the single-try
@@ -287,17 +287,20 @@ const playerPage = async (request: Request, params: PageParams, pathname: string
  * needed for segments. URI="..." attributes (keys, maps, renditions) are
  * rewritten the same way.
  */
-const rewritePlaylist = (
+export const rewritePlaylist = (
   text: string,
   baseUrl: string,
   mediaHost: string,
   serverOrigin: string,
   tagging: { session: string; stream: string } | null,
+  // The proxy route the URIs point at: /mp here, /tim-mp for the tim proxy
+  // (server/tim-proxy.ts), which shares this rewriter and its tagging.
+  route = "/mp",
 ): { text: string; discontinuities: number[] } => {
   const toProxy = (raw: string, extra: string): string => {
     try {
       const absolute = new URL(raw, baseUrl).href;
-      return `${serverOrigin}/mp?u=${encodeURIComponent(absolute)}&h=${encodeURIComponent(mediaHost)}${extra}`;
+      return `${serverOrigin}${route}?u=${encodeURIComponent(absolute)}&h=${encodeURIComponent(mediaHost)}${extra}`;
     } catch {
       return raw;
     }

@@ -151,6 +151,8 @@ export type ClipRequest = {
   /** The channel the app last switched to, if any (null = their default). */
   activeStreamId: number | null;
   source: "source" | "tim";
+  /** The channel's display name when the app knows it directly (a tim channel has no stream id). */
+  channelLabel: string | null;
 };
 
 export type ClipDescription = {
@@ -461,8 +463,9 @@ export const createRecorder = (config: RecorderConfig) => {
       match: request.match,
       channel: {
         source: request.source,
-        label: channel?.name ?? null,
-        streamId: channel?.streamId ?? capturedStreamId,
+        label: channel?.name ?? request.channelLabel,
+        // A tim channel has no source stream id; its identity is the label.
+        streamId: request.source === "tim" ? null : (channel?.streamId ?? capturedStreamId),
         streamIdentity: stream.key,
       },
       quality: {

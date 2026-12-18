@@ -65,14 +65,26 @@ export type ClipPress = {
   match: Match;
   channels: readonly StreamOption[];
   activeStreamId: number | null;
+  /** Which player the clip comes from: the source's, or a tim channel (named by `channelLabel`). */
+  source?: "source" | "tim";
+  channelLabel?: string | null;
 };
 
 /** Asks the server to save the clip that ended at the moment on screen. */
-export const createClip = async ({ session, playheadLag, match, channels, activeStreamId }: ClipPress): Promise<ClipOutcome> => {
+export const createClip = async ({
+  session,
+  playheadLag,
+  match,
+  channels,
+  activeStreamId,
+  source = "source",
+  channelLabel = null,
+}: ClipPress): Promise<ClipOutcome> => {
   const body = {
     session,
     playheadLag,
-    source: "source",
+    source,
+    channelLabel,
     activeStreamId,
     channels: channels.map((channel) => ({ streamId: channel.streamId, name: channel.name })),
     match: {

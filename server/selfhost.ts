@@ -16,6 +16,10 @@
  *     per recording session, and POST /api/clips turns the trailing 40
  *     seconds into a Clip package in the Clip library
  *     (SCORELINE_CLIP_LIBRARY, default ./clips next to the build);
+ *   - the tim proxy (server/tim-proxy.ts): /tim/play serves a tim channel's
+ *     play page from this origin, /tim-mp rescues its playlist and decodes
+ *     its PNG-disguised segments to MPEG-TS (feeding the recorder too), and
+ *     /tim/status tells the app whether the proxied mount reached playback;
  *   - the Clip library's read side (server/clip-library.ts) for the Clips
  *     screen: GET /api/clips lists every package newest first with the
  *     library's total size, GET /api/clips/<id>/video streams the .mp4 with
@@ -52,6 +56,7 @@ import { configEndpoint, probePlayerEndpoint, resolveRedirectEndpoint } from "./
 import { workerRouter } from "./media-worker.js";
 import { createRecorder, recorderConfigFrom, type ClipOutcome, type ClipRequest } from "./recorder.js";
 import { createClipLibrary, isPackageId, safeDownloadName } from "./clip-library.js";
+import { forwardTimAsset, isTimRoute, timAssetOrigin, timRouter } from "./tim-proxy.js";
 
 type Env = Record<string, string | undefined>;
 
@@ -280,6 +285,7 @@ const clipRequestFrom = (body: unknown): ClipRequest | null => {
       }),
     activeStreamId: count(input["activeStreamId"]),
     source: input["source"] === "tim" ? "tim" : "source",
+    channelLabel: text(input["channelLabel"], 80),
   };
 };
 
@@ -309,6 +315,28 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
   });
 
   try {
+    // 0. The tim proxy (server/tim-proxy.ts): its own routes, and the
+    //    root-relative requests a proxied tim page makes on this origin
+    //    (recognised by their Referer), forwarded to its play host.
+    if (isTimRoute(pathname)) {
+      if (req.method !== "GET") {
+        res.statusCode = 405;
+        res.setHeader("allow", "GET");
+        res.end();
+        return;
+      }
+      await sendResponse(res, await timRouter(requestFrom(req), recorder));
+      return;
+    }
+    if ((req.method === "GET" || req.method === "HEAD") && pathname !== "/mp") {
+      const request = requestFrom(req);
+      const playOrigin = timAssetOrigin(request);
+      if (playOrigin !== null) {
+        await sendResponse(res, await forwardTimAsset(request, playOrigin));
+        return;
+      }
+    }
+
     // 1. The same-origin API endpoints (single implementation: server/endpoints.ts).
     if (pathname === "/api/clips") {
       if (req.method === "GET") {

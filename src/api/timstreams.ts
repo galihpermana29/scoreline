@@ -265,3 +265,56 @@ export const fetchTimEvents = async (fresh = false): Promise<readonly TimEvent[]
   })();
   return inflight;
 };
+/**
+ * The proxied mount of a tim channel on the self-hosted deployment
+ * (server/tim-proxy.ts, docs/tim-record-proxy.md): their play page served
+ * from this app's own origin, so the playlist and every segment pass through
+ * the server and the clip recorder keeps them under `session`.
+ */
+export const timProxyUrl = (channel: TimChannel, session: string): string =>
+  `/tim/play?u=${encodeURIComponent(channel.url)}&r=${encodeURIComponent(session)}`;
+
+/** What the server has seen for one proxied tim mount. */
+export type TimProxyStatus = {
+  /** The play page could not be fetched or was not a play page. */
+  pageFailed: boolean;
+  /** Decoded segments the server has handed their player. */
+  segments: number;
+  /** Segments the server could not decode (their player still got the original). */
+  decodeFailures: number;
+};
+
+/** The server's view of a proxied mount; null when it cannot be read this time. */
+export const fetchTimProxyStatus = async (session: string): Promise<TimProxyStatus | null> => {
+  try {
+    const response = await fetch(`/tim/status?r=${encodeURIComponent(session)}`, { cache: "no-store" });
+    if (!response.ok) return null;
+    const body = (await response.json()) as Record<string, unknown>;
+    if (body.known !== true) return { pageFailed: false, segments: 0, decodeFailures: 0 };
+    return {
+      pageFailed: body.page === "failed",
+      segments: asNumber(body.segments) ?? 0,
+      decodeFailures: asNumber(body.decodeFailures) ?? 0,
+    };
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * The proxied frame's own player, read through its same-origin document:
+ * "playing" once their <video> has media, "absent" when the document has no
+ * video at all (their kill stub replaces the whole page), "waiting" while a
+ * video exists without media yet, "unknown" when the document is unreadable.
+ */
+export const timFramePlayback = (frame: HTMLIFrameElement | null): "playing" | "waiting" | "absent" | "unknown" => {
+  try {
+    const doc = frame?.contentDocument;
+    if (doc == null || doc.body === null) return "unknown";
+    const video = doc.querySelector("video");
+    if (video === null) return "absent";
+    return video.readyState >= 2 || video.currentTime > 0 ? "playing" : "waiting";
+  } catch {
+    return "unknown";
+  }
+};
