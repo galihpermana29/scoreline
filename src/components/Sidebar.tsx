@@ -211,7 +211,7 @@ export const Sidebar = ({
             <NavItem
               label="Clips"
               path={browsePath({ kind: "clips" })}
-              active={route.kind === "clips"}
+              active={route.kind === "clips" || route.kind === "clip-edit"}
               icon={<Icon name="clips" />}
               layoutId="sidebar-active"
             />
@@ -287,7 +287,7 @@ export const TabBar = ({ route }: { route: Route }) => {
     { key: "search", label: "Search", icon: "search", path: browsePath({ kind: "search", query: "" }), active: route.kind === "search" },
   ];
   // The Clip library rides next to Tables only where it exists (self-hosted).
-  if (recorder) tabs.splice(4, 0, { key: "clips", label: "Clips", icon: "clips", path: browsePath({ kind: "clips" }), active: route.kind === "clips" });
+  if (recorder) tabs.splice(4, 0, { key: "clips", label: "Clips", icon: "clips", path: browsePath({ kind: "clips" }), active: route.kind === "clips" || route.kind === "clip-edit" });
   return (
     <nav className="tabbar" aria-label="Sections">
       {tabs.map((tab) => (

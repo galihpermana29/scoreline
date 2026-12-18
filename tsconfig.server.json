@@ -8,7 +8,7 @@
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "skipLibCheck": true,
-    "rootDir": "server",
+    "rootDir": ".",
     "outDir": "server-dist"
   },
   "include": ["server"]

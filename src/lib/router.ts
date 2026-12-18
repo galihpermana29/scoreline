@@ -13,6 +13,7 @@ export type BrowseRoute =
   | { kind: "leagues"; leagueId: string | null }
   | { kind: "tables"; code: string | null }
   | { kind: "clips" }
+  | { kind: "clip-edit"; id: string }
   | { kind: "search"; query: string }
   | { kind: "link"; code: string };
 
@@ -38,6 +39,7 @@ export const parseRoute = (pathname: string, search: string): Route => {
   if (head === "sport" && tail) return { kind: "sport", slug: decodeURIComponent(tail) };
   if (head === "leagues") return { kind: "leagues", leagueId: tail ? decodeURIComponent(tail) : null };
   if (head === "tables") return { kind: "tables", code: tail ? decodeURIComponent(tail) : null };
+  if (head === "clips" && tail && segments[2] === "edit") return { kind: "clip-edit", id: decodeURIComponent(tail) };
   if (head === "clips") return { kind: "clips" };
   if (head === "search") return { kind: "search", query: new URLSearchParams(search).get("q") ?? "" };
   if (head === "link") return { kind: "link", code: new URLSearchParams(search).get("code") ?? "" };
@@ -58,6 +60,8 @@ export const browsePath = (route: BrowseRoute): string => {
       return route.code === null ? "/tables" : `/tables/${encodeURIComponent(route.code)}`;
     case "clips":
       return "/clips";
+    case "clip-edit":
+      return `/clips/${encodeURIComponent(route.id)}/edit`;
     case "search":
       return route.query ? `/search?q=${encodeURIComponent(route.query)}` : "/search";
     case "link":

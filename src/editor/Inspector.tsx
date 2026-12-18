@@ -1,0 +1,620 @@
+import { useEffect, useRef, type ReactNode } from "react";
+import {
+  clampCamera,
+  MAX_FREEZE_HOLD,
+  MIN_CAMERA_W,
+  MIN_TRIM_SECONDS,
+  PALETTE,
+  round3,
+  round4,
+  SLOW_RATES,
+  type ClipEdit,
+  type Ease,
+  type EditItem,
+  type Point,
+  type SlowRate,
+  type Style,
+} from "../../shared/clip-edit";
+import { addKeyframeAt, duplicateItem, updateItem, type Selection } from "./editState";
+import { formatTime } from "./Timeline";
+import { KIND_LABEL, type Tool } from "./tools";
+
+/**
+ * The editor's right-hand panel: the properties of whatever is selected
+ * (a drawing, a camera keyframe, a freeze or slow stretch, a note), or the
+ * clip edit itself (trim, output length, shortcuts) when nothing is.
+ */
+
+type Props = {
+  doc: ClipEdit;
+  selection: Selection;
+  now: number;
+  duration: number;
+  outputDuration: number;
+  tool: Tool;
+  /** Bumped when a just-placed tag or text wants its words typed. */
+  focusText: number;
+  change: (doc: ClipEdit, options?: { selection?: Selection; coalesce?: string }) => void;
+  select: (selection: Selection) => void;
+  seal: () => void;
+  seek: (source: number) => void;
+  actions: { addCamera: () => void; addFreeze: () => void; addSlow: () => void; addNote: () => void; remove: () => void };
+};
+
+const FILLABLE = new Set(["ellipse", "rect", "zone", "chain", "spotlight"]);
+
+const Field = ({ label, children, hint }: { label: string; children: ReactNode; hint?: string }) => (
+  <label className="ce-field">
+    <span className="ce-field-label">{label}</span>
+    <span className="ce-field-control">{children}</span>
+    {hint !== undefined ? <span className="ce-field-hint">{hint}</span> : null}
+  </label>
+);
+
+const Slider = ({
+  value,
+  min,
+  max,
+  step,
+  onChange,
+  onDone,
+  format,
+}: {
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  onChange: (value: number) => void;
+  onDone: () => void;
+  format?: (value: number) => string;
+}) => (
+  <>
+    <input
+      type="range"
+      min={min}
+      max={max}
+      step={step}
+      value={value}
+      onChange={(event) => onChange(Number(event.target.value))}
+      onPointerUp={onDone}
+      onKeyUp={onDone}
+    />
+    <span className="ce-value">{format ? format(value) : value}</span>
+  </>
+);
+
+const Seconds = ({ value, onChange, onDone, min = 0, max }: { value: number; onChange: (value: number) => void; onDone: () => void; min?: number; max: number }) => (
+  <input
+    className="ce-number"
+    type="number"
+    min={min}
+    max={max}
+    step={0.1}
+    value={round3(value)}
+    onChange={(event) => {
+      const next = Number(event.target.value);
+      if (Number.isFinite(next)) onChange(Math.max(min, Math.min(max, next)));
+    }}
+    onBlur={onDone}
+  />
+);
+
+const Segmented = <T extends string | number>({ value, options, onChange }: { value: T; options: readonly { value: T; label: string }[]; onChange: (value: T) => void }) => (
+  <span className="ce-segmented" role="radiogroup">
+    {options.map((option) => (
+      <button
+        key={String(option.value)}
+        type="button"
+        role="radio"
+        aria-checked={option.value === value}
+        className={option.value === value ? "is-on" : ""}
+        onClick={() => onChange(option.value)}
+      >
+        {option.label}
+      </button>
+    ))}
+  </span>
+);
+
+const Toggle = ({ on, onChange, label }: { on: boolean; onChange: (on: boolean) => void; label: string }) => (
+  <button type="button" role="switch" aria-checked={on} aria-label={label} className={`ce-switch${on ? " is-on" : ""}`} onClick={() => onChange(!on)}>
+    <span />
+  </button>
+);
+
+export const Swatches = ({ value, onChange }: { value: string; onChange: (color: string) => void }) => (
+  <span className="ce-swatches">
+    {PALETTE.map((color) => (
+      <button
+        key={color}
+        type="button"
+        className={`ce-swatch${color === value.toLowerCase() ? " is-on" : ""}`}
+        style={{ background: color }}
+        aria-label={`Colour ${color}`}
+        onClick={() => onChange(color)}
+      />
+    ))}
+    <input className="ce-swatch-custom" type="color" value={value} onChange={(event) => onChange(event.target.value)} aria-label="Custom colour" />
+  </span>
+);
+
+export const Inspector = (props: Props) => {
+  const { selection, doc } = props;
+  if (selection?.kind === "item") {
+    const item = doc.items.find((candidate) => candidate.id === selection.id);
+    if (item !== undefined) return <ItemPanel {...props} item={item} />;
+  }
+  if (selection?.kind === "camera" && doc.camera[selection.index] !== undefined) return <CameraPanel {...props} index={selection.index} />;
+  if (selection?.kind === "time" && doc.time[selection.index] !== undefined) return <TimePanel {...props} index={selection.index} />;
+  if (selection?.kind === "note" && doc.notes[selection.index] !== undefined) return <NotePanel {...props} index={selection.index} />;
+  return <EditPanel {...props} />;
+};
+
+const PanelHead = ({ title, onDelete, extra }: { title: string; onDelete?: () => void; extra?: ReactNode }) => (
+  <header className="ce-panel-head">
+    <h2>{title}</h2>
+    <span className="ce-panel-actions">
+      {extra}
+      {onDelete !== undefined ? (
+        <button type="button" className="ce-mini is-destructive" onClick={onDelete} title="Delete (Delete key)">
+          Delete
+        </button>
+      ) : null}
+    </span>
+  </header>
+);
+
+const ItemPanel = ({ doc, item, now, duration, focusText, change, seal, seek, actions }: Props & { item: EditItem }) => {
+  const textRef = useRef<HTMLTextAreaElement & HTMLInputElement>(null);
+  useEffect(() => {
+    if (focusText > 0) {
+      textRef.current?.focus();
+      textRef.current?.select();
+    }
+  }, [focusText]);
+
+  const key = (field: string) => `item-${item.id}-${field}`;
+  const set = (field: string, update: (item: EditItem) => EditItem) => change(updateItem(doc, item.id, update), { coalesce: key(field) });
+  const setStyle = (field: keyof Style, value: Style[keyof Style]) => set(field, (current) => ({ ...current, style: { ...current.style, [field]: value } }));
+  const needsText = item.kind === "tag" || item.kind === "text";
+  const filled = item.style.fill !== null;
+
+  /** Adds or removes a point on every keyframe (arrow bend, callout pointer). */
+  const reshape = (field: string, update: (points: Point[]) => Point[]) =>
+    set(field, (current) => ({ ...current, keyframes: current.keyframes.map((keyframe) => ({ ...keyframe, points: update(keyframe.points) })) }));
+
+  return (
+    <div className="ce-panel">
+      <PanelHead
+        title={KIND_LABEL[item.kind]}
+        onDelete={actions.remove}
+        extra={
+          <button
+            type="button"
+            className="ce-mini"
+            title="Duplicate (⌘D)"
+            onClick={() => {
+              const copy = duplicateItem(doc, item);
+              change({ ...doc, items: [...doc.items, copy] }, { selection: { kind: "item", id: copy.id } });
+            }}
+          >
+            Duplicate
+          </button>
+        }
+      />
+
+      <Field label={needsText ? (item.kind === "tag" ? "Name or number" : "Words") : "Label"}>
+        {item.kind === "text" ? (
+          <textarea
+            ref={textRef}
+            rows={3}
+            value={item.text ?? ""}
+            onChange={(event) => set("text", (current) => ({ ...current, text: event.target.value }))}
+            onBlur={seal}
+          />
+        ) : (
+          <input
+            ref={textRef}
+            type="text"
+            value={item.text ?? ""}
+            placeholder={needsText ? "" : "Optional"}
+            maxLength={120}
+            onChange={(event) => set("text", (current) => ({ ...current, text: event.target.value === "" && !needsText ? undefined : event.target.value }))}
+            onBlur={seal}
+          />
+        )}
+      </Field>
+
+      <Field label="Colour">
+        <Swatches value={item.style.color} onChange={(color) => setStyle("color", color)} />
+      </Field>
+      {item.kind !== "tag" ? (
+        <>
+          <Field label="Line">
+            <Segmented
+              value={item.style.dash ? "dash" : "solid"}
+              options={[
+                { value: "solid", label: "Solid · pass" },
+                { value: "dash", label: "Dashed · run" },
+              ]}
+              onChange={(value) => setStyle("dash", value === "dash")}
+            />
+          </Field>
+          <Field label="Width">
+            <Slider value={item.style.width} min={1} max={20} step={1} onChange={(value) => setStyle("width", value)} onDone={seal} format={(value) => `${value}px`} />
+          </Field>
+        </>
+      ) : null}
+      {FILLABLE.has(item.kind) ? (
+        <Field label="Fill">
+          <Toggle
+            label="Fill"
+            on={filled}
+            onChange={(on) => setStyle("fill", on ? item.style.color : null)}
+          />
+          {filled ? (
+            <Slider
+              value={item.style.fillOpacity}
+              min={0.05}
+              max={1}
+              step={0.05}
+              onChange={(value) => setStyle("fillOpacity", value)}
+              onDone={seal}
+              format={(value) => `${Math.round(value * 100)}%`}
+            />
+          ) : null}
+        </Field>
+      ) : null}
+      <Field label="Opacity">
+        <Slider value={item.style.opacity} min={0.1} max={1} step={0.05} onChange={(value) => setStyle("opacity", value)} onDone={seal} format={(value) => `${Math.round(value * 100)}%`} />
+      </Field>
+      <Field label="Fade">
+        <Slider value={item.style.fade} min={0} max={2} step={0.1} onChange={(value) => setStyle("fade", value)} onDone={seal} format={(value) => `${value.toFixed(1)}s`} />
+      </Field>
+
+      {item.kind === "arrow" ? (
+        <Field label="Curved">
+          <Toggle
+            label="Curved"
+            on={(item.keyframes[0]?.points.length ?? 2) === 3}
+            onChange={(on) =>
+              reshape("curve", (points) => {
+                const [a, b, c] = points;
+                if (a === undefined || b === undefined) return points;
+                if (on && c === undefined) return [a, [round4((a[0] + b[0]) / 2 - (b[1] - a[1]) * 0.2), round4((a[1] + b[1]) / 2 + (b[0] - a[0]) * 0.2)], b];
+                if (!on && c !== undefined) return [a, c];
+                return points;
+              })
+            }
+          />
+        </Field>
+      ) : null}
+      {item.kind === "text" ? (
+        <Field label="Pointer">
+          <Toggle
+            label="Pointer"
+            on={(item.keyframes[0]?.points.length ?? 1) === 2}
+            onChange={(on) =>
+              reshape("pointer", (points) => {
+                const [a] = points;
+                if (a === undefined) return points;
+                return on ? [a, [round4(Math.min(1, a[0] + 0.12)), round4(Math.min(1, a[1] + 0.14))]] : [a];
+              })
+            }
+          />
+        </Field>
+      ) : null}
+      {item.kind === "chain" ? (
+        <Field label="Closed shape">
+          <Toggle
+            label="Closed shape"
+            on={item.closed === true}
+            onChange={(on) =>
+              (item.keyframes[0]?.points.length ?? 0) >= 3 || !on
+                ? set("closed", (current) => ({ ...current, closed: on, style: { ...current.style, fill: on ? (current.style.fill ?? current.style.color) : current.style.fill } }))
+                : undefined
+            }
+          />
+        </Field>
+      ) : null}
+      {item.kind === "spotlight" || item.kind === "magnifier" ? (
+        <Field label="Size">
+          <Slider
+            value={item.radius ?? (item.kind === "magnifier" ? 0.09 : 0.035)}
+            min={0.01}
+            max={item.kind === "magnifier" ? 0.3 : 0.15}
+            step={0.005}
+            onChange={(value) => set("radius", (current) => ({ ...current, radius: value }))}
+            onDone={seal}
+            format={(value) => `${Math.round(value * 1000) / 10}%`}
+          />
+        </Field>
+      ) : null}
+      {item.kind === "spotlight" ? (
+        <>
+          <Field label="Beam">
+            <Toggle label="Beam" on={item.beam === true} onChange={(on) => set("beam", (current) => ({ ...current, beam: on }))} />
+          </Field>
+          <Field label="Dim the rest">
+            <Slider value={item.dim ?? 0} min={0} max={0.85} step={0.05} onChange={(value) => set("dim", (current) => ({ ...current, dim: value }))} onDone={seal} format={(value) => `${Math.round(value * 100)}%`} />
+          </Field>
+        </>
+      ) : null}
+      {item.kind === "magnifier" ? (
+        <Field label="Enlarge">
+          <Slider value={item.zoom ?? 2} min={1.5} max={4} step={0.25} onChange={(value) => set("zoom", (current) => ({ ...current, zoom: value }))} onDone={seal} format={(value) => `${value}x`} />
+        </Field>
+      ) : null}
+
+      <h3 className="ce-subhead">Time</h3>
+      <Field label="Appears">
+        <Seconds value={item.from} max={item.to} onChange={(value) => set("from", (current) => ({ ...current, from: round3(value) }))} onDone={seal} />
+        <button type="button" className="ce-mini" onClick={() => change(updateItem(doc, item.id, (current) => ({ ...current, from: round3(Math.min(now, current.to)) })))}>
+          At playhead
+        </button>
+      </Field>
+      <Field label="Disappears">
+        <Seconds value={item.to} min={item.from} max={duration} onChange={(value) => set("to", (current) => ({ ...current, to: round3(value) }))} onDone={seal} />
+        <button type="button" className="ce-mini" onClick={() => change(updateItem(doc, item.id, (current) => ({ ...current, to: round3(Math.max(now, current.from)) })))}>
+          At playhead
+        </button>
+      </Field>
+
+      <h3 className="ce-subhead">Motion</h3>
+      <p className="ce-help">
+        {item.keyframes.length === 1
+          ? "A still drawing. Add a keyframe, then move the drawing at another time and it glides between them."
+          : "Moving the drawing changes the keyframe at the playhead (or adds one there)."}
+      </p>
+      {item.keyframes.length > 1 ? (
+        <ul className="ce-keys">
+          {item.keyframes.map((keyframe, index) => (
+            <li key={index} className={Math.abs(keyframe.t - now) < 0.02 ? "is-current" : ""}>
+              <button type="button" className="ce-key-time" onClick={() => seek(keyframe.t)}>
+                {formatTime(keyframe.t)}
+              </button>
+              {index < item.keyframes.length - 1 ? (
+                <select
+                  value={keyframe.ease}
+                  aria-label="Glide to the next keyframe"
+                  onChange={(event) =>
+                    change(
+                      updateItem(doc, item.id, (current) => ({
+                        ...current,
+                        keyframes: current.keyframes.map((key, keyIndex) => (keyIndex === index ? { ...key, ease: event.target.value as Ease } : key)),
+                      })),
+                    )
+                  }
+                >
+                  <option value="ease">Eased</option>
+                  <option value="linear">Linear</option>
+                </select>
+              ) : (
+                <span className="ce-key-last">last</span>
+              )}
+              <button
+                type="button"
+                className="ce-mini is-destructive"
+                aria-label="Remove keyframe"
+                onClick={() =>
+                  change(updateItem(doc, item.id, (current) => ({ ...current, keyframes: current.keyframes.filter((_, keyIndex) => keyIndex !== index) })))
+                }
+              >
+                ✕
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      <button type="button" className="ce-wide" onClick={() => change(updateItem(doc, item.id, (current) => addKeyframeAt(current, now)))}>
+        Add keyframe at {formatTime(now)} <kbd>K</kbd>
+      </button>
+    </div>
+  );
+};
+
+const CameraPanel = ({ doc, index, duration, change, seal, actions }: Props & { index: number }) => {
+  const keyframe = doc.camera[index]!;
+  const set = (field: string, next: Partial<{ x: number; y: number; w: number; t: number; ease: Ease }>) => {
+    const rect = clampCamera({ x: next.x ?? keyframe.x, y: next.y ?? keyframe.y, w: next.w ?? keyframe.w });
+    change(
+      {
+        ...doc,
+        camera: doc.camera.map((key, keyIndex) =>
+          keyIndex === index ? { ...key, ...next, x: round4(rect.x), y: round4(rect.y), w: round4(rect.w) } : key,
+        ),
+      },
+      { coalesce: `camera-${index}-${field}` },
+    );
+  };
+  const setZoom = (zoom: number) => {
+    // Zoom around the rectangle's centre.
+    const w = 1 / zoom;
+    const cx = keyframe.x + keyframe.w / 2;
+    const cy = keyframe.y + keyframe.w / 2;
+    set("zoom", { w, x: cx - w / 2, y: cy - w / 2 });
+  };
+  return (
+    <div className="ce-panel">
+      <PanelHead title="Camera keyframe" onDelete={actions.remove} />
+      <p className="ce-help">The visible part of the picture at this time. Drag the box on the picture to pan, its corner to zoom; the camera glides between keyframes.</p>
+      <Field label="Time">
+        <Seconds
+          value={keyframe.t}
+          max={duration}
+          onChange={(value) => {
+            const lower = (doc.camera[index - 1]?.t ?? -1) + 0.02;
+            const upper = (doc.camera[index + 1]?.t ?? duration + 1) - 0.02;
+            set("t", { t: round3(Math.max(lower, Math.min(upper, value))) });
+          }}
+          onDone={seal}
+        />
+      </Field>
+      <Field label="Zoom">
+        <Slider value={Math.round((1 / keyframe.w) * 100) / 100} min={1} max={1 / MIN_CAMERA_W} step={0.05} onChange={setZoom} onDone={seal} format={(value) => `${value.toFixed(2)}x`} />
+      </Field>
+      <Field label="Pan across">
+        <Slider value={keyframe.x} min={0} max={Math.max(0, 1 - keyframe.w)} step={0.005} onChange={(value) => set("x", { x: value })} onDone={seal} format={(value) => `${Math.round(value * 100)}%`} />
+      </Field>
+      <Field label="Pan down">
+        <Slider value={keyframe.y} min={0} max={Math.max(0, 1 - keyframe.w)} step={0.005} onChange={(value) => set("y", { y: value })} onDone={seal} format={(value) => `${Math.round(value * 100)}%`} />
+      </Field>
+      <Field label="Glide to next">
+        <Segmented<Ease>
+          value={keyframe.ease}
+          options={[
+            { value: "ease", label: "Eased" },
+            { value: "linear", label: "Linear" },
+          ]}
+          onChange={(ease) => set("ease", { ease })}
+        />
+      </Field>
+      <button type="button" className="ce-wide" onClick={() => set("full", { x: 0, y: 0, w: 1 })}>
+        Whole frame
+      </button>
+    </div>
+  );
+};
+
+const TimePanel = ({ doc, index, duration, change, seal, actions }: Props & { index: number }) => {
+  const effect = doc.time[index]!;
+  const replace = (field: string, next: typeof effect) =>
+    change({ ...doc, time: doc.time.map((candidate, effectIndex) => (effectIndex === index ? next : candidate)) }, { coalesce: `time-${index}-${field}` });
+  if (effect.kind === "freeze")
+    return (
+      <div className="ce-panel">
+        <PanelHead title="Freeze" onDelete={actions.remove} />
+        <p className="ce-help">The picture holds at this moment, then play continues. A drawing that appears exactly here fades in during the freeze.</p>
+        <Field label="At">
+          <Seconds value={effect.at} max={duration} onChange={(value) => replace("at", { ...effect, at: round3(value) })} onDone={seal} />
+        </Field>
+        <Field label="Hold">
+          <Slider value={effect.hold} min={0.5} max={Math.min(10, MAX_FREEZE_HOLD)} step={0.5} onChange={(value) => replace("hold", { ...effect, hold: value })} onDone={seal} format={(value) => `${value}s`} />
+        </Field>
+      </div>
+    );
+  return (
+    <div className="ce-panel">
+      <PanelHead title="Slow motion" onDelete={actions.remove} />
+      <p className="ce-help">This stretch plays slower; it takes longer in the edited video.</p>
+      <Field label="From">
+        <Seconds value={effect.from} max={effect.to - 0.1} onChange={(value) => replace("from", { ...effect, from: round3(value) })} onDone={seal} />
+      </Field>
+      <Field label="To">
+        <Seconds value={effect.to} min={effect.from + 0.1} max={duration} onChange={(value) => replace("to", { ...effect, to: round3(value) })} onDone={seal} />
+      </Field>
+      <Field label="Speed">
+        <Segmented<SlowRate>
+          value={effect.rate}
+          options={SLOW_RATES.map((rate) => ({ value: rate, label: `${rate}x` }))}
+          onChange={(rate) => replace("rate", { ...effect, rate })}
+        />
+      </Field>
+    </div>
+  );
+};
+
+const NotePanel = ({ doc, index, duration, focusText, change, seal, actions }: Props & { index: number }) => {
+  const note = doc.notes[index]!;
+  const textRef = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    if (focusText > 0) textRef.current?.focus();
+  }, [focusText]);
+  const replace = (field: string, next: typeof note) =>
+    change({ ...doc, notes: doc.notes.map((candidate, noteIndex) => (noteIndex === index ? next : candidate)) }, { coalesce: `note-${index}-${field}` });
+  return (
+    <div className="ce-panel">
+      <PanelHead title="Note" onDelete={actions.remove} />
+      <p className="ce-help">Not drawn on the video: what you meant here, written down for the analysis agent.</p>
+      <Field label="At">
+        <Seconds value={note.t} max={duration} onChange={(value) => replace("t", { ...note, t: round3(value) })} onDone={seal} />
+      </Field>
+      <Field label="Note">
+        <textarea ref={textRef} rows={5} value={note.text} onChange={(event) => replace("text", { ...note, text: event.target.value })} onBlur={seal} />
+      </Field>
+      <Field label="Tags" hint="Comma separated, e.g. pressing trigger, overload left">
+        <input
+          type="text"
+          defaultValue={note.tags.join(", ")}
+          key={`${index}-${note.tags.join("|")}`}
+          onBlur={(event) => {
+            const tags = event.target.value
+              .split(",")
+              .map((tag) => tag.trim().slice(0, 60))
+              .filter((tag) => tag !== "")
+              .slice(0, 20);
+            if (tags.join("|") !== note.tags.join("|")) change({ ...doc, notes: doc.notes.map((candidate, noteIndex) => (noteIndex === index ? { ...note, tags } : candidate)) });
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") (event.target as HTMLInputElement).blur();
+          }}
+        />
+      </Field>
+    </div>
+  );
+};
+
+const EditPanel = ({ doc, now, duration, outputDuration, tool, change, seal, actions }: Props) => {
+  const setTrim = (field: "start" | "end", value: number) => {
+    const trim = field === "start" ? { ...doc.trim, start: Math.min(value, doc.trim.end - MIN_TRIM_SECONDS) } : { ...doc.trim, end: Math.max(value, doc.trim.start + MIN_TRIM_SECONDS) };
+    change({ ...doc, trim: { start: round3(Math.max(0, trim.start)), end: round3(Math.min(duration, trim.end)) } }, { coalesce: `trim-${field}` });
+  };
+  return (
+    <div className="ce-panel">
+      <PanelHead title="Clip edit" />
+      <p className="ce-help">{tool.hint}</p>
+      <h3 className="ce-subhead">Trim</h3>
+      <Field label="Starts">
+        <Seconds value={doc.trim.start} max={doc.trim.end - MIN_TRIM_SECONDS} onChange={(value) => setTrim("start", value)} onDone={seal} />
+        <button type="button" className="ce-mini" onClick={() => setTrim("start", now)}>
+          At playhead <kbd>I</kbd>
+        </button>
+      </Field>
+      <Field label="Ends">
+        <Seconds value={doc.trim.end} min={doc.trim.start + MIN_TRIM_SECONDS} max={duration} onChange={(value) => setTrim("end", value)} onDone={seal} />
+        <button type="button" className="ce-mini" onClick={() => setTrim("end", now)}>
+          At playhead <kbd>O</kbd>
+        </button>
+      </Field>
+      <p className="ce-stat">
+        Edited video <strong>{formatTime(outputDuration)}</strong> · clip {formatTime(duration)}
+      </p>
+      <h3 className="ce-subhead">Add at the playhead</h3>
+      <div className="ce-add-grid">
+        <button type="button" onClick={actions.addCamera}>
+          Camera key <kbd>C</kbd>
+        </button>
+        <button type="button" onClick={actions.addFreeze}>
+          Freeze <kbd>F</kbd>
+        </button>
+        <button type="button" onClick={actions.addSlow}>
+          Slow motion <kbd>W</kbd>
+        </button>
+        <button type="button" onClick={actions.addNote}>
+          Note <kbd>N</kbd>
+        </button>
+      </div>
+      <h3 className="ce-subhead">Keys</h3>
+      <dl className="ce-keys-help">
+        <dt>Space</dt>
+        <dd>Play or pause</dd>
+        <dt>← →</dt>
+        <dd>One frame (Shift: one second)</dd>
+        <dt>⌘Z ⇧⌘Z</dt>
+        <dd>Undo, redo</dd>
+        <dt>⌘D · Delete</dt>
+        <dd>Duplicate, delete the selection</dd>
+        <dt>K</dt>
+        <dd>Keyframe the selected drawing</dd>
+        <dt>Tab</dt>
+        <dd>Switch Draw and Preview</dd>
+        <dt>Esc</dt>
+        <dd>Finish or cancel, then deselect</dd>
+      </dl>
+      <p className="ce-stat">
+        {doc.items.length} drawing{doc.items.length === 1 ? "" : "s"} · {doc.camera.length} camera key{doc.camera.length === 1 ? "" : "s"} · {doc.time.length} time effect
+        {doc.time.length === 1 ? "" : "s"} · {doc.notes.length} note{doc.notes.length === 1 ? "" : "s"}
+      </p>
+    </div>
+  );
+};

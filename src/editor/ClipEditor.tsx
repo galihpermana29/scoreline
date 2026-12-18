@@ -1,0 +1,418 @@
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { cameraAt, round3, round4, SLOW_RATES, type CameraKeyframe, type ClipEdit, type Style } from "../../shared/clip-edit";
+import { buildTimeline } from "../../shared/clip-timeline";
+import { saveClipEdit } from "../api/clipEdit";
+import { clipTitle, clipVideoUrl, type LibraryClip } from "../api/clips";
+import { Icon } from "../components/icons";
+import { browsePath, navigate } from "../lib/router";
+import { EditorClock, type View } from "./clock";
+import { addKeyframeAt, duplicateItem, updateItem, useEditState } from "./editState";
+import { Inspector, Swatches } from "./Inspector";
+import { Stage } from "./Stage";
+import { formatTime, Timeline } from "./Timeline";
+import { TOOLS, ToolGlyph, toolById, type ToolId } from "./tools";
+
+/**
+ * The clip editor (ticket scl-lvy.4): draw match analysis on one clip -
+ * drawings with keyframes, camera moves, freezes, slow stretches, trim and
+ * notes - saved as the clip's clip edit (docs/clip-edit-format.md). One
+ * state model (document + selection + undo history, editState.ts), one
+ * playback clock (clock.ts), one scene renderer shared with the server
+ * render (shared/clip-scene.ts). Desktop only.
+ */
+
+type SaveState = { status: "saved" | "pending" | "saving" | "error"; message?: string };
+
+const AUTOSAVE_MS = 700;
+const RETRY_MS = 3000;
+
+const isTyping = (target: EventTarget | null): boolean =>
+  target instanceof HTMLElement &&
+  (target.isContentEditable || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || (target.tagName === "INPUT" && !["range", "checkbox", "radio", "color", "button"].includes((target as HTMLInputElement).type)));
+
+export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: ClipEdit }) => {
+  const edit = useEditState(initial);
+  const { doc, selection, change, select, seal, undo, redo } = edit;
+  const duration = clip.clip.durationSeconds;
+  const timeline = useMemo(() => buildTimeline(doc), [doc.trim, doc.time]);
+  const [clock] = useState(() => new EditorClock(timeline, clip.quality.fps));
+  const [view, setView] = useState<View>("edit");
+  const [toolId, setToolId] = useState<ToolId>("select");
+  const tool = toolById(toolId);
+  const [newStyle, setNewStyle] = useState<Pick<Style, "color" | "dash">>({ color: "#ffd60a", dash: false });
+  const [focusText, setFocusText] = useState(0);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  // The playhead, for React (the picture itself reads the clock every frame).
+  const [now, setNow] = useState({ source: 0, output: 0, playing: false });
+  useEffect(() => {
+    const update = () => {
+      const moment = clock.moment();
+      setNow({ source: moment.source, output: moment.output, playing: clock.playing });
+    };
+    update();
+    return clock.subscribe(update);
+  }, [clock]);
+  useEffect(() => clock.setTimeline(timeline), [clock, timeline]);
+  useEffect(() => clock.setView(view), [clock, view]);
+  useEffect(() => () => clock.detach(), [clock]);
+  const attachVideo = useCallback(
+    (video: HTMLVideoElement | null) => {
+      clock.detach();
+      if (video !== null) clock.attach(video);
+    },
+    [clock],
+  );
+
+  // ---------- stage size: the largest box of the clip's aspect that fits ----------
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const aspect = clip.quality.width !== null && clip.quality.height !== null && clip.quality.height > 0 ? clip.quality.width / clip.quality.height : 16 / 9;
+  const [size, setSize] = useState({ width: 960, height: 540 });
+  useLayoutEffect(() => {
+    const element = wrapRef.current;
+    if (element === null) return;
+    const measure = () => {
+      const width = element.clientWidth;
+      const height = element.clientHeight;
+      if (width <= 0 || height <= 0) return;
+      const fitWidth = Math.min(width, height * aspect);
+      const next = { width: Math.round(fitWidth), height: Math.round(fitWidth / aspect) };
+      setSize((current) => (current.width === next.width && current.height === next.height ? current : next));
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    window.addEventListener("resize", measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [aspect]);
+
+  // ---------- autosave ----------
+  const [save, setSave] = useState<SaveState>({ status: "saved" });
+  const savedRevision = useRef(0);
+  const latest = useRef({ doc, revision: edit.revision });
+  latest.current = { doc, revision: edit.revision };
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    if (edit.revision === savedRevision.current) return;
+    setSave((current) => (current.status === "error" ? current : { status: "pending" }));
+    const revision = edit.revision;
+    const timer = window.setTimeout(async () => {
+      setSave({ status: "saving" });
+      const outcome = await saveClipEdit(doc);
+      if (outcome.kind === "saved") {
+        savedRevision.current = Math.max(savedRevision.current, revision);
+        setSave(latest.current.revision === revision ? { status: "saved" } : { status: "pending" });
+        return;
+      }
+      const message =
+        outcome.kind === "invalid"
+          ? `Not saved: ${outcome.problems[0]?.path ?? ""} ${outcome.problems[0]?.message ?? "is not valid"}`.trim()
+          : `Not saved: ${outcome.message} Retrying...`;
+      setSave({ status: "error", message });
+      if (outcome.kind === "failed") window.setTimeout(() => setRetry((value) => value + 1), RETRY_MS);
+    }, AUTOSAVE_MS);
+    return () => window.clearTimeout(timer);
+  }, [edit.revision, retry]);
+  // Leaving with unsaved changes still saves them.
+  useEffect(() => {
+    const flush = () => {
+      if (latest.current.revision !== savedRevision.current) void saveClipEdit(latest.current.doc, true);
+    };
+    window.addEventListener("pagehide", flush);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      flush();
+    };
+  }, []);
+
+  // ---------- actions ----------
+  const at = round3(Math.min(duration, Math.max(0, now.source)));
+  const flash = (message: string) => setNotice(message);
+  useEffect(() => {
+    if (notice === null) return;
+    const timer = window.setTimeout(() => setNotice(null), 3200);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  const addCamera = () => {
+    const current = cameraAt(doc, at);
+    const key: CameraKeyframe = { t: at, x: round4(current.x), y: round4(current.y), w: round4(current.w), ease: "ease" };
+    const camera = [...doc.camera.filter((other) => Math.abs(other.t - at) >= 0.02), key].sort((a, b) => a.t - b.t);
+    change({ ...doc, camera }, { selection: { kind: "camera", index: camera.indexOf(key) } });
+    if (view === "preview") setView("edit");
+  };
+  const addFreeze = () => {
+    const time = [...doc.time, { kind: "freeze" as const, at, hold: 2 }];
+    change({ ...doc, time }, { selection: { kind: "time", index: time.length - 1 } });
+  };
+  const addSlow = () => {
+    const to = round3(Math.min(duration, at + 2));
+    const overlaps = doc.time.some((effect) => effect.kind === "slow" && effect.from < to && at < effect.to);
+    if (overlaps || to - at < 0.1) {
+      flash("A slow stretch is already playing here - move the playhead past it.");
+      return;
+    }
+    const time = [...doc.time, { kind: "slow" as const, from: at, to, rate: SLOW_RATES[0] }];
+    change({ ...doc, time }, { selection: { kind: "time", index: time.length - 1 } });
+  };
+  const addNote = () => {
+    const notes = [...doc.notes, { t: at, text: "", tags: [] }];
+    change({ ...doc, notes }, { selection: { kind: "note", index: notes.length - 1 } });
+    setFocusText((value) => value + 1);
+  };
+  const remove = () => {
+    if (selection === null) return;
+    switch (selection.kind) {
+      case "item":
+        change({ ...doc, items: doc.items.filter((item) => item.id !== selection.id) }, { selection: null });
+        return;
+      case "camera":
+        change({ ...doc, camera: doc.camera.filter((_, index) => index !== selection.index) }, { selection: null });
+        return;
+      case "time":
+        change({ ...doc, time: doc.time.filter((_, index) => index !== selection.index) }, { selection: null });
+        return;
+      case "note":
+        change({ ...doc, notes: doc.notes.filter((_, index) => index !== selection.index) }, { selection: null });
+        return;
+    }
+  };
+  const setTrim = (edge: "start" | "end") => {
+    const trim = edge === "start" ? { start: Math.min(at, doc.trim.end - 0.5), end: doc.trim.end } : { start: doc.trim.start, end: Math.max(at, doc.trim.start + 0.5) };
+    change({ ...doc, trim: { start: round3(Math.max(0, trim.start)), end: round3(Math.min(duration, trim.end)) } });
+  };
+  const keyframeSelected = () => {
+    if (selection?.kind !== "item") {
+      flash("Select a drawing first, then press K to keyframe it.");
+      return;
+    }
+    change(updateItem(doc, selection.id, (item) => addKeyframeAt(item, at)));
+  };
+  const duplicate = () => {
+    if (selection?.kind !== "item") return;
+    const item = doc.items.find((candidate) => candidate.id === selection.id);
+    if (item === undefined) return;
+    const copy = duplicateItem(doc, item);
+    change({ ...doc, items: [...doc.items, copy] }, { selection: { kind: "item", id: copy.id } });
+  };
+  /** A rail swatch: the colour of the next drawing, and of the selected one. */
+  const pickColor = (color: string) => {
+    setNewStyle((current) => ({ ...current, color }));
+    if (selection?.kind === "item") change(updateItem(doc, selection.id, (item) => ({ ...item, style: { ...item.style, color } })));
+  };
+  const pickDash = (dash: boolean) => {
+    setNewStyle((current) => ({ ...current, dash }));
+    if (selection?.kind === "item") change(updateItem(doc, selection.id, (item) => ({ ...item, style: { ...item.style, dash } })));
+  };
+  const seek = useCallback((source: number) => clock.seekSource(source), [clock]);
+
+  // ---------- keyboard ----------
+  const keys = useRef<(event: KeyboardEvent) => void>(() => undefined);
+  keys.current = (event: KeyboardEvent) => {
+    if (event.defaultPrevented) return;
+    if (event.key === "Escape" && isTyping(event.target)) {
+      (event.target as HTMLElement).blur();
+      return;
+    }
+    if (isTyping(event.target)) return;
+    const mod = event.metaKey || event.ctrlKey;
+    const key = event.key.toLowerCase();
+    if (mod) {
+      if (key === "z") event.shiftKey ? redo() : undo();
+      else if (key === "y") redo();
+      else if (key === "d") duplicate();
+      else return;
+      event.preventDefault();
+      return;
+    }
+    if (event.altKey) return;
+    switch (event.key) {
+      case " ":
+        clock.toggle();
+        break;
+      case "ArrowLeft":
+        clock.step(event.shiftKey ? -Math.round(clip.quality.fps ?? 30) : -1);
+        break;
+      case "ArrowRight":
+        clock.step(event.shiftKey ? Math.round(clip.quality.fps ?? 30) : 1);
+        break;
+      case "Delete":
+      case "Backspace":
+        remove();
+        break;
+      case "Escape":
+        if (selection !== null) select(null);
+        else setToolId("select");
+        break;
+      case "Tab":
+        setView((current) => (current === "edit" ? "preview" : "edit"));
+        break;
+      default: {
+        const toolHit = TOOLS.find((candidate) => candidate.key === key);
+        if (toolHit !== undefined) {
+          setToolId(toolHit.id);
+          if (view === "preview") setView("edit");
+        } else if (key === "k") keyframeSelected();
+        else if (key === "c") addCamera();
+        else if (key === "f") addFreeze();
+        else if (key === "w") addSlow();
+        else if (key === "n") addNote();
+        else if (key === "i") setTrim("start");
+        else if (key === "o") setTrim("end");
+        else return;
+      }
+    }
+    event.preventDefault();
+  };
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => keys.current(event);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const saveLabel =
+    save.status === "saved" ? "Saved" : save.status === "saving" ? "Saving..." : save.status === "pending" ? "Unsaved changes" : (save.message ?? "Not saved");
+
+  return (
+    <div className="ce">
+      <header className="ce-head">
+        <button type="button" className="ce-back" onClick={() => navigate(browsePath({ kind: "clips" }))}>
+          <Icon name="chevron-left" size={16} />
+          Clips
+        </button>
+        <div className="ce-title">
+          <h1>{clipTitle(clip)}</h1>
+          <p>{[clip.match.competition.name, clip.match.minute, `${Math.round(duration)}s clip`].filter((part) => part !== null && part !== "").join(" · ")}</p>
+        </div>
+        <span className={`ce-save is-${save.status}`} role="status" aria-live="polite">
+          {save.status === "saved" ? <Icon name="check" size={14} /> : null}
+          {saveLabel}
+        </span>
+        <span className="ce-history">
+          <button type="button" className="ce-icon-button" onClick={undo} disabled={!edit.canUndo} title="Undo (⌘Z)" aria-label="Undo">
+            ↶
+          </button>
+          <button type="button" className="ce-icon-button" onClick={redo} disabled={!edit.canRedo} title="Redo (⇧⌘Z)" aria-label="Redo">
+            ↷
+          </button>
+        </span>
+        <span className="ce-segmented ce-view" role="radiogroup" aria-label="View">
+          <button type="button" role="radio" aria-checked={view === "edit"} className={view === "edit" ? "is-on" : ""} onClick={() => setView("edit")}>
+            Draw
+          </button>
+          <button type="button" role="radio" aria-checked={view === "preview"} className={view === "preview" ? "is-on" : ""} onClick={() => setView("preview")}>
+            Preview
+          </button>
+        </span>
+      </header>
+
+      <nav className="ce-rail" aria-label="Drawing tools">
+        {TOOLS.map((candidate) => (
+          <button
+            key={candidate.id}
+            type="button"
+            className={`ce-tool${candidate.id === toolId ? " is-on" : ""}`}
+            aria-pressed={candidate.id === toolId}
+            title={`${candidate.label} (${candidate.key.toUpperCase()})`}
+            aria-label={candidate.label}
+            disabled={view === "preview"}
+            onClick={() => setToolId(candidate.id)}
+          >
+            <ToolGlyph id={candidate.id} />
+          </button>
+        ))}
+      </nav>
+
+      <main className="ce-main">
+        <div className="ce-stage-wrap" ref={wrapRef}>
+          <Stage
+            doc={doc}
+            timeline={timeline}
+            clock={clock}
+            view={view}
+            playing={now.playing}
+            now={now.source}
+            duration={duration}
+            size={size}
+            src={clipVideoUrl(clip.id)}
+            tool={tool}
+            newStyle={newStyle}
+            selection={selection}
+            change={change}
+            select={select}
+            seal={seal}
+            onPlacedText={() => setFocusText((value) => value + 1)}
+            videoRef={attachVideo}
+          />
+          {view === "preview" ? <span className="ce-preview-flag">Preview · plays like the edited video</span> : null}
+          {notice !== null ? (
+            <span className="ce-notice" role="status">
+              {notice}
+            </span>
+          ) : null}
+        </div>
+        <div className="ce-transport">
+          <button type="button" className="ce-icon-button" onClick={() => clock.step(-1)} title="Back one frame (←)" aria-label="Back one frame">
+            <Icon name="chevron-left" size={16} />
+          </button>
+          <button type="button" className="ce-play" onClick={() => clock.toggle()} aria-label={now.playing ? "Pause" : "Play"} title="Play or pause (Space)">
+            <Icon name={now.playing ? "pause" : "play"} size={18} />
+          </button>
+          <button type="button" className="ce-icon-button" onClick={() => clock.step(1)} title="Forward one frame (→)" aria-label="Forward one frame">
+            <Icon name="chevron-right" size={16} />
+          </button>
+          <span className="ce-clock">
+            {view === "preview" ? (
+              <>
+                {formatTime(now.output)} <span>/ {formatTime(timeline.duration)} edited</span>
+              </>
+            ) : (
+              <>
+                {formatTime(now.source)} <span>/ {formatTime(duration)}</span>
+              </>
+            )}
+          </span>
+          <span className="ce-transport-style" aria-label="Colour and line of new drawings (and of the selected one)">
+            <Swatches value={newStyle.color} onChange={pickColor} />
+            <button
+              type="button"
+              className={`ce-dash${newStyle.dash ? " is-on" : ""}`}
+              onClick={() => pickDash(!newStyle.dash)}
+              title={newStyle.dash ? "Dashed: a run (click for solid)" : "Solid: a pass (click for dashed)"}
+              aria-label={newStyle.dash ? "Dashed line" : "Solid line"}
+            >
+              <svg width="22" height="8" viewBox="0 0 22 8" aria-hidden>
+                <path d="M1 4h20" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeDasharray={newStyle.dash ? "4 4" : undefined} />
+              </svg>
+            </button>
+          </span>
+          <span className="ce-transport-hint">{view === "edit" ? tool.hint : "Freezes hold, slow stretches slow down and the camera zooms - exactly as the render will."}</span>
+        </div>
+      </main>
+
+      <aside className="ce-inspector">
+        <Inspector
+          doc={doc}
+          selection={selection}
+          now={at}
+          duration={duration}
+          outputDuration={timeline.duration}
+          tool={tool}
+          focusText={focusText}
+          change={change}
+          select={select}
+          seal={seal}
+          seek={seek}
+          actions={{ addCamera, addFreeze, addSlow, addNote, remove }}
+        />
+      </aside>
+
+      <section className="ce-timeline-wrap" aria-label="Timeline">
+        <Timeline doc={doc} duration={duration} now={now.source} selection={selection} change={change} select={select} seal={seal} seek={seek} />
+      </section>
+    </div>
+  );
+};

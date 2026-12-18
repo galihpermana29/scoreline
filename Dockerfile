@@ -31,7 +31,8 @@ COPY convex ./convex
 RUN test -n "$VITE_CONVEX_URL" || (echo "VITE_CONVEX_URL build arg is required (the Convex deployment for accounts/alerts, e.g. https://<deployment>.convex.cloud)" && exit 1)
 ENV VITE_CONVEX_URL=$VITE_CONVEX_URL
 # npm run build = repo typecheck gate + vite build; build:server emits the
-# adapter and its endpoints to server-dist/.
+# adapter and its endpoints to server-dist/ (server-dist/server/ plus the
+# shared/ modules it imports in server-dist/shared/).
 RUN npm run build && npm run build:server
 
 FROM node:24-slim AS runtime
@@ -63,4 +64,4 @@ EXPOSE 5188
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
   CMD ["node", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || 5188) + '/api/config').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
 
-CMD ["node", "server-dist/selfhost.js"]
+CMD ["node", "server-dist/server/selfhost.js"]

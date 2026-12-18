@@ -1,0 +1,501 @@
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { clampCamera, pointsAt, round4, type ClipEdit, type EditItem, type Point, type Style } from "../../shared/clip-edit";
+import { renderScene, type Lens } from "../../shared/clip-scene";
+import { momentAtSource, type Timeline } from "../../shared/clip-timeline";
+import type { EditorClock, View } from "./clock";
+import { createItem, setPointsAt, updateItem, type Selection } from "./editState";
+import type { Tool } from "./tools";
+
+/**
+ * The editor's picture: the clip's <video>, the camera crop, the
+ * magnifier lenses and the overlay - the SVG of the shared scene renderer
+ * (shared/clip-scene.ts), the same string the server render rasterises -
+ * plus, in the edit view, the selection handles and the drawing gestures.
+ *
+ * The picture updates on every animation frame straight from the clock,
+ * without React renders; React only re-renders for document, selection
+ * and (throttled) playhead changes.
+ */
+
+type Size = { width: number; height: number };
+
+type Drag =
+  | { type: "move"; id: string; start: Point; base: Point[]; key: string }
+  | { type: "point"; id: string; index: number; base: Point[]; key: string }
+  | { type: "radius"; id: string; key: string }
+  | { type: "camera-move"; index: number; start: Point; base: { x: number; y: number; w: number }; key: string }
+  | { type: "camera-size"; index: number; base: { x: number; y: number; w: number }; key: string }
+  | { type: "draw"; points: Point[] }
+  | { type: "pen"; points: Point[] };
+
+type Props = {
+  doc: ClipEdit;
+  timeline: Timeline;
+  clock: EditorClock;
+  view: View;
+  playing: boolean;
+  /** The playhead in source seconds (throttled while playing). */
+  now: number;
+  duration: number;
+  size: Size;
+  src: string;
+  tool: Tool;
+  newStyle: Pick<Style, "color" | "dash">;
+  selection: Selection;
+  change: (doc: ClipEdit, options?: { selection?: Selection; coalesce?: string }) => void;
+  select: (selection: Selection) => void;
+  seal: () => void;
+  /** A tag or text callout was just placed: the panel focuses its words. */
+  onPlacedText: (id: string) => void;
+  videoRef: (video: HTMLVideoElement | null) => void;
+};
+
+const HANDLE_R = 6;
+const CLOSE_PX = 12;
+
+let dragSerial = 0;
+
+export const Stage = ({
+  doc,
+  timeline,
+  clock,
+  view,
+  playing,
+  now,
+  duration,
+  size,
+  src,
+  tool,
+  newStyle,
+  selection,
+  change,
+  select,
+  seal,
+  onPlacedText,
+  videoRef,
+}: Props) => {
+  const stageRef = useRef<HTMLDivElement>(null);
+  const pictureRef = useRef<HTMLDivElement>(null);
+  const sceneRef = useRef<HTMLDivElement>(null);
+  const lensesRef = useRef<HTMLDivElement>(null);
+  const video = useRef<HTMLVideoElement | null>(null);
+  const drag = useRef<Drag | null>(null);
+  // Multi-point drafts (connected line, zone): the clicked points and the pointer.
+  const [multi, setMulti] = useState<{ points: Point[]; hover: Point | null } | null>(null);
+  // Drag drafts are drawn through the shared renderer too, so they look final.
+  const [draft, setDraft] = useState<Point[] | null>(null);
+
+  const live = useRef({ doc, timeline, view, selection, size });
+  live.current = { doc, timeline, view, selection, size };
+
+  // The picture, every frame.
+  useEffect(() => {
+    let frame = 0;
+    let lastSvg = "";
+    let lastTransform = "";
+    const canvases = new Map<string, HTMLCanvasElement>();
+    const loop = (time: number) => {
+      clock.tick(time);
+      const { doc: current, timeline: currentTimeline, view: currentView, selection: currentSelection, size: currentSize } = live.current;
+      const moment = clock.moment();
+      const scene = renderScene(current, currentTimeline, moment, currentSize, {
+        fullFrame: currentView === "edit",
+        hitAreas: currentView === "edit",
+        fades: currentView !== "edit",
+        ghost: currentView === "edit" && currentSelection?.kind === "item" ? new Set([currentSelection.id]) : undefined,
+      });
+      if (scene.svg !== lastSvg && sceneRef.current !== null) {
+        sceneRef.current.innerHTML = scene.svg;
+        lastSvg = scene.svg;
+      }
+      const { camera } = scene;
+      const transform = `scale(${1 / camera.w}) translate(${-camera.x * 100}%, ${-camera.y * 100}%)`;
+      if (transform !== lastTransform && pictureRef.current !== null) {
+        pictureRef.current.style.transform = transform;
+        lastTransform = transform;
+      }
+      drawLenses(scene.lenses, canvases, lensesRef.current, video.current);
+      frame = requestAnimationFrame(loop);
+    };
+    frame = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(frame);
+  }, [clock]);
+
+  const editing = view === "edit";
+  const selectedItem = selection?.kind === "item" ? (doc.items.find((item) => item.id === selection.id) ?? null) : null;
+
+  const toFrame = (event: { clientX: number; clientY: number }): Point => {
+    const rect = stageRef.current?.getBoundingClientRect();
+    if (rect === undefined || rect.width === 0) return [0, 0];
+    return [round4((event.clientX - rect.left) / rect.width), round4((event.clientY - rect.top) / rect.height)];
+  };
+  const toPx = ([x, y]: Point): Point => [x * size.width, y * size.height];
+
+  const finishMulti = (points: Point[], closed: boolean) => {
+    setMulti(null);
+    const kind = tool.kind;
+    if (kind !== "chain" && kind !== "zone") return;
+    if (points.length < (kind === "zone" || closed ? 3 : 2)) return;
+    const item = createItem(doc, kind, points, now, duration, kind === "chain" && closed ? { closed: true } : {});
+    commitNew(item);
+  };
+
+  const commitNew = (item: EditItem) => {
+    const styled: EditItem = { ...item, style: { ...item.style, color: newStyle.color, dash: newStyle.dash } };
+    if (styled.kind === "zone" || (styled.kind === "chain" && styled.closed === true)) styled.style.fill = newStyle.color;
+    change({ ...doc, items: [...doc.items, styled] }, { selection: { kind: "item", id: styled.id } });
+    if (styled.kind === "tag" || styled.kind === "text") onPlacedText(styled.id);
+  };
+
+  const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!editing || event.button !== 0) return;
+    clock.pause();
+    const target = event.target as Element;
+    const point = toFrame(event);
+    const key = `drag-${++dragSerial}`;
+    const capture = () => stageRef.current?.setPointerCapture(event.pointerId);
+
+    const handle = target.closest("[data-handle]");
+    if (handle !== null && selectedItem !== null) {
+      const which = handle.getAttribute("data-handle");
+      drag.current =
+        which === "radius"
+          ? { type: "radius", id: selectedItem.id, key }
+          : { type: "point", id: selectedItem.id, index: Number(which), base: pointsAt(selectedItem, now), key };
+      capture();
+      return;
+    }
+    const cameraHandle = target.closest("[data-camera]");
+    if (cameraHandle !== null && selection?.kind === "camera") {
+      const keyframe = doc.camera[selection.index];
+      if (keyframe !== undefined) {
+        const base = { x: keyframe.x, y: keyframe.y, w: keyframe.w };
+        drag.current =
+          cameraHandle.getAttribute("data-camera") === "size"
+            ? { type: "camera-size", index: selection.index, base, key }
+            : { type: "camera-move", index: selection.index, start: point, base, key };
+        capture();
+        return;
+      }
+    }
+
+    if (tool.gesture === "none") {
+      const hit = target.closest("[data-item]")?.getAttribute("data-item") ?? null;
+      const item = hit === null ? null : doc.items.find((candidate) => candidate.id === hit);
+      if (item === undefined || item === null) {
+        select(null);
+        return;
+      }
+      select({ kind: "item", id: item.id });
+      drag.current = { type: "move", id: item.id, start: point, base: pointsAt(item, now), key };
+      capture();
+      return;
+    }
+    if (tool.gesture === "click") {
+      const kind = tool.kind;
+      if (kind === null) return;
+      const extra: Partial<EditItem> =
+        kind === "spotlight" ? { radius: 0.035, beam: false, dim: 0 } : kind === "tag" ? { text: "Player" } : kind === "text" ? { text: "Text" } : {};
+      commitNew(createItem(doc, kind, [point], now, duration, extra));
+      return;
+    }
+    if (tool.gesture === "multi") {
+      const points = multi?.points ?? [];
+      const first = points[0];
+      const last = points[points.length - 1];
+      const near = (a: Point | undefined, px: number) => {
+        if (a === undefined) return false;
+        const [ax, ay] = toPx(a);
+        const [bx, by] = toPx(point);
+        return Math.hypot(ax - bx, ay - by) <= px;
+      };
+      if (points.length >= 2 && near(first, CLOSE_PX)) {
+        finishMulti(points, true);
+        return;
+      }
+      // A second click on the same spot (a double-click) finishes.
+      if (points.length >= 2 && near(last, 4)) {
+        finishMulti(points, false);
+        return;
+      }
+      setMulti({ points: [...points, point], hover: point });
+      return;
+    }
+    // drag and freehand tools
+    drag.current = tool.gesture === "freehand" ? { type: "pen", points: [point] } : { type: "draw", points: [point, point] };
+    setDraft(drag.current.points);
+    capture();
+  };
+
+  const onPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!editing) return;
+    const point = toFrame(event);
+    if (multi !== null) setMulti({ ...multi, hover: point });
+    const current = drag.current;
+    if (current === null) return;
+    switch (current.type) {
+      case "draw":
+        current.points = [current.points[0]!, point];
+        setDraft([...current.points]);
+        return;
+      case "pen": {
+        const last = current.points[current.points.length - 1]!;
+        if (Math.hypot(point[0] - last[0], point[1] - last[1]) > 0.003) {
+          current.points = [...current.points, point];
+          setDraft(current.points);
+        }
+        return;
+      }
+      case "move": {
+        const dx = point[0] - current.start[0];
+        const dy = point[1] - current.start[1];
+        change(
+          updateItem(doc, current.id, (item) => setPointsAt(item, now, current.base.map(([x, y]) => [x + dx, y + dy]))),
+          { coalesce: current.key },
+        );
+        return;
+      }
+      case "point":
+        change(
+          updateItem(doc, current.id, (item) =>
+            setPointsAt(
+              item,
+              now,
+              current.base.map((base, index) => (index === current.index ? point : base)),
+            ),
+          ),
+          { coalesce: current.key },
+        );
+        return;
+      case "radius": {
+        const item = doc.items.find((candidate) => candidate.id === current.id);
+        if (item === undefined) return;
+        const points = pointsAt(item, now);
+        const center = item.kind === "magnifier" ? points[1] : points[0];
+        if (center === undefined) return;
+        const radius = Math.min(0.5, Math.max(0.005, Math.abs(point[0] - center[0])));
+        change(updateItem(doc, current.id, (candidate) => ({ ...candidate, radius: round4(radius) })), { coalesce: current.key });
+        return;
+      }
+      case "camera-move":
+      case "camera-size": {
+        const next =
+          current.type === "camera-move"
+            ? clampCamera({ ...current.base, x: current.base.x + point[0] - current.start[0], y: current.base.y + point[1] - current.start[1] })
+            : clampCamera({ ...current.base, w: Math.max(point[0] - current.base.x, point[1] - current.base.y) });
+        change(
+          {
+            ...doc,
+            camera: doc.camera.map((keyframe, index) =>
+              index === current.index ? { ...keyframe, x: round4(next.x), y: round4(next.y), w: round4(next.w) } : keyframe,
+            ),
+          },
+          { coalesce: current.key },
+        );
+        return;
+      }
+    }
+  };
+
+  const onPointerUp = () => {
+    const current = drag.current;
+    drag.current = null;
+    if (current === null) return;
+    if (current.type === "draw" || current.type === "pen") {
+      setDraft(null);
+      const kind = tool.kind;
+      if (kind === null) return;
+      if (current.type === "pen") {
+        if (current.points.length >= 2) commitNew(createItem(doc, "pen", current.points, now, duration));
+        return;
+      }
+      const [a, b] = current.points as [Point, Point];
+      const length = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      if (kind === "magnifier") {
+        const lens: Point = length < 0.03 ? [Math.min(0.9, a[0] + 0.16), Math.max(0.1, a[1] - 0.16)] : b;
+        commitNew(createItem(doc, "magnifier", [a, lens], now, duration, { radius: 0.09, zoom: 2 }));
+        return;
+      }
+      if (length < 0.01) return;
+      if (tool.id === "curve") {
+        // Start bent, so the bend handle is obvious.
+        const mid: Point = [(a[0] + b[0]) / 2 - (b[1] - a[1]) * 0.2, (a[1] + b[1]) / 2 + (b[0] - a[0]) * 0.2];
+        commitNew(createItem(doc, "arrow", [a, mid, b], now, duration));
+        return;
+      }
+      commitNew(createItem(doc, kind, [a, b], now, duration));
+      return;
+    }
+    seal();
+  };
+
+  // Enter finishes and Escape cancels a multi-point draft, ahead of the editor's own shortcuts.
+  useEffect(() => {
+    if (multi === null) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Enter") finishMulti(multi.points, false);
+      else if (event.key === "Escape") setMulti(null);
+      else return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  });
+
+  // A tool change abandons a half-drawn shape.
+  useEffect(() => {
+    setMulti(null);
+    setDraft(null);
+  }, [tool.id, view]);
+
+  // Drafts, drawn by the same renderer as everything else.
+  const draftSvg = (() => {
+    if (!editing) return null;
+    let points: Point[] | null = null;
+    let kind = tool.kind;
+    if (draft !== null) {
+      points = draft;
+      if (tool.id === "curve" && draft.length === 2) {
+        const [a, b] = draft as [Point, Point];
+        points = [a, [(a[0] + b[0]) / 2 - (b[1] - a[1]) * 0.2, (a[1] + b[1]) / 2 + (b[0] - a[0]) * 0.2], b];
+      }
+    } else if (multi !== null) {
+      points = multi.hover === null ? multi.points : [...multi.points, multi.hover];
+      if (kind === "zone" && points.length < 3) kind = "chain";
+    }
+    if (points === null || kind === null || points.length < 1) return null;
+    const preview = createItem(doc, kind, points, 0, Math.max(duration, 1), kind === "magnifier" ? { radius: 0.09, zoom: 2 } : {});
+    preview.from = 0;
+    preview.to = Math.max(duration, 1);
+    preview.style = { ...preview.style, color: newStyle.color, dash: newStyle.dash, fade: 0, opacity: 0.85 };
+    if (kind === "zone") preview.style.fill = newStyle.color;
+    const draftDoc: ClipEdit = { ...doc, camera: [], items: [preview] };
+    return renderScene(draftDoc, timeline, momentAtSource(timeline, 0), size, { fullFrame: true }).svg;
+  })();
+
+  const selectedPoints = selectedItem !== null ? pointsAt(selectedItem, now).map(toPx) : [];
+  const cameraKey = selection?.kind === "camera" ? doc.camera[selection.index] : undefined;
+  const showHandles = editing && !playing;
+
+  return (
+    <div
+      ref={stageRef}
+      className={`ce-stage${editing ? " is-editing" : ""}${tool.gesture !== "none" && editing ? " is-drawing" : ""}`}
+      style={{ width: size.width, height: size.height }}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp}
+      onPointerCancel={onPointerUp}
+    >
+      <div ref={pictureRef} className="ce-picture">
+        <video
+          ref={(element) => {
+            video.current = element;
+            videoRef(element);
+          }}
+          src={src}
+          preload="auto"
+          playsInline
+        />
+      </div>
+      <div ref={lensesRef} className="ce-lenses" aria-hidden />
+      <div ref={sceneRef} className={`ce-scene${editing && tool.gesture === "none" ? " is-hittable" : ""}`} aria-hidden />
+      {draftSvg !== null ? <div className="ce-draft" aria-hidden dangerouslySetInnerHTML={{ __html: draftSvg }} /> : null}
+      {showHandles ? (
+        <svg className="ce-handles" width={size.width} height={size.height} viewBox={`0 0 ${size.width} ${size.height}`} aria-hidden>
+          {cameraKey !== undefined ? (
+            <g>
+              <path
+                className="ce-camera-shade"
+                fillRule="evenodd"
+                d={`M0 0H${size.width}V${size.height}H0Z M${cameraKey.x * size.width} ${cameraKey.y * size.height}h${cameraKey.w * size.width}v${cameraKey.w * size.height}h${-cameraKey.w * size.width}Z`}
+              />
+              <rect
+                data-camera="move"
+                className="ce-camera-rect"
+                x={cameraKey.x * size.width}
+                y={cameraKey.y * size.height}
+                width={cameraKey.w * size.width}
+                height={cameraKey.w * size.height}
+              />
+              <rect
+                data-camera="size"
+                className="ce-handle is-square"
+                // Inside the box: a whole-frame key's corner is the stage's own corner.
+                x={(cameraKey.x + cameraKey.w) * size.width - 18}
+                y={(cameraKey.y + cameraKey.w) * size.height - 18}
+                width={14}
+                height={14}
+              />
+            </g>
+          ) : null}
+          {selectedItem !== null && selectedPoints.length > 0 ? (
+            <g>
+              <SelectionBox points={selectedPoints} />
+              {/* A freehand stroke moves as a whole: dozens of point handles would bury it. */}
+              {selectedItem.kind === "pen"
+                ? null
+                : selectedPoints.map(([x, y], index) => <circle key={index} data-handle={index} className="ce-handle" cx={x} cy={y} r={HANDLE_R} />)}
+              {selectedItem.kind === "spotlight" || selectedItem.kind === "magnifier"
+                ? (() => {
+                    const center = selectedItem.kind === "magnifier" ? selectedPoints[1] : selectedPoints[0];
+                    if (center === undefined) return null;
+                    const r = (selectedItem.radius ?? (selectedItem.kind === "magnifier" ? 0.09 : 0.035)) * size.width;
+                    return <rect data-handle="radius" className="ce-handle is-square" x={center[0] + r - 6} y={center[1] - 6} width={12} height={12} />;
+                  })()
+                : null}
+            </g>
+          ) : null}
+        </svg>
+      ) : null}
+    </div>
+  );
+};
+
+const SelectionBox = ({ points }: { points: Point[] }) => {
+  const xs = points.map(([x]) => x);
+  const ys = points.map(([, y]) => y);
+  const pad = 10;
+  const left = Math.min(...xs) - pad;
+  const top = Math.min(...ys) - pad;
+  return <rect className="ce-selection" x={left} y={top} width={Math.max(...xs) + pad - left} height={Math.max(...ys) + pad - top} />;
+};
+
+/** Lens pixels: the frame region scaled into a circle, between the picture and the overlay. */
+const drawLenses = (lenses: Lens[], canvases: Map<string, HTMLCanvasElement>, host: HTMLDivElement | null, video: HTMLVideoElement | null) => {
+  if (host === null) return;
+  const seen = new Set<string>();
+  for (const lens of lenses) {
+    seen.add(lens.id);
+    let canvas = canvases.get(lens.id);
+    if (canvas === undefined) {
+      canvas = document.createElement("canvas");
+      canvas.className = "ce-lens";
+      host.appendChild(canvas);
+      canvases.set(lens.id, canvas);
+    }
+    const diameter = Math.max(2, Math.round(lens.circle.r * 2));
+    if (canvas.width !== diameter) {
+      canvas.width = diameter;
+      canvas.height = diameter;
+    }
+    canvas.style.left = `${lens.circle.cx - lens.circle.r}px`;
+    canvas.style.top = `${lens.circle.cy - lens.circle.r}px`;
+    canvas.style.width = `${diameter}px`;
+    canvas.style.height = `${diameter}px`;
+    canvas.style.opacity = String(lens.opacity);
+    const context = canvas.getContext("2d");
+    if (context !== null && video !== null && video.videoWidth > 0) {
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      context.drawImage(video, lens.source.x * vw, lens.source.y * vh, lens.source.w * vw, lens.source.h * vh, 0, 0, diameter, diameter);
+    }
+  }
+  for (const [id, canvas] of canvases) {
+    if (!seen.has(id)) {
+      canvas.remove();
+      canvases.delete(id);
+    }
+  }
+};

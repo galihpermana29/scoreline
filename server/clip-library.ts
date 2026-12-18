@@ -2,19 +2,26 @@
  * The Clip library's read side (epic scl-lvy, the Clips screen): list every
  * Clip package newest first with the library's total size, stream a clip's
  * video with Range support (the in-app player seeks and a save-to-device
- * downloads through the same route), and delete a package - both of its
+ * downloads through the same route), and delete a package - all of its
  * files. The write side is the recorder (server/recorder.ts), which names
  * every package `<id>.mp4` + `<id>.json` in the library folder.
+ *
+ * The clip edit (ticket scl-lvy.4) lives next to them as `<id>.edit.json`:
+ * read (a starter document when there is none), validated and written
+ * atomically here, with the shared validator (shared/clip-edit.ts) as the
+ * authority. A still frame of the clip at any time comes out of ffmpeg as
+ * a PNG, for the editor's poster and for an agent placing drawings.
  *
  * No auth: the self-hosted deployment has one user on a private LAN.
  */
 
 import { createReadStream } from "node:fs";
-import { readFile, readdir, stat, unlink } from "node:fs/promises";
+import { readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
-import type { ClipDescription } from "./recorder.js";
+import { starterEdit, validateClipEdit, type ClipEdit, type EditProblem } from "../shared/clip-edit.js";
+import { runProcess, type ClipDescription } from "./recorder.js";
 
 /** A package id as the recorder mints it: `20261219-013210-4425161-a1b2`. */
 const PACKAGE_ID = /^\d{8}-\d{6}-[A-Za-z0-9]{1,24}-[0-9a-f]{4}$/;
@@ -23,9 +30,86 @@ export const isPackageId = (value: string): boolean => PACKAGE_ID.test(value);
 
 export type ClipListing = { clips: ClipDescription[]; totalBytes: number };
 
-export const createClipLibrary = (libraryDir: string) => {
+/** Frame widths the frame route renders: a thumbnail up to a 1080p still. */
+const MIN_FRAME_WIDTH = 64;
+const MAX_FRAME_WIDTH = 1920;
+const FRAME_TIMEOUT_MS = 20_000;
+
+export type EditOutcome =
+  | { kind: "saved"; edit: ClipEdit }
+  | { kind: "invalid"; problems: EditProblem[] }
+  | { kind: "no-clip" };
+
+export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } = { ffmpeg: "ffmpeg" }) => {
   const videoPath = (id: string): string => join(libraryDir, `${id}.mp4`);
   const descriptionPath = (id: string): string => join(libraryDir, `${id}.json`);
+  const editPath = (id: string): string => join(libraryDir, `${id}.edit.json`);
+
+  /** A package's description, or null when it is not a package of this library. */
+  const describe = async (id: string): Promise<ClipDescription | null> => {
+    const video = await stat(videoPath(id)).catch(() => null);
+    if (video === null || !video.isFile()) return null;
+    try {
+      const description = JSON.parse(await readFile(descriptionPath(id), "utf8")) as ClipDescription;
+      return typeof description === "object" && description !== null && description.id === id ? description : null;
+    } catch {
+      return null;
+    }
+  };
+
+  /**
+   * The clip's edit: the saved document, or the starter document (the whole
+   * clip, nothing drawn) when none was saved yet or the saved one no longer
+   * reads. Null when the clip does not exist.
+   */
+  const readEdit = async (id: string): Promise<{ edit: ClipEdit; saved: boolean } | null> => {
+    const description = await describe(id);
+    if (description === null) return null;
+    const text = await readFile(editPath(id), "utf8").catch(() => null);
+    if (text !== null) {
+      try {
+        const parsed = JSON.parse(text) as unknown;
+        if (validateClipEdit(parsed, { clipId: id }).length === 0) return { edit: parsed as ClipEdit, saved: true };
+      } catch {
+        // Unreadable: fall back to the starter, the next save replaces it.
+      }
+    }
+    return { edit: starterEdit(id, description.clip.durationSeconds), saved: false };
+  };
+
+  /** Validates against the clip and writes atomically (temp file + rename). */
+  const writeEdit = async (id: string, value: unknown): Promise<EditOutcome> => {
+    const description = await describe(id);
+    if (description === null) return { kind: "no-clip" };
+    const problems = validateClipEdit(value, { clipId: id, durationSeconds: description.clip.durationSeconds });
+    if (problems.length > 0) return { kind: "invalid", problems };
+    const temp = `${editPath(id)}.${process.pid}.${Date.now()}.tmp`;
+    await writeFile(temp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+    await rename(temp, editPath(id));
+    return { kind: "saved", edit: value as ClipEdit };
+  };
+
+  /**
+   * A still PNG of the clip's source frame at `t` seconds, `width` pixels
+   * wide (height follows the aspect ratio). Null when the clip does not
+   * exist; throws with ffmpeg's message when the frame cannot be read.
+   */
+  const frame = async (id: string, t: number, width: number | null): Promise<Buffer | null> => {
+    const description = await describe(id);
+    if (description === null) return null;
+    const at = Math.min(Math.max(0, t), Math.max(0, description.clip.durationSeconds - 0.05));
+    const args = ["-hide_banner", "-loglevel", "error", "-ss", at.toFixed(3), "-i", videoPath(id), "-frames:v", "1"];
+    if (width !== null) {
+      const clamped = Math.round(Math.min(MAX_FRAME_WIDTH, Math.max(MIN_FRAME_WIDTH, width)) / 2) * 2;
+      args.push("-vf", `scale=${clamped}:-2`);
+    }
+    args.push("-f", "image2pipe", "-c:v", "png", "pipe:1");
+    const result = await runProcess(tools.ffmpeg, args, FRAME_TIMEOUT_MS);
+    if (result.code !== 0 || result.stdout.byteLength === 0) {
+      throw new Error(`ffmpeg could not read the frame: ${result.stderr.trim().slice(-400) || `exit ${result.code}`}`);
+    }
+    return result.stdout;
+  };
 
   /**
    * Every package whose description parses and whose video exists, newest
@@ -58,10 +142,10 @@ export const createClipLibrary = (libraryDir: string) => {
     return { clips, totalBytes };
   };
 
-  /** Removes both files of a package; false when neither existed. */
+  /** Removes every file of a package (video, description, edit); false when none existed. */
   const remove = async (id: string): Promise<boolean> => {
     const gone = await Promise.all(
-      [videoPath(id), descriptionPath(id)].map((file) =>
+      [videoPath(id), descriptionPath(id), editPath(id)].map((file) =>
         unlink(file).then(
           () => true,
           (error: NodeJS.ErrnoException) => {
@@ -122,7 +206,7 @@ export const createClipLibrary = (libraryDir: string) => {
     });
   };
 
-  return { list, remove, serveVideo };
+  return { list, remove, serveVideo, describe, readEdit, writeEdit, frame };
 };
 
 export type ClipLibrary = ReturnType<typeof createClipLibrary>;

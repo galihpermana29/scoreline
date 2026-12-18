@@ -25,6 +25,7 @@ export type IconName =
   | "stop"
   | "record"
   | "clips"
+  | "edit"
   | "pause"
   | "download"
   | "trash"
@@ -151,6 +152,7 @@ const PATHS: Record<IconName, React.ReactNode> = {
     </>
   ),
   download: <path {...STROKE} d="M10 3.4v9.2M6.2 9l3.8 3.8L13.8 9M4 16.4h12" />,
+  edit: <path {...STROKE} d="M12.8 3.8 16.2 7.2 7.4 16H4v-3.4zM11 5.6l3.4 3.4" />,
   trash: (
     <>
       <path {...STROKE} d="M3.6 5.6h12.8M8 5.6V3.8h4v1.8" />

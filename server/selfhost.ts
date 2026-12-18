@@ -24,7 +24,12 @@
  *     screen: GET /api/clips lists every package newest first with the
  *     library's total size, GET /api/clips/<id>/video streams the .mp4 with
  *     Range support (`?download=<name>` makes it an attachment), and
- *     DELETE /api/clips/<id> removes both files of a package.
+ *     DELETE /api/clips/<id> removes every file of a package;
+ *   - the clip edit (ticket scl-lvy.4, docs/clip-edit-format.md): GET and PUT
+ *     /api/clips/<id>/edit read and write `<id>.edit.json` (PUT validates
+ *     with the shared validator and answers 422 with `{problems: [{path,
+ *     message}]}`), and GET /api/clips/<id>/frame?t=<seconds>&w=<px> answers
+ *     a PNG of the clip's source frame at that time.
  *
  * The whole point of this shape is EGRESS: the source's media CDN only
  * serves video segments to clean residential IPs (measured 2026-12-13 -
@@ -44,7 +49,8 @@
  * Runtime: plain Node 20+, no dependencies - the handlers use only Web
  * APIs (Request/Response/fetch), which Node's runtime provides natively.
  * Build: `npm run build:server` (tsconfig.server.json) emits this file and
- * its siblings to server-dist/; run `node server-dist/selfhost.js`.
+ * its siblings to server-dist/server/ (and the shared/ modules they import
+ * to server-dist/shared/); run `node server-dist/server/selfhost.js`.
  */
 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -62,8 +68,8 @@ type Env = Record<string, string | undefined>;
 
 const PORT = Number.parseInt((process.env["PORT"] ?? "5188").trim(), 10) || 5188;
 
-/** Repo root (the parent of server-dist/, where dist/ sits next to it). */
-const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
+/** Repo root (the parent of server-dist/, where dist/ sits next to it; this file is server-dist/server/selfhost.js). */
+const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const STATIC_DIR = resolve(process.env["SCORELINE_STATIC_DIR"] ?? join(REPO_ROOT, "dist"));
 const SPA_INDEX = join(STATIC_DIR, "index.html");
 
@@ -71,11 +77,13 @@ const PAGE_ROUTE = /^\/[a-z][a-z]\/player\.html$/;
 
 const recorderConfig = recorderConfigFrom(process.env, REPO_ROOT);
 const recorder = createRecorder(recorderConfig);
-const library = createClipLibrary(recorderConfig.libraryDir);
+const library = createClipLibrary(recorderConfig.libraryDir, { ffmpeg: recorderConfig.ffmpeg });
 
 /** `/api/clips/<id>/video` and `/api/clips/<id>`: one package of the Clip library. */
 const CLIP_VIDEO_ROUTE = /^\/api\/clips\/([^/]+)\/video$/;
 const CLIP_ROUTE = /^\/api\/clips\/([^/]+)$/;
+const CLIP_EDIT_ROUTE = /^\/api\/clips\/([^/]+)\/edit$/;
+const CLIP_FRAME_ROUTE = /^\/api\/clips\/([^/]+)\/frame$/;
 
 /** Extension -> content-type for the static build's outputs and public/. */
 const MIME_TYPES: Record<string, string> = {
@@ -223,22 +231,32 @@ const logRequest = (req: IncomingMessage, status: number, bytes: number, ms: num
 };
 
 const MAX_BODY_BYTES = 64 * 1024;
+/** A clip edit carries every freehand point; a busy one is still well under this. */
+const MAX_EDIT_BYTES = 4 * 1024 * 1024;
 
-/** Reads a small JSON request body; null when it is too large or not JSON. */
-const readJson = async (req: IncomingMessage): Promise<unknown> => {
+type JsonBody = { ok: true; value: unknown } | { ok: false; reason: "too-large" | "not-json" };
+
+/** Reads a JSON request body up to `max` bytes. */
+const readJsonBody = async (req: IncomingMessage, max: number): Promise<JsonBody> => {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     const buffer = chunk as Buffer;
     size += buffer.byteLength;
-    if (size > MAX_BODY_BYTES) return null;
+    if (size > max) return { ok: false, reason: "too-large" };
     chunks.push(buffer);
   }
   try {
-    return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+    return { ok: true, value: JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown };
   } catch {
-    return null;
+    return { ok: false, reason: "not-json" };
   }
+};
+
+/** Reads a small JSON request body; null when it is too large or not JSON. */
+const readJson = async (req: IncomingMessage): Promise<unknown> => {
+  const body = await readJsonBody(req, MAX_BODY_BYTES);
+  return body.ok ? body.value : null;
 };
 
 const text = (value: unknown, max = 200): string | null =>
@@ -378,6 +396,79 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
       const download = new URL(url, "http://x").searchParams;
       const filename = download.has("download") ? (safeDownloadName(download.get("download")) ?? `${id}.mp4`) : null;
       await library.serveVideo(req, res, id, filename);
+      return;
+    }
+    const editRoute = CLIP_EDIT_ROUTE.exec(pathname);
+    if (editRoute !== null) {
+      const id = editRoute[1] ?? "";
+      if (req.method !== "GET" && req.method !== "PUT") {
+        res.setHeader("allow", "GET, PUT");
+        json(res, 405, { message: "GET or PUT only." });
+        return;
+      }
+      if (!isPackageId(id)) {
+        json(res, 404, { message: "No such clip." });
+        return;
+      }
+      if (req.method === "GET") {
+        const found = await library.readEdit(id);
+        if (found === null) json(res, 404, { message: "No such clip." });
+        else {
+          res.setHeader("x-clip-edit", found.saved ? "saved" : "starter");
+          json(res, 200, found.edit);
+        }
+        return;
+      }
+      const body = await readJsonBody(req, MAX_EDIT_BYTES);
+      if (!body.ok) {
+        if (body.reason === "too-large") json(res, 413, { message: `A clip edit may be at most ${MAX_EDIT_BYTES / 1024 / 1024} MB.` });
+        else json(res, 400, { message: "The body is not JSON.", problems: [{ path: "", message: "must be a JSON object" }] });
+        return;
+      }
+      const outcome = await library.writeEdit(id, body.value);
+      if (outcome.kind === "no-clip") json(res, 404, { message: "No such clip." });
+      else if (outcome.kind === "invalid") json(res, 422, { message: "The clip edit is not valid.", problems: outcome.problems });
+      else json(res, 200, outcome.edit);
+      return;
+    }
+    const frameRoute = CLIP_FRAME_ROUTE.exec(pathname);
+    if (frameRoute !== null) {
+      const id = frameRoute[1] ?? "";
+      if (req.method !== "GET") {
+        res.setHeader("allow", "GET");
+        json(res, 405, { message: "GET only." });
+        return;
+      }
+      const params = new URL(url, "http://x").searchParams;
+      const t = Number.parseFloat(params.get("t") ?? "0");
+      const w = params.has("w") ? Number.parseInt(params.get("w") ?? "", 10) : null;
+      if (!Number.isFinite(t) || t < 0 || (w !== null && !Number.isFinite(w))) {
+        json(res, 400, { message: "t must be seconds >= 0 and w a width in pixels." });
+        return;
+      }
+      if (params.get("edit") === "1") {
+        json(res, 501, { message: "Frames with the drawings applied arrive with the render." });
+        return;
+      }
+      if (!isPackageId(id)) {
+        json(res, 404, { message: "No such clip." });
+        return;
+      }
+      try {
+        const png = await library.frame(id, t, w);
+        if (png === null) {
+          json(res, 404, { message: "No such clip." });
+          return;
+        }
+        res.statusCode = 200;
+        res.setHeader("content-type", "image/png");
+        res.setHeader("content-length", String(png.byteLength));
+        res.setHeader("cache-control", "no-store");
+        res.end(png);
+      } catch (error) {
+        console.error(`${new Date().toISOString()} frame failed:`, error);
+        json(res, 500, { message: error instanceof Error ? error.message : "The frame could not be read." });
+      }
       return;
     }
     const clipRoute = CLIP_ROUTE.exec(pathname);

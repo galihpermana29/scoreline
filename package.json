@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit",
     "preview": "vite preview",
     "build:server": "tsc -p tsconfig.server.json",
-    "start:selfhost": "node server-dist/selfhost.js"
+    "start:selfhost": "node server-dist/server/selfhost.js"
   },
   "dependencies": {
     "@auth/core": "^0.41.3",

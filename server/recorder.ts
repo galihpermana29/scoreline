@@ -194,27 +194,41 @@ export type ClipOutcome =
   | { kind: "no-session" }
   | { kind: "failed"; message: string };
 
-const run = (command: string, args: readonly string[]): Promise<{ code: number; stdout: string; stderr: string }> =>
+/**
+ * Spawns a child process (ffmpeg, ffprobe) and collects its output; stdout
+ * stays binary so a caller can take image bytes from it. Killed after
+ * `timeoutMs`. Shared with the Clip library's frame route.
+ */
+export const runProcess = (
+  command: string,
+  args: readonly string[],
+  timeoutMs = FFMPEG_TIMEOUT_MS,
+): Promise<{ code: number; stdout: Buffer; stderr: string }> =>
   new Promise((resolve) => {
     const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "";
+    const stdout: Buffer[] = [];
     let stderr = "";
     child.stdout.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString();
+      stdout.push(chunk);
     });
     child.stderr.on("data", (chunk: Buffer) => {
       stderr += chunk.toString();
     });
-    const timer = setTimeout(() => child.kill("SIGKILL"), FFMPEG_TIMEOUT_MS);
+    const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
     child.on("error", (error) => {
       clearTimeout(timer);
-      resolve({ code: -1, stdout, stderr: `${stderr}${error.message}` });
+      resolve({ code: -1, stdout: Buffer.concat(stdout), stderr: `${stderr}${error.message}` });
     });
     child.on("close", (code) => {
       clearTimeout(timer);
-      resolve({ code: code ?? -1, stdout, stderr });
+      resolve({ code: code ?? -1, stdout: Buffer.concat(stdout), stderr });
     });
   });
+
+const run = async (command: string, args: readonly string[]): Promise<{ code: number; stdout: string; stderr: string }> => {
+  const result = await runProcess(command, args);
+  return { ...result, stdout: result.stdout.toString() };
+};
 
 const pad = (value: number): string => String(value).padStart(2, "0");
 

@@ -12,6 +12,8 @@ import {
 } from "../api/clips";
 import { Icon } from "../components/icons";
 import { Notice } from "../components/ui";
+import { browsePath, navigate } from "../lib/router";
+import { useTvMode } from "../lib/tvmode";
 import { isBackKey } from "../lib/tvnav";
 import { useAsync } from "../lib/useAsync";
 import { useMediaQuery } from "../lib/useMediaQuery";
@@ -65,6 +67,9 @@ const countLabel = (count: number): string => (count === 1 ? "1 clip" : `${count
 export const ClipsScreen = () => {
   const { state, reload } = useAsync("clips", listClips);
   const phone = useMediaQuery(PHONE_QUERY);
+  // Editing is a desktop job (a pointer and a wide screen): phone and TV only watch.
+  const tv = useTvMode();
+  const canEdit = !phone && tv !== "on";
   const [playing, setPlaying] = useState<LibraryClip | null>(null);
   const [confirming, setConfirming] = useState<LibraryClip | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -186,6 +191,16 @@ export const ClipsScreen = () => {
                   <span className="clip-details">{detailsOf(clip)}</span>
                 </span>
               </button>
+              {canEdit ? (
+                <button
+                  className="clip-action"
+                  aria-label={`Edit ${clipTitle(clip)}`}
+                  title="Edit: draw match analysis on this clip"
+                  onClick={() => navigate(browsePath({ kind: "clip-edit", id: clip.id }))}
+                >
+                  <Icon name="edit" size={20} />
+                </button>
+              ) : null}
               <a
                 className="clip-action"
                 href={clipDownloadUrl(clip)}
@@ -210,7 +225,14 @@ export const ClipsScreen = () => {
 
       <AnimatePresence>
         {playing !== null ? (
-          <ClipPlayer key={`player-${playing.id}`} clip={playing} phone={phone} onClose={closePlayer} onDelete={() => askDelete(playing)} />
+          <ClipPlayer
+            key={`player-${playing.id}`}
+            clip={playing}
+            phone={phone}
+            canEdit={canEdit}
+            onClose={closePlayer}
+            onDelete={() => askDelete(playing)}
+          />
         ) : null}
       </AnimatePresence>
       <AnimatePresence>
@@ -232,11 +254,13 @@ export const ClipsScreen = () => {
 const ClipPlayer = ({
   clip,
   phone,
+  canEdit,
   onClose,
   onDelete,
 }: {
   clip: LibraryClip;
   phone: boolean;
+  canEdit: boolean;
   onClose: () => void;
   onDelete: () => void;
 }) => {
@@ -297,6 +321,12 @@ const ClipPlayer = ({
               <Icon name={paused ? "play" : "pause"} size={16} />
               {paused ? "Play" : "Pause"}
             </button>
+            {canEdit ? (
+              <button className="button-tinted" onClick={() => navigate(browsePath({ kind: "clip-edit", id: clip.id }))}>
+                <Icon name="edit" size={16} />
+                Edit
+              </button>
+            ) : null}
             <a className="button-tinted" href={clipDownloadUrl(clip)} download={clipFileName(clip)}>
               <Icon name="download" size={16} />
               Save
@@ -356,7 +386,7 @@ const ConfirmDelete = ({
       >
         <h2 id="clip-confirm-title">Delete this clip?</h2>
         <p id="clip-confirm-body">
-          {clipTitle(clip)} · {lengthOf(clip)} · {whenOf(clip)}. The video and its description are removed from the home server.
+          {clipTitle(clip)} · {lengthOf(clip)} · {whenOf(clip)}. The video, its description and its clip edit are removed from the home server.
           This cannot be undone.
         </p>
         {error !== null ? (

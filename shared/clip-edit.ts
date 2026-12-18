@@ -1,0 +1,494 @@
+/**
+ * The clip edit document (epic scl-lvy, ticket scl-lvy.4): the drawings,
+ * zoom moves, freezes, slow stretches, trim and notes laid over one clip.
+ * It is the source of truth for the editor and for the render, and an
+ * agent may write it by hand - `docs/clip-edit-format.md` documents every
+ * field for that reader, and `validateClipEdit` is the authority both the
+ * server (PUT answers 422 with its list) and the editor use.
+ *
+ * Units, everywhere:
+ * - times are SOURCE clip seconds (0 = the clip's first frame), never
+ *   output seconds - the output timeline is derived (clip-timeline.ts);
+ * - coordinates are normalised to the source frame: [0, 0] top-left,
+ *   [1, 1] bottom-right;
+ * - pixel sizes (line width, text size) are pixels of a 720-high output and
+ *   scale with the output height.
+ *
+ * Pure data and pure functions only: imported by the app (bundler) and the
+ * self-hosted server (NodeNext), so no DOM and no Node APIs here.
+ */
+
+export const CLIP_EDIT_VERSION = 1;
+
+export const ITEM_KINDS = [
+  "arrow",
+  "line",
+  "pen",
+  "chain",
+  "ellipse",
+  "rect",
+  "zone",
+  "spotlight",
+  "tag",
+  "text",
+  "magnifier",
+] as const;
+export type ItemKind = (typeof ITEM_KINDS)[number];
+
+export const EASES = ["linear", "ease"] as const;
+export type Ease = (typeof EASES)[number];
+
+/** Reserved for the render ticket ("pitch" = flat on the grass in perspective). */
+export type Plane = "screen";
+
+export type Point = [number, number];
+
+export type Keyframe = { t: number; points: Point[]; ease: Ease };
+
+export type Style = {
+  /** `#rrggbb`. */
+  color: string;
+  /** Stroke width in pixels of a 720-high output. */
+  width: number;
+  dash: boolean;
+  /** Fill colour `#rrggbb`, or null for no fill. */
+  fill: string | null;
+  /** Opacity of the fill alone, 0..1. */
+  fillOpacity: number;
+  /** Opacity of the whole drawing, 0..1. */
+  opacity: number;
+  /** Seconds of fade in after `from` and fade out before `to`, in output time. */
+  fade: number;
+};
+
+export type EditItem = {
+  id: string;
+  kind: ItemKind;
+  from: number;
+  to: number;
+  style: Style;
+  /** The words of a tag or text callout; an optional label on every other kind. */
+  text?: string;
+  plane: Plane;
+  keyframes: Keyframe[];
+  /** chain: join the last marker back to the first and fill the shape. */
+  closed?: boolean;
+  /** spotlight ring / magnifier lens radius, in frame widths. */
+  radius?: number;
+  /** spotlight: a vertical beam of light above the ring. */
+  beam?: boolean;
+  /** spotlight: how dark the rest of the frame gets, 0..0.85. */
+  dim?: number;
+  /** magnifier: how much the lens enlarges, 1.5..4. */
+  zoom?: number;
+};
+
+/** The visible rectangle at a time: top-left x/y and width, in frame units; height = width. */
+export type CameraKeyframe = { t: number; x: number; y: number; w: number; ease: Ease };
+
+export type Freeze = { kind: "freeze"; at: number; hold: number };
+export type Slow = { kind: "slow"; from: number; to: number; rate: SlowRate };
+export type TimeEffect = Freeze | Slow;
+export const SLOW_RATES = [0.5, 0.25] as const;
+export type SlowRate = (typeof SLOW_RATES)[number];
+
+export type Note = { t: number; text: string; tags: string[] };
+
+export type ClipEdit = {
+  version: typeof CLIP_EDIT_VERSION;
+  clipId: string;
+  trim: { start: number; end: number };
+  camera: CameraKeyframe[];
+  time: TimeEffect[];
+  items: EditItem[];
+  notes: Note[];
+};
+
+// ---------- limits ----------
+
+export const MIN_CAMERA_W = 0.25;
+export const MAX_FREEZE_HOLD = 30;
+export const MAX_ITEMS = 400;
+export const MAX_POINTS = 2000;
+export const MAX_TEXT = 500;
+export const MIN_TRIM_SECONDS = 0.5;
+
+/** How many points each kind takes per keyframe: [min, max]. */
+export const POINT_COUNTS: Record<ItemKind, [number, number]> = {
+  arrow: [2, 3],
+  line: [2, 2],
+  pen: [2, MAX_POINTS],
+  chain: [2, 64],
+  ellipse: [2, 2],
+  rect: [2, 2],
+  zone: [3, 64],
+  spotlight: [1, 1],
+  tag: [1, 1],
+  text: [1, 2],
+  magnifier: [2, 2],
+};
+
+/** Football telestration conventions: yellow for the attack, red for threats, white for neutral marks. */
+export const PALETTE = ["#ffd60a", "#ffffff", "#ff453a", "#0a84ff", "#30d158", "#bf5af2"] as const;
+
+export const defaultStyle = (kind: ItemKind): Style => {
+  const filled = kind === "zone";
+  return {
+    color: kind === "spotlight" ? "#ffffff" : "#ffd60a",
+    width: kind === "pen" ? 5 : 6,
+    dash: false,
+    fill: filled ? "#ffd60a" : null,
+    fillOpacity: 0.3,
+    opacity: 1,
+    fade: 0.3,
+  };
+};
+
+/** The document a clip with no edit yet starts from: the whole clip, nothing drawn. */
+export const starterEdit = (clipId: string, durationSeconds: number): ClipEdit => ({
+  version: CLIP_EDIT_VERSION,
+  clipId,
+  trim: { start: 0, end: round3(Math.max(0, durationSeconds)) },
+  camera: [],
+  time: [],
+  items: [],
+  notes: [],
+});
+
+// ---------- small numeric helpers ----------
+
+export const clamp = (value: number, min: number, max: number): number => Math.min(max, Math.max(min, value));
+export const round3 = (value: number): number => Math.round(value * 1000) / 1000;
+export const round4 = (value: number): number => Math.round(value * 10000) / 10000;
+
+/** Easing between keyframes: linear, or a smooth ease-in-out (cubic). */
+export const applyEase = (ease: Ease, progress: number): number => {
+  const p = clamp(progress, 0, 1);
+  if (ease === "linear") return p;
+  return p < 0.5 ? 4 * p * p * p : 1 - (-2 * p + 2) ** 3 / 2;
+};
+
+const byTime = <T extends { t: number }>(list: readonly T[]): T[] => [...list].sort((a, b) => a.t - b.t);
+
+/**
+ * An item's points at a source time: held at the first keyframe before it,
+ * held at the last after it, and glided in between with the earlier
+ * keyframe's ease.
+ */
+export const pointsAt = (item: EditItem, t: number): Point[] => {
+  const keys = byTime(item.keyframes);
+  const first = keys[0];
+  if (first === undefined) return [];
+  if (keys.length === 1 || t <= first.t) return first.points.map(([x, y]) => [x, y]);
+  for (let index = 0; index < keys.length - 1; index += 1) {
+    const a = keys[index]!;
+    const b = keys[index + 1]!;
+    if (t >= a.t && t <= b.t) {
+      const span = b.t - a.t;
+      const p = span <= 0 ? 1 : applyEase(a.ease, (t - a.t) / span);
+      return a.points.map(([ax, ay], point) => {
+        const [bx, by] = b.points[point] ?? [ax, ay];
+        return [ax + (bx - ax) * p, ay + (by - ay) * p];
+      });
+    }
+  }
+  return keys[keys.length - 1]!.points.map(([x, y]) => [x, y]);
+};
+
+export type CameraRect = { x: number; y: number; w: number; h: number };
+
+export const FULL_FRAME: CameraRect = { x: 0, y: 0, w: 1, h: 1 };
+
+/** Keeps a camera rectangle legal: at least a quarter of the frame wide, inside the frame. */
+export const clampCamera = (rect: { x: number; y: number; w: number }): CameraRect => {
+  const w = clamp(rect.w, MIN_CAMERA_W, 1);
+  return { x: clamp(rect.x, 0, 1 - w), y: clamp(rect.y, 0, 1 - w), w, h: w };
+};
+
+/** The visible rectangle at a source time; the full frame when there are no camera keyframes. */
+export const cameraAt = (edit: Pick<ClipEdit, "camera">, t: number): CameraRect => {
+  const keys = byTime(edit.camera);
+  const first = keys[0];
+  if (first === undefined) return FULL_FRAME;
+  if (keys.length === 1 || t <= first.t) return clampCamera(first);
+  for (let index = 0; index < keys.length - 1; index += 1) {
+    const a = keys[index]!;
+    const b = keys[index + 1]!;
+    if (t >= a.t && t <= b.t) {
+      const span = b.t - a.t;
+      const p = span <= 0 ? 1 : applyEase(a.ease, (t - a.t) / span);
+      return clampCamera({ x: a.x + (b.x - a.x) * p, y: a.y + (b.y - a.y) * p, w: a.w + (b.w - a.w) * p });
+    }
+  }
+  return clampCamera(keys[keys.length - 1]!);
+};
+
+// ---------- validation ----------
+
+export type EditProblem = { path: string; message: string };
+
+const COLOR = /^#[0-9a-fA-F]{6}$/;
+const ITEM_ID = /^[A-Za-z0-9_-]{1,40}$/;
+
+type Ctx = { problems: EditProblem[]; duration: number | null };
+
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const num = (ctx: Ctx, value: unknown, path: string, min: number, max: number): number | null => {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    ctx.problems.push({ path, message: "must be a number" });
+    return null;
+  }
+  if (value < min || value > max) {
+    ctx.problems.push({ path, message: `must be between ${min} and ${max}` });
+    return null;
+  }
+  return value;
+};
+
+/** A clip time: 0..duration (a hair of slack for rounding), or 0..3600 when the duration is unknown. */
+const time = (ctx: Ctx, value: unknown, path: string): number | null =>
+  num(ctx, value, path, 0, ctx.duration === null ? 3600 : round3(ctx.duration + 0.05));
+
+const oneOf = <T extends string | number>(ctx: Ctx, value: unknown, path: string, options: readonly T[]): T | null => {
+  if (!options.includes(value as T)) {
+    ctx.problems.push({ path, message: `must be one of ${options.map((option) => JSON.stringify(option)).join(", ")}` });
+    return null;
+  }
+  return value as T;
+};
+
+const list = (ctx: Ctx, value: unknown, path: string, max: number): unknown[] | null => {
+  if (!Array.isArray(value)) {
+    ctx.problems.push({ path, message: "must be an array" });
+    return null;
+  }
+  if (value.length > max) {
+    ctx.problems.push({ path, message: `must have at most ${max} entries` });
+    return null;
+  }
+  return value;
+};
+
+const optionalBool = (ctx: Ctx, value: unknown, path: string): void => {
+  if (value !== undefined && typeof value !== "boolean") ctx.problems.push({ path, message: "must be true or false" });
+};
+
+const validateStyle = (ctx: Ctx, value: unknown, path: string): void => {
+  if (!isObject(value)) {
+    ctx.problems.push({ path, message: "must be an object" });
+    return;
+  }
+  if (typeof value["color"] !== "string" || !COLOR.test(value["color"])) {
+    ctx.problems.push({ path: `${path}.color`, message: 'must be a colour like "#ffd60a"' });
+  }
+  num(ctx, value["width"], `${path}.width`, 1, 40);
+  if (typeof value["dash"] !== "boolean") ctx.problems.push({ path: `${path}.dash`, message: "must be true or false" });
+  const fill = value["fill"];
+  if (fill !== null && (typeof fill !== "string" || !COLOR.test(fill))) {
+    ctx.problems.push({ path: `${path}.fill`, message: 'must be null or a colour like "#ffd60a"' });
+  }
+  num(ctx, value["fillOpacity"], `${path}.fillOpacity`, 0, 1);
+  num(ctx, value["opacity"], `${path}.opacity`, 0, 1);
+  num(ctx, value["fade"], `${path}.fade`, 0, 5);
+};
+
+const validatePoint = (ctx: Ctx, value: unknown, path: string): void => {
+  if (!Array.isArray(value) || value.length !== 2) {
+    ctx.problems.push({ path, message: "must be a point [x, y]" });
+    return;
+  }
+  // A little outside the frame is allowed: an arrow may point off screen.
+  num(ctx, value[0], `${path}[0]`, -0.5, 1.5);
+  num(ctx, value[1], `${path}[1]`, -0.5, 1.5);
+};
+
+const article = (word: string | null): string => (word !== null && /^[aeiou]/.test(word) ? `an ${word}` : `a ${word ?? "drawing"}`);
+
+const validateItem = (ctx: Ctx, value: unknown, path: string, ids: Set<string>): void => {
+  if (!isObject(value)) {
+    ctx.problems.push({ path, message: "must be an object" });
+    return;
+  }
+  const id = value["id"];
+  if (typeof id !== "string" || !ITEM_ID.test(id)) {
+    ctx.problems.push({ path: `${path}.id`, message: "must be 1-40 letters, digits, - or _" });
+  } else if (ids.has(id)) {
+    ctx.problems.push({ path: `${path}.id`, message: `duplicates another item's id "${id}"` });
+  } else ids.add(id);
+  const kind = oneOf(ctx, value["kind"], `${path}.kind`, ITEM_KINDS);
+  const from = time(ctx, value["from"], `${path}.from`);
+  const to = time(ctx, value["to"], `${path}.to`);
+  if (from !== null && to !== null && to < from) ctx.problems.push({ path: `${path}.to`, message: "must not be before from" });
+  validateStyle(ctx, value["style"], `${path}.style`);
+  if (value["plane"] !== "screen") {
+    ctx.problems.push({
+      path: `${path}.plane`,
+      message: value["plane"] === "pitch" ? '"pitch" is reserved for a later version; use "screen"' : 'must be "screen"',
+    });
+  }
+  const textValue = value["text"];
+  if (textValue !== undefined && (typeof textValue !== "string" || textValue.length > MAX_TEXT)) {
+    ctx.problems.push({ path: `${path}.text`, message: `must be a string of at most ${MAX_TEXT} characters` });
+  }
+  if ((kind === "tag" || kind === "text") && (typeof textValue !== "string" || textValue.trim() === "")) {
+    ctx.problems.push({ path: `${path}.text`, message: `${article(kind)} needs its words` });
+  }
+  optionalBool(ctx, value["closed"], `${path}.closed`);
+  optionalBool(ctx, value["beam"], `${path}.beam`);
+  if (value["radius"] !== undefined) num(ctx, value["radius"], `${path}.radius`, 0.005, 0.5);
+  if (value["dim"] !== undefined) num(ctx, value["dim"], `${path}.dim`, 0, 0.85);
+  if (value["zoom"] !== undefined) num(ctx, value["zoom"], `${path}.zoom`, 1.5, 4);
+
+  const keyframes = list(ctx, value["keyframes"], `${path}.keyframes`, 200);
+  if (keyframes === null) return;
+  if (keyframes.length === 0) ctx.problems.push({ path: `${path}.keyframes`, message: "needs at least one keyframe" });
+  const [minPoints, maxPoints] = kind === null ? [1, MAX_POINTS] : POINT_COUNTS[kind];
+  const needPoints = kind === "chain" && value["closed"] === true ? Math.max(3, minPoints) : minPoints;
+  let pointCount: number | null = null;
+  let lastT = -Infinity;
+  keyframes.forEach((key, index) => {
+    const keyPath = `${path}.keyframes[${index}]`;
+    if (!isObject(key)) {
+      ctx.problems.push({ path: keyPath, message: "must be an object" });
+      return;
+    }
+    const t = time(ctx, key["t"], `${keyPath}.t`);
+    if (t !== null) {
+      if (t <= lastT) ctx.problems.push({ path: `${keyPath}.t`, message: "keyframes must be in increasing time order" });
+      lastT = t;
+    }
+    oneOf(ctx, key["ease"], `${keyPath}.ease`, EASES);
+    const points = list(ctx, key["points"], `${keyPath}.points`, MAX_POINTS);
+    if (points === null) return;
+    points.forEach((point, pointIndex) => validatePoint(ctx, point, `${keyPath}.points[${pointIndex}]`));
+    if (points.length < needPoints || points.length > maxPoints) {
+      ctx.problems.push({
+        path: `${keyPath}.points`,
+        message:
+          needPoints === maxPoints
+            ? `${article(kind)} takes exactly ${needPoints} point${needPoints === 1 ? "" : "s"}`
+            : `${article(kind)}${kind === "chain" && needPoints === 3 ? " (closed)" : ""} takes ${needPoints} to ${maxPoints} points`,
+      });
+    }
+    if (pointCount === null) pointCount = points.length;
+    else if (points.length !== pointCount) {
+      ctx.problems.push({ path: `${keyPath}.points`, message: "every keyframe of an item needs the same number of points" });
+    }
+  });
+};
+
+/**
+ * Checks a clip edit document. Returns every problem found as a JSON-ish
+ * path (`items[2].keyframes[0].points[1][0]`) and a message; an empty list
+ * means the document is valid. `clipId` and `durationSeconds`, when given,
+ * tie the document to its clip: the id must match and no time may pass the
+ * clip's end.
+ */
+export const validateClipEdit = (
+  value: unknown,
+  expect: { clipId?: string; durationSeconds?: number } = {},
+): EditProblem[] => {
+  const ctx: Ctx = { problems: [], duration: expect.durationSeconds ?? null };
+  if (!isObject(value)) return [{ path: "", message: "must be a JSON object" }];
+  if (value["version"] !== CLIP_EDIT_VERSION) ctx.problems.push({ path: "version", message: `must be ${CLIP_EDIT_VERSION}` });
+  if (typeof value["clipId"] !== "string") ctx.problems.push({ path: "clipId", message: "must be the clip's id" });
+  else if (expect.clipId !== undefined && value["clipId"] !== expect.clipId) {
+    ctx.problems.push({ path: "clipId", message: `must be "${expect.clipId}", the clip this edit belongs to` });
+  }
+
+  const trim = value["trim"];
+  if (!isObject(trim)) ctx.problems.push({ path: "trim", message: "must be an object {start, end}" });
+  else {
+    const start = time(ctx, trim["start"], "trim.start");
+    const end = time(ctx, trim["end"], "trim.end");
+    if (start !== null && end !== null && end - start < MIN_TRIM_SECONDS) {
+      ctx.problems.push({ path: "trim.end", message: `must be at least ${MIN_TRIM_SECONDS}s after trim.start` });
+    }
+  }
+
+  const camera = list(ctx, value["camera"], "camera", 200);
+  let lastCameraT = -Infinity;
+  camera?.forEach((key, index) => {
+    const path = `camera[${index}]`;
+    if (!isObject(key)) {
+      ctx.problems.push({ path, message: "must be an object" });
+      return;
+    }
+    const t = time(ctx, key["t"], `${path}.t`);
+    if (t !== null) {
+      if (t <= lastCameraT) ctx.problems.push({ path: `${path}.t`, message: "camera keyframes must be in increasing time order" });
+      lastCameraT = t;
+    }
+    const w = num(ctx, key["w"], `${path}.w`, MIN_CAMERA_W, 1);
+    const x = num(ctx, key["x"], `${path}.x`, 0, 1);
+    const y = num(ctx, key["y"], `${path}.y`, 0, 1);
+    if (w !== null && x !== null && x + w > 1.0005) ctx.problems.push({ path: `${path}.x`, message: "x + w must not pass 1 (the frame's right edge)" });
+    if (w !== null && y !== null && y + w > 1.0005) ctx.problems.push({ path: `${path}.y`, message: "y + w must not pass 1 (the frame's bottom edge)" });
+    oneOf(ctx, key["ease"], `${path}.ease`, EASES);
+  });
+
+  const effects = list(ctx, value["time"], "time", 100);
+  const slows: { from: number; to: number; index: number }[] = [];
+  effects?.forEach((effect, index) => {
+    const path = `time[${index}]`;
+    if (!isObject(effect)) {
+      ctx.problems.push({ path, message: "must be an object" });
+      return;
+    }
+    const kind = oneOf(ctx, effect["kind"], `${path}.kind`, ["freeze", "slow"] as const);
+    if (kind === "freeze") {
+      time(ctx, effect["at"], `${path}.at`);
+      num(ctx, effect["hold"], `${path}.hold`, 0.1, MAX_FREEZE_HOLD);
+    } else if (kind === "slow") {
+      const from = time(ctx, effect["from"], `${path}.from`);
+      const to = time(ctx, effect["to"], `${path}.to`);
+      oneOf(ctx, effect["rate"], `${path}.rate`, SLOW_RATES);
+      if (from !== null && to !== null) {
+        if (to - from < 0.1) ctx.problems.push({ path: `${path}.to`, message: "must be at least 0.1s after from" });
+        else slows.push({ from, to, index });
+      }
+    }
+  });
+  slows.sort((a, b) => a.from - b.from);
+  for (let index = 1; index < slows.length; index += 1) {
+    const previous = slows[index - 1]!;
+    const current = slows[index]!;
+    if (current.from < previous.to) {
+      ctx.problems.push({ path: `time[${current.index}].from`, message: `overlaps the slow stretch time[${previous.index}]` });
+    }
+  }
+
+  const items = list(ctx, value["items"], "items", MAX_ITEMS);
+  const ids = new Set<string>();
+  items?.forEach((item, index) => validateItem(ctx, item, `items[${index}]`, ids));
+
+  const notes = list(ctx, value["notes"], "notes", 200);
+  notes?.forEach((note, index) => {
+    const path = `notes[${index}]`;
+    if (!isObject(note)) {
+      ctx.problems.push({ path, message: "must be an object" });
+      return;
+    }
+    time(ctx, note["t"], `${path}.t`);
+    if (typeof note["text"] !== "string" || note["text"].length > 4000) {
+      ctx.problems.push({ path: `${path}.text`, message: "must be a string of at most 4000 characters" });
+    }
+    const tags = list(ctx, note["tags"], `${path}.tags`, 20);
+    tags?.forEach((tag, tagIndex) => {
+      if (typeof tag !== "string" || tag.trim() === "" || tag.length > 60) {
+        ctx.problems.push({ path: `${path}.tags[${tagIndex}]`, message: "must be a non-empty string of at most 60 characters" });
+      }
+    });
+  });
+
+  const known = new Set(["version", "clipId", "trim", "camera", "time", "items", "notes", "pitch"]);
+  for (const key of Object.keys(value)) {
+    if (!known.has(key)) ctx.problems.push({ path: key, message: "is not a clip edit field" });
+  }
+  if (value["pitch"] !== undefined && value["pitch"] !== null) {
+    ctx.problems.push({ path: "pitch", message: "pitch calibration is reserved for a later version; leave it out" });
+  }
+  return ctx.problems;
+};
