@@ -15,7 +15,12 @@
  *   - the clip recorder (server/recorder.ts): /mp keeps a rolling buffer
  *     per recording session, and POST /api/clips turns the trailing 40
  *     seconds into a Clip package in the Clip library
- *     (SCORELINE_CLIP_LIBRARY, default ./clips next to the build).
+ *     (SCORELINE_CLIP_LIBRARY, default ./clips next to the build);
+ *   - the Clip library's read side (server/clip-library.ts) for the Clips
+ *     screen: GET /api/clips lists every package newest first with the
+ *     library's total size, GET /api/clips/<id>/video streams the .mp4 with
+ *     Range support (`?download=<name>` makes it an attachment), and
+ *     DELETE /api/clips/<id> removes both files of a package.
  *
  * The whole point of this shape is EGRESS: the source's media CDN only
  * serves video segments to clean residential IPs (measured 2026-12-13 -
@@ -46,6 +51,7 @@ import { once } from "node:events";
 import { configEndpoint, probePlayerEndpoint, resolveRedirectEndpoint } from "./endpoints.js";
 import { workerRouter } from "./media-worker.js";
 import { createRecorder, recorderConfigFrom, type ClipOutcome, type ClipRequest } from "./recorder.js";
+import { createClipLibrary, isPackageId, safeDownloadName } from "./clip-library.js";
 
 type Env = Record<string, string | undefined>;
 
@@ -60,6 +66,11 @@ const PAGE_ROUTE = /^\/[a-z][a-z]\/player\.html$/;
 
 const recorderConfig = recorderConfigFrom(process.env, REPO_ROOT);
 const recorder = createRecorder(recorderConfig);
+const library = createClipLibrary(recorderConfig.libraryDir);
+
+/** `/api/clips/<id>/video` and `/api/clips/<id>`: one package of the Clip library. */
+const CLIP_VIDEO_ROUTE = /^\/api\/clips\/([^/]+)\/video$/;
+const CLIP_ROUTE = /^\/api\/clips\/([^/]+)$/;
 
 /** Extension -> content-type for the static build's outputs and public/. */
 const MIME_TYPES: Record<string, string> = {
@@ -300,9 +311,18 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
   try {
     // 1. The same-origin API endpoints (single implementation: server/endpoints.ts).
     if (pathname === "/api/clips") {
+      if (req.method === "GET") {
+        const listing = await library.list().catch((error: unknown) => {
+          console.error(`${new Date().toISOString()} clip library unreadable:`, error);
+          return null;
+        });
+        if (listing === null) json(res, 500, { message: "The clip library is not reachable." });
+        else json(res, 200, listing);
+        return;
+      }
       if (req.method !== "POST") {
-        res.setHeader("allow", "POST");
-        json(res, 405, { message: "POST only." });
+        res.setHeader("allow", "GET, POST");
+        json(res, 405, { message: "GET or POST only." });
         return;
       }
       const clip = clipRequestFrom(await readJson(req));
@@ -313,6 +333,38 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
       const outcome = await recorder.makeClip(clip);
       if (outcome.kind === "failed") console.error(`${new Date().toISOString()} clip failed: ${outcome.message}`);
       json(res, clipStatus(outcome), outcome);
+      return;
+    }
+    const videoRoute = CLIP_VIDEO_ROUTE.exec(pathname);
+    if (videoRoute !== null) {
+      const id = videoRoute[1] ?? "";
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        res.setHeader("allow", "GET, HEAD");
+        json(res, 405, { message: "GET only." });
+        return;
+      }
+      if (!isPackageId(id)) {
+        json(res, 404, { message: "No such clip." });
+        return;
+      }
+      const download = new URL(url, "http://x").searchParams;
+      const filename = download.has("download") ? (safeDownloadName(download.get("download")) ?? `${id}.mp4`) : null;
+      await library.serveVideo(req, res, id, filename);
+      return;
+    }
+    const clipRoute = CLIP_ROUTE.exec(pathname);
+    if (clipRoute !== null) {
+      const id = clipRoute[1] ?? "";
+      if (req.method !== "DELETE") {
+        res.setHeader("allow", "DELETE");
+        json(res, 405, { message: "DELETE only." });
+        return;
+      }
+      if (!isPackageId(id) || !(await library.remove(id))) {
+        json(res, 404, { message: "No such clip." });
+        return;
+      }
+      json(res, 200, { deleted: id });
       return;
     }
     if (pathname.startsWith("/api/")) {

@@ -21,6 +21,7 @@ import { LeaguesScreen } from "./screens/LeaguesScreen";
 import { LinkScreen } from "./screens/LinkScreen";
 import { SearchScreen } from "./screens/SearchScreen";
 import { StreamScreen, StreamSkeleton, StreamUnavailable } from "./screens/StreamScreen";
+import { ClipsScreen } from "./screens/ClipsScreen";
 import { TablesScreen } from "./screens/TablesScreen";
 import { WatchLayer } from "./screens/WatchLayer";
 
@@ -116,6 +117,8 @@ const browseKey = (route: BrowseRoute): string => {
       return `leagues:${route.leagueId ?? ""}`;
     case "tables":
       return "tables";
+    case "clips":
+      return "clips";
     case "search":
       return "search";
     case "link":
@@ -304,6 +307,8 @@ export const App = () => {
         return <LeaguesScreen matches={feed.matches} leagueId={browseRoute.leagueId} onOpen={openMatch} onMore={setSelected} />;
       case "tables":
         return <TablesScreen code={browseRoute.code} />;
+      case "clips":
+        return <ClipsScreen />;
       case "search":
         return <SearchScreen route={browseRoute} matches={feed.matches} onOpen={openMatch} onMore={setSelected} />;
       case "link":

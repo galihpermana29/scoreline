@@ -24,6 +24,10 @@ export type IconName =
   | "page"
   | "stop"
   | "record"
+  | "clips"
+  | "pause"
+  | "download"
+  | "trash"
   | "fullscreen"
   | "fullscreen-exit"
   | "close"
@@ -134,6 +138,25 @@ const PATHS: Record<IconName, React.ReactNode> = {
     </>
   ),
   stop: <rect fill="currentColor" x="4.5" y="4.5" width="11" height="11" rx="2" />,
+  clips: (
+    <>
+      <rect {...STROKE} x="2.8" y="4" width="14.4" height="12" rx="2.4" />
+      <path fill="currentColor" stroke="none" d="M8.4 7.6v4.8l4-2.4z" />
+    </>
+  ),
+  pause: (
+    <>
+      <rect fill="currentColor" x="5" y="4.2" width="3.4" height="11.6" rx="1.2" />
+      <rect fill="currentColor" x="11.6" y="4.2" width="3.4" height="11.6" rx="1.2" />
+    </>
+  ),
+  download: <path {...STROKE} d="M10 3.4v9.2M6.2 9l3.8 3.8L13.8 9M4 16.4h12" />,
+  trash: (
+    <>
+      <path {...STROKE} d="M3.6 5.6h12.8M8 5.6V3.8h4v1.8" />
+      <path {...STROKE} d="M5.2 5.6l.8 10.8h8l.8-10.8M8.4 8.6v5M11.6 8.6v5" />
+    </>
+  ),
   record: (
     <>
       <circle {...STROKE} cx="10" cy="10" r="7" />

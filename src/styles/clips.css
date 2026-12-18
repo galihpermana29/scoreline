@@ -1,0 +1,345 @@
+/* ---------- the Clips screen (the Clip library) ----------
+
+   A plain list, newest first: a play tile carrying the clip's length, the
+   match and its context, then two icon actions (save to device, delete).
+   The player and the delete confirm are dialogs on the same black scrim
+   the alerts picker uses - transform and opacity only. */
+
+.clip-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 16px 0 0;
+  padding: 0 calc(var(--gutter) - 10px);
+  list-style: none;
+}
+
+.clip-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 880px;
+}
+
+.clip-row.is-skeleton {
+  gap: 14px;
+  padding: 10px;
+}
+
+.clip-open {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 14px;
+  padding: 10px;
+  border-radius: 14px;
+  text-align: left;
+  transition:
+    background-color 150ms ease,
+    transform 150ms var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .clip-open:hover {
+    background: var(--fill-hover);
+  }
+
+  .clip-action:hover {
+    background: var(--fill);
+    color: var(--label);
+  }
+
+  .clip-action.is-destructive:hover {
+    color: var(--red);
+  }
+}
+
+.clip-open:active {
+  background: var(--fill-pressed);
+  transform: scale(0.99);
+}
+
+.clip-tile {
+  position: relative;
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 96px;
+  aspect-ratio: 16 / 9;
+  border-radius: 10px;
+  background: #1c1c1f;
+  color: #ffffff;
+}
+
+.clip-tile.skeleton {
+  background: linear-gradient(90deg, var(--fill) 0%, var(--fill-strong) 50%, var(--fill) 100%) 0 0 / 200% 100%;
+}
+
+.clip-length {
+  position: absolute;
+  right: 5px;
+  bottom: 4px;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: rgba(0, 0, 0, 0.6);
+  font: var(--style-caption2-em);
+  letter-spacing: var(--track-caption2);
+  font-variant-numeric: tabular-nums;
+}
+
+.clip-text {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.clip-title,
+.clip-context,
+.clip-details {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.clip-title {
+  font: var(--style-headline);
+  letter-spacing: var(--track-headline);
+}
+
+.clip-context {
+  color: var(--label-2);
+  font: var(--style-subhead);
+  letter-spacing: var(--track-subhead);
+}
+
+.clip-details {
+  color: var(--label-3);
+  font: var(--style-footnote);
+  letter-spacing: var(--track-footnote);
+  font-variant-numeric: tabular-nums;
+}
+
+.clip-action {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  color: var(--label-2);
+  transition:
+    background-color 150ms ease,
+    color 150ms ease,
+    transform 150ms var(--ease-out);
+}
+
+.clip-action:active {
+  transform: scale(0.92);
+}
+
+.clip-action:focus-visible {
+  border-radius: 50%;
+}
+
+/* ---------- dialogs ---------- */
+
+.clips-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: rgba(0, 0, 0, 0.62);
+}
+
+.clips-scrim.is-confirm {
+  z-index: 92;
+}
+
+.clip-player {
+  position: fixed;
+  z-index: 91;
+  top: 50%;
+  left: 50%;
+  display: flex;
+  flex-direction: column;
+  width: min(880px, calc(100vw - 64px), calc((100dvh - 200px) * 16 / 9));
+  overflow: hidden;
+  border-radius: 22px;
+  background: var(--surface);
+  box-shadow:
+    0 40px 120px var(--shadow),
+    inset 0 0 0 0.5px var(--stroke-strong);
+  translate: -50% -50%;
+}
+
+.clip-player.is-sheet {
+  top: auto;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  width: auto;
+  border-radius: 18px 18px 0 0;
+  translate: none;
+}
+
+.clip-player-video {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: #000000;
+}
+
+.clip-player-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  padding: 16px 18px calc(16px + env(safe-area-inset-bottom));
+}
+
+.clip-player-text {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.clip-player-text h2 {
+  margin: 0 0 2px;
+  font: var(--style-title3-em);
+  letter-spacing: var(--track-title3);
+}
+
+.clip-player-text p {
+  margin: 0;
+  color: var(--label-2);
+  font: var(--style-footnote);
+  letter-spacing: var(--track-footnote);
+  font-variant-numeric: tabular-nums;
+}
+
+.clip-player-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.clip-player-actions .button-tinted {
+  height: 38px;
+  padding: 0 14px;
+  border-radius: 10px;
+  font: var(--style-subhead-em);
+  letter-spacing: var(--track-subhead);
+}
+
+.clip-player-actions .close-button {
+  position: static;
+  flex: none;
+  background: var(--fill);
+}
+
+.button-tinted.is-destructive {
+  color: var(--red);
+}
+
+.button-primary.is-destructive {
+  background: var(--red);
+  color: #ffffff;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .button-primary.is-destructive:hover {
+    background: color-mix(in srgb, var(--red), #000000 10%);
+  }
+}
+
+.clip-player.is-sheet .clip-player-actions {
+  flex: 1 1 100%;
+}
+
+.clip-player.is-sheet .clip-player-actions .button-tinted {
+  flex: 1;
+}
+
+.clip-confirm {
+  position: fixed;
+  z-index: 93;
+  top: 50%;
+  left: 50%;
+  width: min(380px, calc(100vw - 32px));
+  padding: 22px;
+  border-radius: 22px;
+  background: var(--surface);
+  box-shadow:
+    0 40px 120px var(--shadow),
+    inset 0 0 0 0.5px var(--stroke-strong);
+  translate: -50% -50%;
+}
+
+.clip-confirm h2 {
+  margin: 0;
+  font: var(--style-title3-em);
+  letter-spacing: var(--track-title3);
+}
+
+.clip-confirm p {
+  margin: 8px 0 0;
+  color: var(--label-2);
+  font: var(--style-subhead);
+  letter-spacing: var(--track-subhead);
+  text-wrap: pretty;
+}
+
+.clip-confirm .gate-error {
+  color: var(--red);
+}
+
+.clip-confirm-actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 20px;
+}
+
+.clip-confirm-actions button {
+  flex: 1;
+}
+
+.clip-confirm-actions button:disabled {
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.clip-action,
+.clip-player-actions a {
+  text-decoration: none;
+}
+
+@media (max-width: 739px) {
+  .clip-tile {
+    width: 80px;
+  }
+
+  .clip-open {
+    gap: 12px;
+  }
+
+  /* A phone row is narrow: the match name and details wrap instead of
+     hiding behind an ellipsis. */
+  .clip-title,
+  .clip-details {
+    overflow: visible;
+    white-space: normal;
+    text-wrap: pretty;
+  }
+
+  .clip-action {
+    width: 40px;
+  }
+}
+
+/* TV Mode's ring is a rounded rectangle everywhere; the round actions keep their shape. */
+html[data-tv="on"] .clip-action:focus,
+html[data-tv="on"] .clip-action:focus-visible {
+  border-radius: 50%;
+}

@@ -123,3 +123,75 @@ export const clipToast = (outcome: ClipOutcome): string => {
       return "Recording failed - the clip was not saved";
   }
 };
+
+// ---------- the Clip library (the Clips screen) ----------
+
+/** One Clip package as the library lists it (server/recorder.ts ClipDescription). */
+export type LibraryClip = {
+  id: string;
+  createdAt: string;
+  video: string;
+  match: {
+    id: string;
+    sport: string;
+    home: string;
+    away: string;
+    titleOnly: boolean;
+    competition: { id: string; name: string };
+    minute: string | null;
+    score: { home: number; away: number } | null;
+  };
+  channel: { source: "source" | "tim"; label: string | null };
+  quality: { width: number | null; height: number | null; fps: number | null };
+  clip: { startAt: string; endAt: string; durationSeconds: number };
+  sizeBytes: number;
+};
+
+export type ClipListing = { clips: LibraryClip[]; totalBytes: number };
+
+/** Every clip in the library, newest first, and the library's total size. */
+export const listClips = async (): Promise<ClipListing> => {
+  const response = await fetch("/api/clips", { cache: "no-store" });
+  if (!response.ok) throw new Error(`The clip library answered ${response.status}.`);
+  const listing = (await response.json()) as Partial<ClipListing>;
+  if (!Array.isArray(listing.clips)) throw new Error("The clip library answered something unexpected.");
+  return { clips: listing.clips, totalBytes: typeof listing.totalBytes === "number" ? listing.totalBytes : 0 };
+};
+
+/** Removes both files of a package. */
+export const deleteClip = async (id: string): Promise<void> => {
+  const response = await fetch(`/api/clips/${encodeURIComponent(id)}`, { method: "DELETE", cache: "no-store" });
+  // Already gone is the outcome the viewer asked for.
+  if (!response.ok && response.status !== 404) throw new Error(`The clip library answered ${response.status}.`);
+};
+
+/** The clip's title: "Home v Away", or the single title of a title-only fixture. */
+export const clipTitle = (clip: LibraryClip): string =>
+  clip.match.titleOnly || clip.match.away === "" ? clip.match.home || "Clip" : `${clip.match.home} v ${clip.match.away}`;
+
+/** The in-app player's source: the .mp4, streamed with Range support. */
+export const clipVideoUrl = (id: string): string => `/api/clips/${encodeURIComponent(id)}/video`;
+
+const two = (value: number): string => String(value).padStart(2, "0");
+
+/** A readable file name in the viewer's own clock: `Arsenal v Chelsea 2026-12-19 21.32.mp4`. */
+export const clipFileName = (clip: LibraryClip): string => {
+  const at = new Date(clip.clip.endAt || clip.createdAt);
+  const stamp = Number.isNaN(at.getTime())
+    ? clip.id
+    : `${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())} ${two(at.getHours())}.${two(at.getMinutes())}`;
+  return `${clipTitle(clip).replace(/[\\/:*?"<>|]/g, " ")} ${stamp}.mp4`;
+};
+
+/** Save to device: the same video as an attachment under the readable name. */
+export const clipDownloadUrl = (clip: LibraryClip): string =>
+  `${clipVideoUrl(clip.id)}?download=${encodeURIComponent(clipFileName(clip))}`;
+
+/** `1.2 GB`, `340 MB`, `12 KB`. */
+export const formatBytes = (bytes: number): string => {
+  // A no-break space keeps the number and its unit on one line.
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)}\u00a0GB`;
+  if (bytes >= 1024 ** 2) return `${Math.round(bytes / 1024 ** 2)}\u00a0MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)}\u00a0KB`;
+  return `${bytes}\u00a0B`;
+};

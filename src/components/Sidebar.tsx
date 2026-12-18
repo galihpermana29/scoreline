@@ -10,6 +10,7 @@ import { ScorelineBadge } from "./Logo";
 import { ThemeToggle } from "./ThemeToggle";
 import { TvModeToggle } from "./TvModeToggle";
 import { useTvMode } from "../lib/tvmode";
+import { useRecorder } from "../lib/useRecorder";
 
 const CATEGORY_ICON: Record<string, IconName> = {
   live: "live",
@@ -147,6 +148,7 @@ export const Sidebar = ({
   inert?: boolean;
 }) => {
   const [moreOpen, setMoreOpen] = useState(false);
+  const recorder = useRecorder();
   const extras = extraCategories(matches);
   const liveCount = matches.filter((match) => match.status.kind === "live").length;
 
@@ -205,6 +207,15 @@ export const Sidebar = ({
             icon={<Icon name="table" />}
             layoutId="sidebar-active"
           />
+          {recorder ? (
+            <NavItem
+              label="Clips"
+              path={browsePath({ kind: "clips" })}
+              active={route.kind === "clips"}
+              icon={<Icon name="clips" />}
+              layoutId="sidebar-active"
+            />
+          ) : null}
 
           {extras.length > 0 ? (
             <>
@@ -265,8 +276,9 @@ export const Sidebar = ({
   );
 };
 
-/** iOS-style bottom tab bar for phones: five destinations, the rest lives in-screen. */
+/** iOS-style bottom tab bar for phones: five destinations (six with the Clip library), the rest lives in-screen. */
 export const TabBar = ({ route }: { route: Route }) => {
+  const recorder = useRecorder();
   const tabs: { key: string; label: string; icon: IconName; path: string; active: boolean }[] = [
     { key: "home", label: "Home", icon: "home", path: browsePath({ kind: "home" }), active: route.kind === "home" || route.kind === "sport" },
     { key: "live", label: "Live", icon: "live", path: browsePath({ kind: "live" }), active: route.kind === "live" },
@@ -274,6 +286,8 @@ export const TabBar = ({ route }: { route: Route }) => {
     { key: "tables", label: "Tables", icon: "table", path: browsePath({ kind: "tables", code: null }), active: route.kind === "tables" },
     { key: "search", label: "Search", icon: "search", path: browsePath({ kind: "search", query: "" }), active: route.kind === "search" },
   ];
+  // The Clip library rides next to Tables only where it exists (self-hosted).
+  if (recorder) tabs.splice(4, 0, { key: "clips", label: "Clips", icon: "clips", path: browsePath({ kind: "clips" }), active: route.kind === "clips" });
   return (
     <nav className="tabbar" aria-label="Sections">
       {tabs.map((tab) => (
