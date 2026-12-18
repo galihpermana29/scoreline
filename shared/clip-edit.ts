@@ -18,6 +18,8 @@
  * self-hosted server (NodeNext), so no DOM and no Node APIs here.
  */
 
+import { calibrationProblem, PITCH_LENGTH, PITCH_PRESETS, PITCH_WIDTH, type PitchCalibration } from "./clip-pitch.js";
+
 export const CLIP_EDIT_VERSION = 1;
 
 export const ITEM_KINDS = [
@@ -38,8 +40,12 @@ export type ItemKind = (typeof ITEM_KINDS)[number];
 export const EASES = ["linear", "ease"] as const;
 export type Ease = (typeof EASES)[number];
 
-/** Reserved for the render ticket ("pitch" = flat on the grass in perspective). */
-export type Plane = "screen";
+/** "screen" = drawn flat on the picture; "pitch" = lying on the grass in perspective (needs the document's pitch calibration). */
+export type Plane = "screen" | "pitch";
+export const PLANES = ["screen", "pitch"] as const;
+
+/** The kinds that can lie on the pitch; labels, callouts and lenses always face the viewer. */
+export const PITCH_KINDS: ReadonlySet<ItemKind> = new Set(["arrow", "line", "pen", "chain", "ellipse", "rect", "zone", "spotlight"]);
 
 export type Point = [number, number];
 
@@ -102,6 +108,8 @@ export type ClipEdit = {
   time: TimeEffect[];
   items: EditItem[];
   notes: Note[];
+  /** Four picture points on known pitch markings; drawings with plane "pitch" lie on the grass through it. */
+  pitch?: PitchCalibration;
 };
 
 // ---------- limits ----------
@@ -230,7 +238,7 @@ export type EditProblem = { path: string; message: string };
 const COLOR = /^#[0-9a-fA-F]{6}$/;
 const ITEM_ID = /^[A-Za-z0-9_-]{1,40}$/;
 
-type Ctx = { problems: EditProblem[]; duration: number | null };
+type Ctx = { problems: EditProblem[]; duration: number | null; hasPitch: boolean };
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -322,11 +330,13 @@ const validateItem = (ctx: Ctx, value: unknown, path: string, ids: Set<string>):
   const to = time(ctx, value["to"], `${path}.to`);
   if (from !== null && to !== null && to < from) ctx.problems.push({ path: `${path}.to`, message: "must not be before from" });
   validateStyle(ctx, value["style"], `${path}.style`);
-  if (value["plane"] !== "screen") {
-    ctx.problems.push({
-      path: `${path}.plane`,
-      message: value["plane"] === "pitch" ? '"pitch" is reserved for a later version; use "screen"' : 'must be "screen"',
-    });
+  const plane = oneOf(ctx, value["plane"], `${path}.plane`, PLANES);
+  if (plane === "pitch") {
+    if (kind !== null && !PITCH_KINDS.has(kind)) {
+      ctx.problems.push({ path: `${path}.plane`, message: `${article(kind)} always faces the viewer; use "screen"` });
+    } else if (!ctx.hasPitch) {
+      ctx.problems.push({ path: `${path}.plane`, message: '"pitch" needs the document\'s pitch calibration (the top-level "pitch" field)' });
+    }
   }
   const textValue = value["text"];
   if (textValue !== undefined && (typeof textValue !== "string" || textValue.length > MAX_TEXT)) {
@@ -379,6 +389,43 @@ const validateItem = (ctx: Ctx, value: unknown, path: string, ids: Set<string>):
   });
 };
 
+/** Checks the optional pitch calibration; true when the document has a usable one. */
+const validatePitch = (ctx: Ctx, value: unknown): boolean => {
+  if (value === undefined) return false;
+  if (!isObject(value)) {
+    ctx.problems.push({ path: "pitch", message: "must be an object {preset, points} (or left out)" });
+    return false;
+  }
+  const before = ctx.problems.length;
+  oneOf(ctx, value["preset"], "pitch.preset", PITCH_PRESETS);
+  const points = list(ctx, value["points"], "pitch.points", 4);
+  if (points !== null && points.length !== 4) ctx.problems.push({ path: "pitch.points", message: "needs exactly 4 points" });
+  points?.forEach((point, index) => {
+    const path = `pitch.points[${index}]`;
+    if (!isObject(point)) {
+      ctx.problems.push({ path, message: "must be an object {image, pitch}" });
+      return;
+    }
+    validatePoint(ctx, point["image"], `${path}.image`);
+    const pitch = point["pitch"];
+    if (!Array.isArray(pitch) || pitch.length !== 2) ctx.problems.push({ path: `${path}.pitch`, message: "must be a point [x, y] in metres" });
+    else {
+      num(ctx, pitch[0], `${path}.pitch[0]`, -20, PITCH_LENGTH + 20);
+      num(ctx, pitch[1], `${path}.pitch[1]`, -20, PITCH_WIDTH + 20);
+    }
+  });
+  for (const key of Object.keys(value)) {
+    if (key !== "preset" && key !== "points") ctx.problems.push({ path: `pitch.${key}`, message: "is not a pitch calibration field" });
+  }
+  if (ctx.problems.length > before) return false;
+  const problem = calibrationProblem(value as unknown as PitchCalibration);
+  if (problem !== null) {
+    ctx.problems.push({ path: "pitch.points", message: problem });
+    return false;
+  }
+  return true;
+};
+
 /**
  * Checks a clip edit document. Returns every problem found as a JSON-ish
  * path (`items[2].keyframes[0].points[1][0]`) and a message; an empty list
@@ -390,8 +437,10 @@ export const validateClipEdit = (
   value: unknown,
   expect: { clipId?: string; durationSeconds?: number } = {},
 ): EditProblem[] => {
-  const ctx: Ctx = { problems: [], duration: expect.durationSeconds ?? null };
   if (!isObject(value)) return [{ path: "", message: "must be a JSON object" }];
+  const ctx: Ctx = { problems: [], duration: expect.durationSeconds ?? null, hasPitch: false };
+  // A broken calibration is reported once, at "pitch", not again on every drawing that uses it.
+  ctx.hasPitch = validatePitch(ctx, value["pitch"]) || value["pitch"] !== undefined;
   if (value["version"] !== CLIP_EDIT_VERSION) ctx.problems.push({ path: "version", message: `must be ${CLIP_EDIT_VERSION}` });
   if (typeof value["clipId"] !== "string") ctx.problems.push({ path: "clipId", message: "must be the clip's id" });
   else if (expect.clipId !== undefined && value["clipId"] !== expect.clipId) {
@@ -486,9 +535,6 @@ export const validateClipEdit = (
   const known = new Set(["version", "clipId", "trim", "camera", "time", "items", "notes", "pitch"]);
   for (const key of Object.keys(value)) {
     if (!known.has(key)) ctx.problems.push({ path: key, message: "is not a clip edit field" });
-  }
-  if (value["pitch"] !== undefined && value["pitch"] !== null) {
-    ctx.problems.push({ path: "pitch", message: "pitch calibration is reserved for a later version; leave it out" });
   }
   return ctx.problems;
 };

@@ -23,6 +23,8 @@ export type Selection =
   | { kind: "camera"; index: number }
   | { kind: "time"; index: number }
   | { kind: "note"; index: number }
+  /** The pitch calibration: its four points are draggable and the pitch guides show. */
+  | { kind: "pitch" }
   | null;
 
 type State = {
@@ -101,6 +103,8 @@ const keepSelection = (selection: Selection, doc: ClipEdit): Selection => {
       return selection.index < doc.time.length ? selection : null;
     case "note":
       return selection.index < doc.notes.length ? selection : null;
+    case "pitch":
+      return doc.pitch !== undefined ? selection : null;
   }
 };
 
@@ -215,3 +219,9 @@ export const duplicateItem = (doc: ClipEdit, item: EditItem): EditItem => ({
   id: newItemId(item.kind, doc),
   keyframes: item.keyframes.map((key) => ({ ...key, points: key.points.map(([x, y]) => roundPoint([x + 0.02, y + 0.02])) })),
 });
+
+/** Drops the pitch calibration; every drawing on the pitch goes back to the picture plane (a pitch drawing needs one). */
+export const withoutPitch = (doc: ClipEdit): ClipEdit => {
+  const { pitch: _removed, ...rest } = doc;
+  return { ...rest, items: doc.items.map((item) => (item.plane === "pitch" ? { ...item, plane: "screen" } : item)) };
+};

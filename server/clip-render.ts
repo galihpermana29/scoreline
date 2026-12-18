@@ -1,0 +1,537 @@
+/**
+ * The render of a clip edit into an edited video (ticket scl-lvy.8,
+ * docs/clip-edit-format.md "Render"): the clip plus its clip edit become
+ * `<id>.edited.mp4` in the Clip library, deterministically - the same
+ * document always makes the same video.
+ *
+ * How a frame is made - the same order the editor preview composites in
+ * (src/editor/Stage.tsx), with the same scene renderer (shared/clip-scene.ts):
+ *
+ *   1. the output timeline (shared/clip-timeline.ts) says which source
+ *      moment output frame i shows (trim, freezes, slow stretches);
+ *   2. one ffmpeg decodes the trimmed clip into raw RGBA frames at the
+ *      clip's own frame rate, read sequentially (the output never goes
+ *      back in source time, so one pass is enough);
+ *   3. here, in Node: the camera rectangle cropped and scaled to the
+ *      output size (bilinear), each magnifier lens drawn into its circle,
+ *      then the overlay SVG rasterised by resvg with the repo's font and
+ *      blended on top;
+ *   4. a second ffmpeg encodes the frames (H.264, the clip's own size and
+ *      frame rate) with the audio cut to the same timeline (AAC).
+ *
+ * The audio rule: normal stretches keep the clip's sound; freezes are
+ * silent; slow stretches play the sound slowed to the same rate with its
+ * pitch kept (ffmpeg atempo), so the crowd swells instead of growling.
+ *
+ * The frame route's `edit=1` (a still with the drawings and camera) uses
+ * the same compositor on one decoded frame.
+ *
+ * One render per clip at a time; the job state lives in memory, the
+ * finished file on disk (written as a hidden part file, renamed when done).
+ */
+
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { once } from "node:events";
+import { rename, stat, unlink } from "node:fs/promises";
+import { join } from "node:path";
+import { Resvg } from "@resvg/resvg-js";
+import type { ClipEdit } from "../shared/clip-edit.js";
+import { CLIP_FONT_FAMILY, renderScene, type Lens, type Scene } from "../shared/clip-scene.js";
+import { buildTimeline, momentAtOutput, momentAtSource, type Moment, type Timeline } from "../shared/clip-timeline.js";
+import { runProcess } from "./recorder.js";
+
+export type RenderStatus =
+  | { state: "idle" }
+  | { state: "running"; progress: number; startedAt: string }
+  | { state: "done"; renderedAt: string; sizeBytes: number; durationSeconds: number | null; renderSeconds: number | null; stale: boolean }
+  | { state: "failed"; message: string; finishedAt: string };
+
+export type RenderStart = { kind: "started"; status: RenderStatus } | { kind: "busy"; status: RenderStatus } | { kind: "no-clip" };
+
+/** What the renderer needs from the Clip library. */
+export type RenderLibrary = {
+  readEdit: (id: string) => Promise<{ edit: ClipEdit; saved: boolean } | null>;
+  videoPath: (id: string) => string;
+  editPath: (id: string) => string;
+  editedPath: (id: string) => string;
+};
+
+export type RendererConfig = { ffmpeg: string; ffprobe: string; fontFile: string; libraryDir: string };
+
+/** `matrix` is the YUV matrix the clip's pixels use, in ffmpeg's scale-filter spelling. */
+type VideoInfo = { width: number; height: number; rate: string; fps: number; hasAudio: boolean; matrix: "bt709" | "bt601" };
+
+const FRAME_TIMEOUT_MS = 30_000;
+const PROBE_TIMEOUT_MS = 15_000;
+/** Seconds of fade-free slack the decoder reads past the trim, so the last output frame always has a source frame. */
+const DECODE_TAIL_FRAMES = 3;
+
+// ---------- probing ----------
+
+const probeVideo = async (ffprobe: string, file: string): Promise<VideoInfo> => {
+  const result = await runProcess(
+    ffprobe,
+    ["-v", "error", "-show_entries", "stream=codec_type,width,height,r_frame_rate,avg_frame_rate,color_space", "-of", "json", file],
+    PROBE_TIMEOUT_MS,
+  );
+  if (result.code !== 0) throw new Error(`ffprobe could not read the clip: ${result.stderr.trim().slice(-300)}`);
+  const streams = (JSON.parse(result.stdout.toString()) as { streams?: Record<string, unknown>[] }).streams ?? [];
+  const video = streams.find((stream) => stream["codec_type"] === "video");
+  if (video === undefined) throw new Error("The clip has no video stream.");
+  const width = Number(video["width"]);
+  const height = Number(video["height"]);
+  const parse = (value: unknown): number | null => {
+    if (typeof value !== "string") return null;
+    const [num, den] = value.split("/").map(Number);
+    if (num === undefined || !Number.isFinite(num) || num <= 0) return null;
+    return den !== undefined && den > 0 ? num / den : num;
+  };
+  // r_frame_rate is the stream's nominal rate (30/1, 60000/1001); fall back to the average.
+  let rate = typeof video["r_frame_rate"] === "string" ? (video["r_frame_rate"] as string) : "";
+  let fps = parse(rate);
+  if (fps === null || fps > 120) {
+    rate = typeof video["avg_frame_rate"] === "string" ? (video["avg_frame_rate"] as string) : "30/1";
+    fps = parse(rate) ?? 30;
+  }
+  if (!(width > 0 && height > 0)) throw new Error("The clip's picture size is unreadable.");
+  // The source streams carry no colour tags, and browsers then read HD as BT.709 and SD as BT.601.
+  // Decoding and encoding with that same matrix keeps the edited video's colours identical to the clip's
+  // as the browser shows it (ffmpeg's own untagged default is BT.601, which tints HD green).
+  const tagged = video["color_space"];
+  const matrix = tagged === "bt709" ? "bt709" : tagged === "smpte170m" || tagged === "bt470bg" ? "bt601" : height >= 720 ? "bt709" : "bt601";
+  return { width, height, rate, fps, hasAudio: streams.some((stream) => stream["codec_type"] === "audio"), matrix };
+};
+
+/** ffmpeg's colour tag names for a matrix, so players read the edited video's pixels the way they were written. */
+const colourTags = (matrix: VideoInfo["matrix"]): string[] =>
+  matrix === "bt709"
+    ? ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]
+    : ["-colorspace", "smpte170m", "-color_primaries", "smpte170m", "-color_trc", "smpte170m", "-color_range", "tv"];
+
+// ---------- compositing ----------
+
+/** Rasterises overlay SVGs with the clip font; identical SVGs (still drawings, freezes) are rasterised once. */
+const createOverlayRasteriser = (fontFile: string) => {
+  let lastSvg = "";
+  let lastPixels: Buffer | null = null;
+  return (scene: Scene, width: number, height: number): Buffer | null => {
+    if (scene.svg === lastSvg) return lastPixels;
+    lastSvg = scene.svg;
+    // An overlay with no drawings is the bare <svg> element: nothing to blend.
+    if (!scene.svg.includes("<g ")) {
+      lastPixels = null;
+      return null;
+    }
+    const image = new Resvg(scene.svg, {
+      font: { fontFiles: [fontFile], loadSystemFonts: false, defaultFontFamily: CLIP_FONT_FAMILY },
+      fitTo: { mode: "original" },
+      shapeRendering: 2,
+      textRendering: 1,
+    }).render();
+    lastPixels = image.width === width && image.height === height ? image.pixels : null;
+    return lastPixels;
+  };
+};
+
+/** Bilinear sample of an RGBA frame at a (sub)pixel position, into out[o..o+2]. */
+const sample = (src: Uint8Array, width: number, height: number, x: number, y: number, out: Uint8Array, o: number, alpha: number): void => {
+  const cx = Math.min(Math.max(x, 0), width - 1);
+  const cy = Math.min(Math.max(y, 0), height - 1);
+  const x0 = Math.floor(cx);
+  const y0 = Math.floor(cy);
+  const x1 = Math.min(x0 + 1, width - 1);
+  const y1 = Math.min(y0 + 1, height - 1);
+  const fx = cx - x0;
+  const fy = cy - y0;
+  const a = (y0 * width + x0) * 4;
+  const b = (y0 * width + x1) * 4;
+  const c = (y1 * width + x0) * 4;
+  const d = (y1 * width + x1) * 4;
+  for (let channel = 0; channel < 3; channel += 1) {
+    const top = src[a + channel]! + (src[b + channel]! - src[a + channel]!) * fx;
+    const bottom = src[c + channel]! + (src[d + channel]! - src[c + channel]!) * fx;
+    const value = top + (bottom - top) * fy;
+    out[o + channel] = alpha >= 1 ? value : out[o + channel]! + (value - out[o + channel]!) * alpha;
+  }
+  out[o + 3] = 255;
+};
+
+/** The source frame cropped to the camera rectangle and scaled to the output (same size as the source). */
+const drawCamera = (src: Uint8Array, width: number, height: number, camera: Scene["camera"], out: Uint8Array): void => {
+  if (camera.x === 0 && camera.y === 0 && camera.w >= 1 && camera.h >= 1) {
+    out.set(src);
+    return;
+  }
+  const xs = new Float64Array(width);
+  for (let ox = 0; ox < width; ox += 1) xs[ox] = camera.x * width + (ox + 0.5) * camera.w - 0.5;
+  for (let oy = 0; oy < height; oy += 1) {
+    const sy = camera.y * height + (oy + 0.5) * camera.h - 0.5;
+    const cy = Math.min(Math.max(sy, 0), height - 1);
+    const y0 = Math.floor(cy);
+    const y1 = Math.min(y0 + 1, height - 1);
+    const fy = cy - y0;
+    const row0 = y0 * width * 4;
+    const row1 = y1 * width * 4;
+    let o = oy * width * 4;
+    for (let ox = 0; ox < width; ox += 1) {
+      const cx = Math.min(Math.max(xs[ox]!, 0), width - 1);
+      const x0 = Math.floor(cx);
+      const x1 = x0 + 1 < width ? x0 + 1 : x0;
+      const fx = cx - x0;
+      const a = row0 + x0 * 4;
+      const b = row0 + x1 * 4;
+      const c = row1 + x0 * 4;
+      const d = row1 + x1 * 4;
+      for (let channel = 0; channel < 3; channel += 1) {
+        const top = src[a + channel]! + (src[b + channel]! - src[a + channel]!) * fx;
+        const bottom = src[c + channel]! + (src[d + channel]! - src[c + channel]!) * fx;
+        out[o + channel] = top + (bottom - top) * fy;
+      }
+      out[o + 3] = 255;
+      o += 4;
+    }
+  }
+};
+
+/** A magnifier: the frame region scaled into its circle (the preview's round canvas), soft at the rim. */
+const drawLens = (src: Uint8Array, width: number, height: number, lens: Lens, out: Uint8Array): void => {
+  const { cx, cy, r } = lens.circle;
+  if (r <= 0 || lens.opacity <= 0) return;
+  const left = Math.max(0, Math.floor(cx - r));
+  const right = Math.min(width - 1, Math.ceil(cx + r));
+  const top = Math.max(0, Math.floor(cy - r));
+  const bottom = Math.min(height - 1, Math.ceil(cy + r));
+  for (let py = top; py <= bottom; py += 1) {
+    for (let px = left; px <= right; px += 1) {
+      const dx = px + 0.5 - cx;
+      const dy = py + 0.5 - cy;
+      const coverage = Math.min(1, Math.max(0, r - Math.hypot(dx, dy) + 0.5));
+      if (coverage <= 0) continue;
+      const u = (px + 0.5 - (cx - r)) / (2 * r);
+      const v = (py + 0.5 - (cy - r)) / (2 * r);
+      const sx = (lens.source.x + u * lens.source.w) * width - 0.5;
+      const sy = (lens.source.y + v * lens.source.h) * height - 0.5;
+      sample(src, width, height, sx, sy, out, (py * width + px) * 4, coverage * lens.opacity);
+    }
+  }
+};
+
+/** Blends resvg's premultiplied RGBA over the frame. */
+const blendOverlay = (overlay: Uint8Array, out: Uint8Array): void => {
+  for (let index = 0; index < out.length; index += 4) {
+    const alpha = overlay[index + 3]!;
+    if (alpha === 0) continue;
+    if (alpha === 255) {
+      out[index] = overlay[index]!;
+      out[index + 1] = overlay[index + 1]!;
+      out[index + 2] = overlay[index + 2]!;
+      continue;
+    }
+    const keep = (255 - alpha) / 255;
+    out[index] = overlay[index]! + out[index]! * keep;
+    out[index + 1] = overlay[index + 1]! + out[index + 1]! * keep;
+    out[index + 2] = overlay[index + 2]! + out[index + 2]! * keep;
+  }
+};
+
+/** One output frame: camera, lenses, overlay - the preview's compositing order. */
+export const composeFrame = (
+  src: Uint8Array,
+  width: number,
+  height: number,
+  scene: Scene,
+  overlay: Uint8Array | null,
+  out: Uint8Array,
+): void => {
+  drawCamera(src, width, height, scene.camera, out);
+  for (const lens of scene.lenses) drawLens(src, width, height, lens, out);
+  if (overlay !== null) blendOverlay(overlay, out);
+};
+
+// ---------- the frame reader ----------
+
+/** Pulls fixed-size raw frames off a decoder's stdout with backpressure. */
+const frameReader = (child: ChildProcessWithoutNullStreams, frameBytes: number) => {
+  const chunks: Buffer[] = [];
+  let buffered = 0;
+  let ended = false;
+  let wake: (() => void) | null = null;
+  const notify = () => {
+    const resolve = wake;
+    wake = null;
+    resolve?.();
+  };
+  child.stdout.on("data", (chunk: Buffer) => {
+    chunks.push(chunk);
+    buffered += chunk.byteLength;
+    if (buffered > frameBytes * 3) child.stdout.pause();
+    notify();
+  });
+  child.stdout.on("end", () => {
+    ended = true;
+    notify();
+  });
+  child.stdout.on("error", () => {
+    ended = true;
+    notify();
+  });
+  return async (): Promise<Buffer | null> => {
+    while (buffered < frameBytes) {
+      if (ended) return null;
+      child.stdout.resume();
+      await new Promise<void>((resolve) => {
+        wake = resolve;
+      });
+    }
+    const frame = Buffer.allocUnsafe(frameBytes);
+    let offset = 0;
+    while (offset < frameBytes) {
+      const chunk = chunks[0]!;
+      const take = Math.min(chunk.byteLength, frameBytes - offset);
+      chunk.copy(frame, offset, 0, take);
+      offset += take;
+      if (take === chunk.byteLength) chunks.shift();
+      else chunks[0] = chunk.subarray(take);
+    }
+    buffered -= frameBytes;
+    if (buffered <= frameBytes * 3) child.stdout.resume();
+    return frame;
+  };
+};
+
+// ---------- audio ----------
+
+const seconds = (value: number): string => Math.max(0, value).toFixed(6);
+
+/**
+ * The ffmpeg filter graph that cuts the clip's audio to the output
+ * timeline: plays keep their sound (slowed with atempo, pitch kept),
+ * holds are silence; the result is exactly the output's length. Input 1 is
+ * the clip (or a silent source when the clip has no audio).
+ */
+export const audioGraph = (timeline: Timeline, hasAudio: boolean): string => {
+  const format = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo";
+  const silence = (duration: number) => `anullsrc=r=48000:cl=stereo,atrim=duration=${seconds(duration)},${format}`;
+  if (!hasAudio) return `${silence(timeline.duration)}[a]`;
+  const plays = timeline.pieces.filter((piece) => piece.kind === "play");
+  const parts: string[] = [`[1:a:0]${format},asplit=${Math.max(1, plays.length)}${plays.map((_, index) => `[s${index}]`).join("")}`];
+  const labels: string[] = [];
+  let play = 0;
+  timeline.pieces.forEach((piece, index) => {
+    const label = `[p${index}]`;
+    labels.push(label);
+    if (piece.kind === "hold") {
+      parts.push(`${silence(piece.outTo - piece.outFrom)}${label}`);
+      return;
+    }
+    const tempo = piece.rate >= 1 ? "" : piece.rate >= 0.5 ? ",atempo=0.5" : ",atempo=0.5,atempo=0.5";
+    parts.push(`[s${play}]atrim=start=${seconds(piece.srcFrom)}:end=${seconds(piece.srcTo)},asetpts=PTS-STARTPTS${tempo}${label}`);
+    play += 1;
+  });
+  parts.push(`${labels.join("")}concat=n=${labels.length}:v=0:a=1,apad,atrim=end=${seconds(timeline.duration)}[a]`);
+  return parts.join(";");
+};
+
+// ---------- the renderer ----------
+
+type Job = { status: RenderStatus; cancel: () => void; cancelled: boolean };
+
+/** Which source frame (0 = the first frame of the trim, at the clip's rate) an output moment shows. */
+const sourceFrameIndex = (moment: Moment, timeline: Timeline, fps: number): number =>
+  Math.max(0, Math.floor((moment.source - timeline.trim.start) * fps + 1e-3));
+
+export const createRenderer = (config: RendererConfig, library: RenderLibrary) => {
+  const jobs = new Map<string, Job>();
+  /** The last finished render per clip, for its output length and render time. */
+  const finished = new Map<string, { durationSeconds: number; renderSeconds: number }>();
+  const rasterise = () => createOverlayRasteriser(config.fontFile);
+
+  const status = async (id: string): Promise<RenderStatus> => {
+    const job = jobs.get(id);
+    if (job !== undefined && job.status.state === "running") return job.status;
+    const file = await stat(library.editedPath(id)).catch(() => null);
+    // A failed re-render leaves the previous edited video in place; the failure is the news until
+    // a later render succeeds.
+    if (job !== undefined && job.status.state === "failed" && (file === null || Date.parse(job.status.finishedAt) > file.mtimeMs)) {
+      return job.status;
+    }
+    if (file !== null && file.isFile()) {
+      const edit = await stat(library.editPath(id)).catch(() => null);
+      const last = finished.get(id);
+      return {
+        state: "done",
+        renderedAt: file.mtime.toISOString(),
+        sizeBytes: file.size,
+        durationSeconds: last?.durationSeconds ?? null,
+        renderSeconds: last?.renderSeconds ?? null,
+        // The clip edit changed after this render: the video no longer shows it.
+        stale: edit !== null && edit.mtimeMs > file.mtimeMs,
+      };
+    }
+    return { state: "idle" };
+  };
+
+  const run = async (id: string, edit: ClipEdit, job: Job): Promise<void> => {
+    const startedAt = Date.now();
+    const input = library.videoPath(id);
+    const part = join(config.libraryDir, `.${id}.edited.part.mp4`);
+    const children: ChildProcessWithoutNullStreams[] = [];
+    job.cancel = () => {
+      job.cancelled = true;
+      for (const child of children) child.kill("SIGKILL");
+    };
+    try {
+      const info = await probeVideo(config.ffprobe, input);
+      const { width, height, fps } = info;
+      const timeline = buildTimeline(edit);
+      const totalFrames = Math.max(1, Math.round(timeline.duration * fps));
+      const frameBytes = width * height * 4;
+
+      const decoder = spawn(
+        config.ffmpeg,
+        [
+          "-hide_banner", "-loglevel", "error",
+          "-ss", seconds(timeline.trim.start), "-i", input,
+          "-t", seconds(timeline.trim.end - timeline.trim.start + DECODE_TAIL_FRAMES / fps),
+          "-an", "-vf", `fps=${info.rate},scale=in_color_matrix=${info.matrix}:in_range=tv`, "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1",
+        ],
+        { stdio: ["pipe", "pipe", "pipe"] },
+      );
+      children.push(decoder);
+      let decoderErr = "";
+      decoder.stderr.on("data", (chunk: Buffer) => {
+        decoderErr += chunk.toString();
+      });
+      decoder.stdin.end();
+
+      const audioArgs = info.hasAudio ? ["-i", input] : [];
+      const encoder = spawn(
+        config.ffmpeg,
+        [
+          "-hide_banner", "-loglevel", "error", "-y",
+          "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${width}x${height}`, "-framerate", info.rate, "-i", "pipe:0",
+          ...audioArgs,
+          "-filter_complex", `[0:v]scale=out_color_matrix=${info.matrix}:out_range=tv,format=yuv420p[v];${audioGraph(timeline, info.hasAudio)}`,
+          "-map", "[v]", "-map", "[a]",
+          "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", ...colourTags(info.matrix), "-r", info.rate,
+          "-c:a", "aac", "-b:a", "160k", "-ar", "48000",
+          "-movflags", "+faststart", "-t", seconds(timeline.duration), "-f", "mp4", part,
+        ],
+        { stdio: ["pipe", "pipe", "pipe"] },
+      );
+      children.push(encoder);
+      let encoderErr = "";
+      encoder.stderr.on("data", (chunk: Buffer) => {
+        encoderErr += chunk.toString();
+      });
+      encoder.stdout.resume();
+      encoder.stdin.on("error", () => undefined);
+      const encoderDone = once(encoder, "close") as Promise<[number | null]>;
+
+      const next = frameReader(decoder, frameBytes);
+      const overlay = rasterise();
+      const out = Buffer.allocUnsafe(frameBytes);
+      let current: Buffer | null = await next();
+      if (current === null) throw new Error(`ffmpeg decoded no frames: ${decoderErr.trim().slice(-300) || "empty clip"}`);
+      let currentIndex = 0;
+      for (let index = 0; index < totalFrames; index += 1) {
+        if (job.cancelled) throw new Error("cancelled");
+        const moment = momentAtOutput(timeline, index / fps);
+        const wanted = sourceFrameIndex(moment, timeline, fps);
+        while (currentIndex < wanted) {
+          const frame = await next();
+          if (frame === null) break;
+          current = frame;
+          currentIndex += 1;
+        }
+        const scene = renderScene(edit, timeline, moment, { width, height });
+        composeFrame(current, width, height, scene, overlay(scene, width, height), out);
+        // The encoder copies the bytes before the callback; wait for the pipe when it is full.
+        if (!encoder.stdin.write(Buffer.from(out))) await once(encoder.stdin, "drain");
+        job.status = { state: "running", progress: Math.round(((index + 1) / totalFrames) * 1000) / 1000, startedAt: (job.status as { startedAt: string }).startedAt };
+      }
+      encoder.stdin.end();
+      decoder.kill("SIGKILL");
+      const [code] = await encoderDone;
+      if (job.cancelled) throw new Error("cancelled");
+      if (code !== 0) throw new Error(`ffmpeg could not encode the edited video: ${encoderErr.trim().slice(-400) || `exit ${code}`}`);
+      await rename(part, library.editedPath(id));
+      const renderSeconds = Math.round((Date.now() - startedAt) / 100) / 10;
+      finished.set(id, { durationSeconds: Math.round(timeline.duration * 1000) / 1000, renderSeconds });
+      console.log(`${new Date().toISOString()} rendered ${id}: ${totalFrames} frames, ${timeline.duration.toFixed(2)}s of video in ${renderSeconds}s`);
+      jobs.delete(id);
+    } catch (error) {
+      for (const child of children) child.kill("SIGKILL");
+      await unlink(part).catch(() => undefined);
+      if (job.cancelled) {
+        jobs.delete(id);
+        return;
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`${new Date().toISOString()} render failed for ${id}: ${message}`);
+      job.status = { state: "failed", message, finishedAt: new Date().toISOString() };
+    }
+  };
+
+  /** Starts a render of the clip's saved edit (or the starter: the trimmed clip as is). */
+  const start = async (id: string): Promise<RenderStart> => {
+    const running = jobs.get(id);
+    if (running !== undefined && running.status.state === "running") return { kind: "busy", status: running.status };
+    const found = await library.readEdit(id);
+    if (found === null) return { kind: "no-clip" };
+    // Checked again after the await: two quick POSTs must not start two renders.
+    const raced = jobs.get(id);
+    if (raced !== undefined && raced.status.state === "running") return { kind: "busy", status: raced.status };
+    const job: Job = { status: { state: "running", progress: 0, startedAt: new Date().toISOString() }, cancel: () => undefined, cancelled: false };
+    jobs.set(id, job);
+    void run(id, found.edit, job);
+    return { kind: "started", status: job.status };
+  };
+
+  /** Stops a running render (the clip is being deleted); its part file is removed. */
+  const cancel = (id: string): void => {
+    const job = jobs.get(id);
+    if (job !== undefined) job.cancel();
+    jobs.delete(id);
+    finished.delete(id);
+  };
+
+  /**
+   * A still PNG of one moment of the edited video - camera, lenses and
+   * drawings applied by the render's own compositor - at source time
+   * `source` (the first output moment showing it) or output time `output`.
+   */
+  const frame = async (id: string, at: { source: number } | { output: number }, outWidth: number | null): Promise<Buffer | null> => {
+    const found = await library.readEdit(id);
+    if (found === null) return null;
+    const input = library.videoPath(id);
+    const info = await probeVideo(config.ffprobe, input);
+    const { width, height, fps } = info;
+    const timeline = buildTimeline(found.edit);
+    const moment = "output" in at ? momentAtOutput(timeline, at.output) : momentAtSource(timeline, at.source);
+    // The render's own frame choice: the source frame at the clip's rate, from the trim's start.
+    const inside = moment.source >= timeline.trim.start && moment.source <= timeline.trim.end;
+    const sourceAt = inside ? timeline.trim.start + sourceFrameIndex(moment, timeline, fps) / fps : moment.source;
+    const decoded = await runProcess(
+      config.ffmpeg,
+      ["-hide_banner", "-loglevel", "error", "-ss", seconds(sourceAt), "-i", input, "-frames:v", "1", "-vf", `scale=in_color_matrix=${info.matrix}:in_range=tv`, "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"],
+      FRAME_TIMEOUT_MS,
+    );
+    if (decoded.code !== 0 || decoded.stdout.byteLength < width * height * 4) {
+      throw new Error(`ffmpeg could not read the frame: ${decoded.stderr.trim().slice(-300) || `exit ${decoded.code}`}`);
+    }
+    const scene = renderScene(found.edit, timeline, moment, { width, height });
+    const out = Buffer.allocUnsafe(width * height * 4);
+    composeFrame(decoded.stdout, width, height, scene, rasterise()(scene, width, height), out);
+    const args = ["-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${width}x${height}`, "-i", "pipe:0"];
+    if (outWidth !== null) args.push("-vf", `scale=${Math.round(Math.min(1920, Math.max(64, outWidth)) / 2) * 2}:-2`);
+    args.push("-frames:v", "1", "-pix_fmt", "rgb24", "-f", "image2pipe", "-c:v", "png", "pipe:1");
+    const png = await runProcess(config.ffmpeg, args, FRAME_TIMEOUT_MS, out);
+    if (png.code !== 0 || png.stdout.byteLength === 0) throw new Error(`ffmpeg could not encode the frame: ${png.stderr.trim().slice(-300)}`);
+    return png.stdout;
+  };
+
+  return { start, status, cancel, frame };
+};
+
+export type Renderer = ReturnType<typeof createRenderer>;

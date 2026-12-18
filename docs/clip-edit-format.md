@@ -2,6 +2,7 @@
 
 A clip edit is the drawings, zoom, freezes, slow motion, trim and notes laid over one clip of the Clip library.
 It is a JSON document, one per clip, stored next to the clip as `<clip id>.edit.json`.
+Rendering it produces the edited video, stored next to the clip as `<clip id>.edited.mp4`.
 The editor in the app reads and writes it, and an agent can write it directly over HTTP without ever opening the app.
 This page is written for that agent: every field, its units, the rules the server checks, and a full example.
 
@@ -19,10 +20,16 @@ There is no authentication: it is a single-user server on a private network.
 | `GET /api/clips` | Every clip, newest first: `{clips: [...], totalBytes}`. Each clip has `id`, `match`, `quality` (`width`, `height`, `fps`) and `clip.durationSeconds`. |
 | `GET /api/clips/<id>/edit` | The clip's edit. When none was saved yet, a starter document (the whole clip, nothing drawn). The header `x-clip-edit` says `saved` or `starter`. 404 when the clip does not exist. |
 | `PUT /api/clips/<id>/edit` | Validates and saves the whole document (it replaces the previous one). 200 with the saved document; 422 with `{message, problems: [{path, message}]}` when it is not valid; 400 when the body is not JSON; 413 above 4 MB. |
-| `GET /api/clips/<id>/frame?t=<seconds>&w=<pixels>` | A PNG of the clip's own picture at source time `t`, `w` pixels wide (64 to 1920, height follows the aspect ratio; leave `w` out for the clip's own size). No drawings. Use it to see where players are before placing drawings. (`&edit=1`, the frame with the drawings and camera applied, arrives with the render and answers 501 until then.) |
-| `DELETE /api/clips/<id>` | Deletes the clip, its description and its clip edit. |
+| `GET /api/clips/<id>/frame?t=<seconds>&w=<pixels>` | A PNG of the clip's own picture at source time `t`, `w` pixels wide (64 to 1920, height follows the aspect ratio; leave `w` out for the clip's own size). No drawings. Use it to see where players are before placing drawings. |
+| `GET /api/clips/<id>/frame?edit=1&t=<seconds>` or `?edit=1&out=<seconds>` | The same PNG with the saved edit applied: camera, magnifiers and drawings, exactly as the render draws that frame. `t` picks a source time, `out` a time on the edited video (use `out` to see a moment inside a freeze or a slow stretch). `out` without `edit=1` answers 400. Use it to check a document before rendering. |
+| `POST /api/clips/<id>/render` | Starts rendering the saved edit (the starter document when none is saved) into the edited video. 202 with the status; 409 with `{message, ...status}` while this clip is already rendering; 404 when the clip does not exist. |
+| `GET /api/clips/<id>/render` | The render status (see "Rendering"). |
+| `GET /api/clips/<id>/edited` | The edited video (`video/mp4`). Single byte ranges are answered with 206, so players can seek. `?download=<name>` makes it an attachment under that name (sanitised; `<id> edited.mp4` when it is unusable). 404 when it was never rendered. |
+| `DELETE /api/clips/<id>/edited` | Deletes the edited video only; the clip and its edit stay. 409 while a render of this clip runs, 404 when there is none. |
+| `DELETE /api/clips/<id>` | Deletes the clip, its description, its clip edit and its edited video (a running render of it is stopped first). |
 
 A good agent loop: list the clips, fetch frames at a few times, write the document, PUT it, read any 422 problems and fix exactly those paths, PUT again.
+Then check a few `frame?edit=1` moments, POST the render, poll its status until `done`, and fetch the edited video.
 
 ```bash
 B=http://192.168.1.32:5188
@@ -30,6 +37,10 @@ ID=20261218-184450-ae4435388-e7d7
 curl -s "$B/api/clips/$ID/edit"                                   # starter or saved document
 curl -s -o frame-18.png "$B/api/clips/$ID/frame?t=18&w=1280"      # what the picture shows at 18 s
 curl -s -X PUT -H 'content-type: application/json' --data-binary @edit.json "$B/api/clips/$ID/edit"
+curl -s -o check.png "$B/api/clips/$ID/frame?edit=1&out=4.5"       # the edited video's picture at 4.5 s
+curl -s -X POST "$B/api/clips/$ID/render"                         # 202 {"state":"running",...}
+until curl -s "$B/api/clips/$ID/render" | grep -q '"state":"\(done\|failed\)"'; do sleep 1; done
+curl -s -o edited.mp4 "$B/api/clips/$ID/edited"
 ```
 
 A 422 answer names every problem at once, with a path into the document:
@@ -53,6 +64,7 @@ A 422 answer names every problem at once, with a path into the document:
   Points may go a little outside the frame (from -0.5 to 1.5), for example an arrow running off screen.
 - **Sizes in pixels** (line `width`) are pixels of a **720-high** output; they scale with the output height, so a 6 stays a 6 at 720p and becomes 9 at 1080p.
 - **Radii** (`radius` of a spotlight or magnifier) are **fractions of the frame width**.
+- **Pitch positions** (only inside `pitch`) are **metres** on a 105 x 68 m pitch; see "The pitch".
 - **Colours** are `#rrggbb`.
 
 ## The document
@@ -66,9 +78,9 @@ A 422 answer names every problem at once, with a path into the document:
 | `time` | list of time effects | Freezes and slow stretches. |
 | `items` | list of drawings | Everything drawn on the picture, back to front (later items are drawn on top). At most 400. |
 | `notes` | list of notes | The analyst's intent, for the analysis agent. Not drawn on the video. |
+| `pitch` | optional calibration | Where the pitch lies in the picture, so drawings can lie flat on the grass. Leave it out when nothing is drawn on the pitch. See "The pitch". |
 
 No other top-level field is allowed.
-`pitch` is reserved for a later version (drawings lying flat on the pitch in perspective) and must be left out.
 
 ### Camera keyframes
 
@@ -113,6 +125,50 @@ Effects outside the trim are ignored; a slow stretch crossing a trim edge is cut
 | `text` | Free text, up to 4000 characters. |
 | `tags` | Up to 20 short labels (each 1 to 60 characters), for example `"pressing trigger"`, `"overload left"`. |
 
+## The pitch
+
+A drawing with `"plane": "pitch"` lies on the grass: a spotlight ring is a circle on the ground seen in perspective, a rectangle follows the pitch's own lines, a curved arrow bends along the ground.
+For that the document needs a calibration: four points whose position is known both in the picture and on the pitch.
+The calibration assumes a steady camera (it is one mapping for the whole clip), so calibrate on a moment where the markings are clearly visible and use pitch drawings around that moment.
+
+```json
+"pitch": {
+  "preset": "custom",
+  "points": [
+    { "image": [0.1094, 0.5833], "pitch": [5.5, 43.16] },
+    { "image": [0.4648, 0.4861], "pitch": [5.5, 24.84] },
+    { "image": [0.6836, 0.5361], "pitch": [16.5, 26.69] },
+    { "image": [0.0755, 0.7611], "pitch": [16.5, 54.16] }
+  ]
+}
+```
+
+- `image` is a position in the picture, in frame units like every other point (from -0.5 to 1.5, so a marking just off screen can still be used).
+- `pitch` is the same spot on the pitch, in metres: `x` along the pitch's length from the left goal line (0 to 105), `y` across it from the far touchline (0 to 68). The validator accepts -20 to 125 and -20 to 88, so points on the run-off around the pitch are allowed.
+- Exactly four points. Both the four image points and the four pitch points must form a convex shape, in the same order (going round the same way): a crossed or mirrored set is rejected with a problem at `pitch`.
+- `preset` names which markings the points sit on. It is a hint for the editor's calibration tool; the server only uses the points.
+
+| `preset` | The four pitch points, in order |
+|---|---|
+| `left-box` | The left penalty box: far goal-line corner (0, 13.84), far front corner (16.5, 13.84), near front corner (16.5, 54.16), near goal-line corner (0, 54.16). |
+| `right-box` | The right penalty box: (105, 13.84), (88.5, 13.84), (88.5, 54.16), (105, 54.16). |
+| `left-goal-area` | The left goal area: (0, 24.84), (5.5, 24.84), (5.5, 43.16), (0, 43.16). |
+| `right-goal-area` | The right goal area: (105, 24.84), (99.5, 24.84), (99.5, 43.16), (105, 43.16). |
+| `custom` | Any four points: where the preset's markings are not in view, pick four visible marking points (a box corner, where the D meets the box line, a goal-area corner) and give their metres. |
+
+Pitch drawings keep their points in the picture, like every other drawing: the server maps them onto the ground with the calibration.
+What changes on the ground:
+
+| `kind` | On the pitch |
+|---|---|
+| `arrow` | The body (straight or bent) follows the ground; the head keeps its on-screen size and points along the end of the path, so a far arrow stays readable. |
+| `line`, `pen`, `zone` | Already straight on the ground; drawn as given. |
+| `chain` | The links are drawn as given; the markers are circles lying on the ground. |
+| `ellipse`, `rect` | The two points are opposite corners of a rectangle whose sides run along the pitch's length and width; the ellipse is the one inside that rectangle. |
+| `spotlight` | The ring is a circle on the ground around the feet. `radius` is still a fraction of the frame width, measured at the feet: it is converted to metres there, so the ring keeps that width across and is flattened by the perspective. The beam and the dim stay upright on screen. |
+
+Deleting the calibration in the editor turns every pitch drawing back into a screen drawing; a document with pitch drawings and no `pitch` is rejected.
+
 ## Drawings (`items`)
 
 Every drawing has these fields:
@@ -123,7 +179,7 @@ Every drawing has these fields:
 | `kind` | string | One of the kinds below. |
 | `from`, `to` | source seconds | When the drawing is on screen (`to` not before `from`). |
 | `style` | object | See "Style". All seven fields are required. |
-| `plane` | `"screen"` | Drawn flat on the picture. (`"pitch"` is reserved for a later version and rejected for now.) |
+| `plane` | `"screen"` or `"pitch"` | `"screen"`: drawn flat on the picture. `"pitch"`: lies flat on the grass in perspective (needs the document's `pitch`; see "The pitch"). `tag`, `text` and `magnifier` always face the viewer and must stay `"screen"`. |
 | `keyframes` | list | Where the drawing's points are over time. At least one; see "Keyframes". |
 | `text` | string, optional | The words of a `tag` or `text` (required there), an optional short label on every other kind. Up to 500 characters. |
 
@@ -190,6 +246,29 @@ Its fades run in edited-video time, so:
 - a drawing whose `to` equals a freeze's `at` stays through the whole freeze and fades out at its end.
 
 That is how to show drawings "during a freeze": put the freeze at the moment, and start the drawings exactly there.
+
+## Rendering
+
+`POST /api/clips/<id>/render` turns the saved document into `<id>.edited.mp4`, one render per clip at a time.
+`GET /api/clips/<id>/render` answers one of:
+
+| `state` | Other fields |
+|---|---|
+| `idle` | Nothing rendered yet and nothing running. |
+| `running` | `progress` (0 to 1), `startedAt`. |
+| `done` | `renderedAt`, `sizeBytes`, `durationSeconds` (the edited video's length), `renderSeconds` (how long the render took; `durationSeconds` and `renderSeconds` are `null` when the render ran before the server last started), `stale` (`true` when the edit was saved after this render: render again to include the change). |
+| `failed` | `message` (ffmpeg's own words, for example a missing encoder), `finishedAt`. The previous edited video, if any, stays in place and is still served; the status goes back to `done` once a render succeeds. |
+
+The edited video is H.264 (yuv420p, BT.709 tags for HD clips) at the clip's own size and frame rate, with AAC sound, and its length is exactly the output timeline's.
+Frames are drawn by the same scene code as the editor (`shared/clip-scene.ts`) and rasterised on the server; the font is the same Barlow SemiBold.
+A 42-second 720p60 clip with every kind of drawing renders in about 30 seconds on an Apple M4.
+
+The sound follows the picture:
+
+- normal stretches keep the clip's sound;
+- freezes are silent for their hold;
+- slow stretches keep their sound, slowed with the pitch kept (`atempo`), so voices sound slow, not deep;
+- a clip without sound gives a silent sound track of the right length.
 
 ## How the picture is put together
 

@@ -6,8 +6,9 @@ import { clipTitle, clipVideoUrl, type LibraryClip } from "../api/clips";
 import { Icon } from "../components/icons";
 import { browsePath, navigate } from "../lib/router";
 import { EditorClock, type View } from "./clock";
-import { addKeyframeAt, duplicateItem, updateItem, useEditState } from "./editState";
+import { addKeyframeAt, duplicateItem, updateItem, useEditState, withoutPitch } from "./editState";
 import { Inspector, Swatches } from "./Inspector";
+import { RenderControl } from "./RenderControl";
 import { Stage } from "./Stage";
 import { formatTime, Timeline } from "./Timeline";
 import { TOOLS, ToolGlyph, toolById, type ToolId } from "./tools";
@@ -95,6 +96,7 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
   const latest = useRef({ doc, revision: edit.revision });
   latest.current = { doc, revision: edit.revision };
   const [retry, setRetry] = useState(0);
+  const [savedTick, setSavedTick] = useState(0);
   useEffect(() => {
     if (edit.revision === savedRevision.current) return;
     setSave((current) => (current.status === "error" ? current : { status: "pending" }));
@@ -105,6 +107,7 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
       if (outcome.kind === "saved") {
         savedRevision.current = Math.max(savedRevision.current, revision);
         setSave(latest.current.revision === revision ? { status: "saved" } : { status: "pending" });
+        setSavedTick((value) => value + 1);
         return;
       }
       const message =
@@ -116,6 +119,16 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
     }, AUTOSAVE_MS);
     return () => window.clearTimeout(timer);
   }, [edit.revision, retry]);
+  /** Saves now (the render reads the saved document); false when the document does not save. */
+  const flush = useCallback(async (): Promise<boolean> => {
+    const { doc: current, revision } = latest.current;
+    if (revision === savedRevision.current) return true;
+    const outcome = await saveClipEdit(current);
+    if (outcome.kind !== "saved") return false;
+    savedRevision.current = Math.max(savedRevision.current, revision);
+    if (latest.current.revision === revision) setSave({ status: "saved" });
+    return true;
+  }, []);
   // Leaving with unsaved changes still saves them.
   useEffect(() => {
     const flush = () => {
@@ -177,6 +190,9 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
         return;
       case "note":
         change({ ...doc, notes: doc.notes.filter((_, index) => index !== selection.index) }, { selection: null });
+        return;
+      case "pitch":
+        change(withoutPitch(doc), { selection: null });
         return;
     }
   };
@@ -299,6 +315,7 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
             ↷
           </button>
         </span>
+        <RenderControl clipId={clip.id} flush={flush} savedTick={savedTick} />
         <span className="ce-segmented ce-view" role="radiogroup" aria-label="View">
           <button type="button" role="radio" aria-checked={view === "edit"} className={view === "edit" ? "is-on" : ""} onClick={() => setView("edit")}>
             Draw

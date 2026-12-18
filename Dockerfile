@@ -39,15 +39,22 @@ FROM node:24-slim AS runtime
 ENV NODE_ENV=production
 WORKDIR /app
 
-# No dependencies at runtime: the server uses only Node builtins and Web
-# APIs. package.json is copied solely for "type": "module".
-COPY --from=build /app/package.json ./
+# One runtime dependency: the clip renderer (server/clip-render.ts) rasterises
+# the drawing overlay with @resvg/resvg-js, a native module that ships as
+# prebuilt per-platform packages (linux x64/arm64 glibc for node:24-slim) -
+# no compiler or system library needed. `npm ci --omit=dev` installs it from
+# the lockfile next to the other production dependencies (client-only ones
+# like react ride along unused; the lock stays the single source of truth).
+COPY --from=build /app/package.json /app/package-lock.json ./
+RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/server-dist ./server-dist
 
 # The clip recorder (server/recorder.ts) remuxes buffered MPEG-TS segments
 # into .mp4 with ffmpeg stream copy (no re-encode) and reads the result's
-# quality with ffprobe - runtime stage only, the build never needs it. The
+# quality with ffprobe; the clip renderer decodes, re-encodes (libx264, aac -
+# both in Debian's ffmpeg) and writes <id>.edited.mp4 next to the clip -
+# runtime stage only, the build never needs it. The
 # Clip library is a bind-mounted host folder (docker-compose.yml) at /clips;
 # the rolling buffers live in the container's own /tmp.
 RUN apt-get update \

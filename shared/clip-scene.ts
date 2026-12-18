@@ -14,12 +14,22 @@
  * Drawings are positioned through the camera but keep their size on
  * screen: a zoom enlarges the picture, not the line widths or the text.
  *
+ * Drawings with plane "pitch" (ticket scl-lvy.8) keep their points where
+ * they were clicked in the picture but build their shape on the grass,
+ * through the document's pitch calibration (shared/clip-pitch.ts): a ring
+ * becomes a circle on the ground seen in perspective, a rectangle and an
+ * ellipse are laid out along the pitch's own axes, an arrow's bend and head
+ * lie flat. Straight strokes (lines, pen, zone edges) are already on the
+ * ground - a straight line on the pitch stays straight in the picture - so
+ * only their markers and heads change. Line widths stay screen pixels.
+ *
  * Text uses one font, shipped in the repo (`CLIP_FONT_FILE`), loaded by the
  * browser through @font-face and by the server rasteriser as a font file;
  * text boxes are measured with that font's own advance widths below.
  */
 
 import { cameraAt, clamp, FULL_FRAME, pointsAt, type CameraRect, type ClipEdit, type EditItem, type Point } from "./clip-edit.js";
+import { groundCircle, groundEllipse, groundScaleAt, pitchMapping, project, type PitchMapping } from "./clip-pitch.js";
 import { outputAtSource, type Moment, type Timeline } from "./clip-timeline.js";
 
 export const CLIP_FONT_FAMILY = "Barlow";
@@ -121,6 +131,8 @@ type Ctx = {
   u: number;
   defs: string[];
   hitAreas: boolean;
+  /** The pitch calibration's mapping, when the document has a usable one. */
+  ground: PitchMapping | null;
 };
 
 const toScreen = (ctx: Ctx, [x, y]: Point): Point => [
@@ -190,7 +202,176 @@ const arrowHead = (tip: Point, from: Point, item: EditItem, ctx: Ctx): { head: s
 const labelBelow = (text: string | undefined, x: number, y: number, item: EditItem, ctx: Ctx): string =>
   text !== undefined && text.trim() !== "" ? pill(text.trim(), x, y, item.style.color, 18 * ctx.u, ctx, false) : "";
 
-const drawItem = (item: EditItem, points: Point[], ctx: Ctx): { body: string; lens: Lens | null } => {
+type Drawn = { body: string; lens: Lens | null };
+
+/** Image point (frame units) -> pitch metres; null past the horizon. */
+const onGround = (ctx: Ctx, point: Point): Point | null => (ctx.ground === null ? null : project(ctx.ground.toPitch, point));
+
+/** Pitch metres -> output pixels; null past the horizon. */
+const groundToScreen = (ctx: Ctx, point: Point): Point | null => {
+  if (ctx.ground === null) return null;
+  const image = project(ctx.ground.toImage, point);
+  return image === null ? null : toScreen(ctx, image);
+};
+
+/** Ground metres per output pixel around an image point. */
+const metresPerPixel = (ctx: Ctx, image: Point): number | null => {
+  if (ctx.ground === null) return null;
+  const perFrame = groundScaleAt(ctx.ground, image);
+  return perFrame === null ? null : (perFrame * ctx.camera.w) / ctx.width;
+};
+
+const allScreen = (ctx: Ctx, points: readonly Point[]): Point[] | null => {
+  const out: Point[] = [];
+  for (const point of points) {
+    const screen = groundToScreen(ctx, point);
+    if (screen === null) return null;
+    out.push(screen);
+  }
+  return out;
+};
+
+const imagePolygonToScreen = (ctx: Ctx, points: readonly Point[]): Point[] => points.map((point) => toScreen(ctx, point));
+
+const smoothClosed = (points: readonly Point[]): string => polyline([...points], true);
+
+/**
+ * A drawing on the grass. Null when its shape cannot be built (a point past
+ * the horizon, a kind whose strokes are already ground-true) - the caller
+ * then draws it on the screen plane.
+ */
+const drawOnPitch = (item: EditItem, points: Point[], ctx: Ctx): Drawn | null => {
+  const ground = ctx.ground;
+  if (ground === null) return null;
+  const sw = item.style.width * ctx.u;
+  const label = item.text;
+  switch (item.kind) {
+    case "arrow": {
+      const feet = points.map((point) => onGround(ctx, point));
+      if (feet.some((point) => point === null) || feet.length < 2) return null;
+      const [a, b, c] = feet as Point[];
+      let path: Point[];
+      if (c === undefined) path = [a!, b!];
+      else {
+        // The bend handle is a point the curve passes through, on the ground.
+        const control: Point = [2 * b![0] - (a![0] + c[0]) / 2, 2 * b![1] - (a![1] + c[1]) / 2];
+        path = [];
+        for (let step = 0; step <= 40; step += 1) {
+          const t = step / 40;
+          const u = 1 - t;
+          path.push([u * u * a![0] + 2 * u * t * control[0] + t * t * c[0], u * u * a![1] + 2 * u * t * control[1] + t * t * c[1]]);
+        }
+      }
+      const tipImage = points[points.length - 1]!;
+      const screenPath = allScreen(ctx, path);
+      if (screenPath === null || screenPath.length < 2) return null;
+      // The head keeps its screen size (a head flattened by perspective would vanish on a far
+      // touchline) and points along the end of the ground path.
+      const tip = screenPath[screenPath.length - 1]!;
+      const length = Math.max(sw * 3.6, 14 * ctx.u);
+      let back = screenPath.length - 2;
+      while (back > 0 && Math.hypot(tip[0] - screenPath[back]![0], tip[1] - screenPath[back]![1]) < length) back -= 1;
+      const { head: headPath, base } = arrowHead(tip, screenPath[Math.max(0, back)]!, item, ctx);
+      const cut = length * 0.75;
+      const bodyScreen = screenPath.filter((point) => Math.hypot(tip[0] - point[0], tip[1] - point[1]) > cut);
+      bodyScreen.push(base);
+      const d = polyline(bodyScreen);
+      const end = toScreen(ctx, tipImage);
+      return {
+        body: halo(d, item, ctx) + `<path d="${d}" fill="none" ${strokeAttrs(item, ctx)}/>` + headPath + hit(d, ctx) + labelBelow(label, end[0], end[1] - sw * 3, item, ctx),
+        lens: null,
+      };
+    }
+    case "chain": {
+      const screen = imagePolygonToScreen(ctx, points);
+      const closed = item.closed === true && screen.length >= 3;
+      const d = polyline(screen, closed);
+      const fill = closed ? `<path d="${d}" ${fillOf(item, true)} stroke="none"/>` : "";
+      const markerPx = Math.max(sw * 1.6, 7 * ctx.u);
+      let markers = "";
+      for (const point of points) {
+        const foot = onGround(ctx, point);
+        const mpp = metresPerPixel(ctx, point);
+        if (foot === null || mpp === null) return null;
+        const ring = groundCircle(ground, foot, markerPx * mpp, 32);
+        if (ring.length < 8) return null;
+        markers += `<path d="${smoothClosed(imagePolygonToScreen(ctx, ring))}" fill="${item.style.color}" stroke="#000000" stroke-opacity="0.45" stroke-width="${f(ctx.u * 1.5)}"/>`;
+      }
+      const lastPoint = screen[screen.length - 1] ?? [0, 0];
+      return {
+        body: fill + halo(d, item, ctx) + `<path d="${d}" fill="none" ${strokeAttrs(item, ctx)}/>` + markers + hit(d, ctx) + labelBelow(label, lastPoint[0], lastPoint[1] - sw * 3, item, ctx),
+        lens: null,
+      };
+    }
+    case "ellipse":
+    case "rect": {
+      const [a, b] = points.map((point) => onGround(ctx, point));
+      if (a === null || b === null || a === undefined || b === undefined) return null;
+      const outline =
+        item.kind === "rect"
+          ? allScreen(ctx, [a, [b[0], a[1]], b, [a[0], b[1]]])
+          : (() => {
+              const ring = groundEllipse(ground, a, b);
+              return ring.length < 12 ? null : imagePolygonToScreen(ctx, ring);
+            })();
+      if (outline === null) return null;
+      const d = smoothClosed(outline);
+      const top = outline.reduce((best, point) => (point[1] < best[1] ? point : best), outline[0]!);
+      return {
+        body: halo(d, item, ctx) + `<path d="${d}" ${fillOf(item)} ${strokeAttrs(item, ctx)}/>` + hit(d, ctx) + labelBelow(label, top[0], top[1] - sw, item, ctx),
+        lens: null,
+      };
+    }
+    case "spotlight": {
+      const [feetImage] = points;
+      if (feetImage === undefined) return null;
+      const feet = onGround(ctx, feetImage);
+      const perFrame = groundScaleAt(ground, feetImage);
+      if (feet === null || perFrame === null) return null;
+      const ringImage = groundCircle(ground, feet, (item.radius ?? 0.035) * perFrame);
+      if (ringImage.length < 24) return null;
+      const ringScreen = imagePolygonToScreen(ctx, ringImage);
+      const [cx, cy] = toScreen(ctx, feetImage);
+      const xs = ringScreen.map(([x]) => x);
+      const left = Math.min(...xs);
+      const right = Math.max(...xs);
+      const rx = (right - left) / 2;
+      let body = "";
+      const dim = item.dim ?? 0;
+      if (dim > 0) {
+        const maskId = `dim-${item.id}`;
+        ctx.defs.push(
+          `<mask id="${maskId}" maskUnits="userSpaceOnUse" x="0" y="0" width="${f(ctx.width)}" height="${f(ctx.height)}"><rect x="0" y="0" width="${f(ctx.width)}" height="${f(ctx.height)}" fill="#ffffff"/><ellipse cx="${f(cx)}" cy="${f(cy - rx * 1.7)}" rx="${f(rx * 1.45)}" ry="${f(rx * 2.6)}" fill="#000000"/></mask>`,
+        );
+        body += `<rect x="0" y="0" width="${f(ctx.width)}" height="${f(ctx.height)}" fill="#000000" fill-opacity="${f(dim)}" mask="url(#${maskId})"/>`;
+      }
+      if (item.beam === true) {
+        const gradientId = `beam-${item.id}`;
+        ctx.defs.push(
+          `<linearGradient id="${gradientId}" x1="0" y1="1" x2="0" y2="0"><stop offset="0" stop-color="${item.style.color}" stop-opacity="0.45"/><stop offset="1" stop-color="${item.style.color}" stop-opacity="0"/></linearGradient>`,
+        );
+        const height = rx * 5;
+        body += `<path d="M${f(left)} ${f(cy)} L${f(cx - rx * 0.8)} ${f(cy - height)} L${f(cx + rx * 0.8)} ${f(cy - height)} L${f(right)} ${f(cy)} Z" fill="url(#${gradientId})"/>`;
+      }
+      const ring = smoothClosed(ringScreen);
+      body +=
+        halo(ring, item, ctx) +
+        `<path d="${ring}" fill="${item.style.fill ?? item.style.color}" fill-opacity="${f(item.style.fill === null ? 0.22 : item.style.fillOpacity)}" ${strokeAttrs(item, ctx)}/>` +
+        hit(ring, ctx) +
+        labelBelow(label, cx, cy - (item.beam === true ? rx * 5 : rx * 3.4), item, ctx);
+      return { body, lens: null };
+    }
+    default:
+      // line, pen, zone: straight strokes between ground points are already ground-true.
+      return null;
+  }
+};
+
+const drawItem = (item: EditItem, points: Point[], ctx: Ctx): Drawn => {
+  if (item.plane === "pitch") {
+    const onPitch = drawOnPitch(item, points, ctx);
+    if (onPitch !== null) return onPitch;
+  }
   const screen = points.map((point) => toScreen(ctx, point));
   const sw = item.style.width * ctx.u;
   const label = item.kind === "tag" || item.kind === "text" ? undefined : item.text;
@@ -372,7 +553,8 @@ const drawItem = (item: EditItem, points: Point[], ctx: Ctx): { body: string; le
  */
 export const renderScene = (edit: ClipEdit, timeline: Timeline, moment: Moment, size: Size, options: SceneOptions = {}): Scene => {
   const camera = options.fullFrame === true ? FULL_FRAME : cameraAt(edit, moment.source);
-  const ctx: Ctx = { width: size.width, height: size.height, camera, u: size.height / 720, defs: [], hitAreas: options.hitAreas === true };
+  const ground = edit.pitch === undefined ? null : pitchMapping(edit.pitch);
+  const ctx: Ctx = { width: size.width, height: size.height, camera, u: size.height / 720, defs: [], hitAreas: options.hitAreas === true, ground };
   const groups: string[] = [];
   const lenses: Lens[] = [];
   for (const item of edit.items) {

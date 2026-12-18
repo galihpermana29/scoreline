@@ -29,7 +29,14 @@
  *     /api/clips/<id>/edit read and write `<id>.edit.json` (PUT validates
  *     with the shared validator and answers 422 with `{problems: [{path,
  *     message}]}`), and GET /api/clips/<id>/frame?t=<seconds>&w=<px> answers
- *     a PNG of the clip's source frame at that time.
+ *     a PNG of the clip's source frame at that time;
+ *   - the render (ticket scl-lvy.8, server/clip-render.ts): POST
+ *     /api/clips/<id>/render starts rendering the clip edit into the edited
+ *     video `<id>.edited.mp4`, GET reports idle | running (progress) | done
+ *     | failed; GET /api/clips/<id>/edited streams it (Range, `?download=`),
+ *     DELETE /api/clips/<id>/edited removes it alone; `frame?edit=1` (with
+ *     `t=` source seconds or `out=` edited-video seconds) is a still with
+ *     the camera and drawings applied by the render's own compositor.
  *
  * The whole point of this shape is EGRESS: the source's media CDN only
  * serves video segments to clean residential IPs (measured 2026-12-13 -
@@ -54,6 +61,7 @@
  */
 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { existsSync } from "node:fs";
 import { stat, readFile } from "node:fs/promises";
 import { extname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -62,6 +70,8 @@ import { configEndpoint, probePlayerEndpoint, resolveRedirectEndpoint } from "./
 import { workerRouter } from "./media-worker.js";
 import { createRecorder, recorderConfigFrom, type ClipOutcome, type ClipRequest } from "./recorder.js";
 import { createClipLibrary, isPackageId, safeDownloadName } from "./clip-library.js";
+import { createRenderer } from "./clip-render.js";
+import { CLIP_FONT_FILE } from "../shared/clip-scene.js";
 import { forwardTimAsset, isTimRoute, timAssetOrigin, timRouter } from "./tim-proxy.js";
 
 type Env = Record<string, string | undefined>;
@@ -79,11 +89,20 @@ const recorderConfig = recorderConfigFrom(process.env, REPO_ROOT);
 const recorder = createRecorder(recorderConfig);
 const library = createClipLibrary(recorderConfig.libraryDir, { ffmpeg: recorderConfig.ffmpeg });
 
+/** The one text font of clip edits: the client build's copy, or public/ when running from a checkout without a build. */
+const CLIP_FONT_PATH = [join(STATIC_DIR, CLIP_FONT_FILE), join(REPO_ROOT, "public", CLIP_FONT_FILE)].find((file) => existsSync(file)) ?? join(STATIC_DIR, CLIP_FONT_FILE);
+const renderer = createRenderer(
+  { ffmpeg: recorderConfig.ffmpeg, ffprobe: recorderConfig.ffprobe, fontFile: CLIP_FONT_PATH, libraryDir: recorderConfig.libraryDir },
+  library,
+);
+
 /** `/api/clips/<id>/video` and `/api/clips/<id>`: one package of the Clip library. */
 const CLIP_VIDEO_ROUTE = /^\/api\/clips\/([^/]+)\/video$/;
 const CLIP_ROUTE = /^\/api\/clips\/([^/]+)$/;
 const CLIP_EDIT_ROUTE = /^\/api\/clips\/([^/]+)\/edit$/;
 const CLIP_FRAME_ROUTE = /^\/api\/clips\/([^/]+)\/frame$/;
+const CLIP_RENDER_ROUTE = /^\/api\/clips\/([^/]+)\/render$/;
+const CLIP_EDITED_ROUTE = /^\/api\/clips\/([^/]+)\/edited$/;
 
 /** Extension -> content-type for the static build's outputs and public/. */
 const MIME_TYPES: Record<string, string> = {
@@ -398,6 +417,54 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
       await library.serveVideo(req, res, id, filename);
       return;
     }
+    const editedRoute = CLIP_EDITED_ROUTE.exec(pathname);
+    if (editedRoute !== null) {
+      const id = editedRoute[1] ?? "";
+      if (req.method !== "GET" && req.method !== "HEAD" && req.method !== "DELETE") {
+        res.setHeader("allow", "GET, HEAD, DELETE");
+        json(res, 405, { message: "GET or DELETE only." });
+        return;
+      }
+      if (!isPackageId(id)) {
+        json(res, 404, { message: "No such clip." });
+        return;
+      }
+      if (req.method === "DELETE") {
+        if ((await renderer.status(id)).state === "running") {
+          json(res, 409, { message: "The edited video is being rendered; delete it when the render is done." });
+          return;
+        }
+        if (!(await library.removeEdited(id))) json(res, 404, { message: "This clip has no edited video." });
+        else json(res, 200, { deleted: `${id}.edited` });
+        return;
+      }
+      const params = new URL(url, "http://x").searchParams;
+      const filename = params.has("download") ? (safeDownloadName(params.get("download")) ?? `${id} edited.mp4`) : null;
+      await library.serveVideo(req, res, id, filename, "edited");
+      return;
+    }
+    const renderRoute = CLIP_RENDER_ROUTE.exec(pathname);
+    if (renderRoute !== null) {
+      const id = renderRoute[1] ?? "";
+      if (req.method !== "GET" && req.method !== "POST") {
+        res.setHeader("allow", "GET, POST");
+        json(res, 405, { message: "GET or POST only." });
+        return;
+      }
+      if (!isPackageId(id) || (await library.describe(id)) === null) {
+        json(res, 404, { message: "No such clip." });
+        return;
+      }
+      if (req.method === "GET") {
+        json(res, 200, await renderer.status(id));
+        return;
+      }
+      const started = await renderer.start(id);
+      if (started.kind === "no-clip") json(res, 404, { message: "No such clip." });
+      else if (started.kind === "busy") json(res, 409, { message: "This clip is already rendering.", ...started.status });
+      else json(res, 202, started.status);
+      return;
+    }
     const editRoute = CLIP_EDIT_ROUTE.exec(pathname);
     if (editRoute !== null) {
       const id = editRoute[1] ?? "";
@@ -441,13 +508,15 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
       }
       const params = new URL(url, "http://x").searchParams;
       const t = Number.parseFloat(params.get("t") ?? "0");
+      const out = params.has("out") ? Number.parseFloat(params.get("out") ?? "") : null;
       const w = params.has("w") ? Number.parseInt(params.get("w") ?? "", 10) : null;
-      if (!Number.isFinite(t) || t < 0 || (w !== null && !Number.isFinite(w))) {
-        json(res, 400, { message: "t must be seconds >= 0 and w a width in pixels." });
+      const withEdit = params.get("edit") === "1";
+      if (!Number.isFinite(t) || t < 0 || (w !== null && !Number.isFinite(w)) || (out !== null && !(Number.isFinite(out) && out >= 0))) {
+        json(res, 400, { message: "t and out must be seconds >= 0 and w a width in pixels." });
         return;
       }
-      if (params.get("edit") === "1") {
-        json(res, 501, { message: "Frames with the drawings applied arrive with the render." });
+      if (out !== null && !withEdit) {
+        json(res, 400, { message: "out (edited-video seconds) needs edit=1." });
         return;
       }
       if (!isPackageId(id)) {
@@ -455,7 +524,7 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
         return;
       }
       try {
-        const png = await library.frame(id, t, w);
+        const png = withEdit ? await renderer.frame(id, out !== null ? { output: out } : { source: t }, w) : await library.frame(id, t, w);
         if (png === null) {
           json(res, 404, { message: "No such clip." });
           return;
@@ -479,6 +548,8 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
         json(res, 405, { message: "DELETE only." });
         return;
       }
+      // A render of a clip being deleted stops first, so its file never reappears.
+      if (isPackageId(id)) renderer.cancel(id);
       if (!isPackageId(id) || !(await library.remove(id))) {
         json(res, 404, { message: "No such clip." });
         return;

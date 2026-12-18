@@ -5,6 +5,7 @@ import {
   MIN_CAMERA_W,
   MIN_TRIM_SECONDS,
   PALETTE,
+  PITCH_KINDS,
   round3,
   round4,
   SLOW_RATES,
@@ -15,14 +16,25 @@ import {
   type SlowRate,
   type Style,
 } from "../../shared/clip-edit";
-import { addKeyframeAt, duplicateItem, updateItem, type Selection } from "./editState";
+import {
+  calibrationProblem,
+  PITCH_PRESETS,
+  pointLabels,
+  PRESET_LABEL,
+  PRESET_POINTS,
+  starterCalibration,
+  type PitchCalibration,
+  type PitchPreset,
+} from "../../shared/clip-pitch";
+import { addKeyframeAt, duplicateItem, updateItem, withoutPitch, type Selection } from "./editState";
 import { formatTime } from "./Timeline";
 import { KIND_LABEL, type Tool } from "./tools";
 
 /**
  * The editor's right-hand panel: the properties of whatever is selected
- * (a drawing, a camera keyframe, a freeze or slow stretch, a note), or the
- * clip edit itself (trim, output length, shortcuts) when nothing is.
+ * (a drawing, a camera keyframe, a freeze or slow stretch, a note, the pitch
+ * calibration), or the clip edit itself (trim, output length, pitch,
+ * shortcuts) when nothing is.
  */
 
 type Props = {
@@ -116,8 +128,16 @@ const Segmented = <T extends string | number>({ value, options, onChange }: { va
   </span>
 );
 
-const Toggle = ({ on, onChange, label }: { on: boolean; onChange: (on: boolean) => void; label: string }) => (
-  <button type="button" role="switch" aria-checked={on} aria-label={label} className={`ce-switch${on ? " is-on" : ""}`} onClick={() => onChange(!on)}>
+const Toggle = ({ on, onChange, label, disabled = false }: { on: boolean; onChange: (on: boolean) => void; label: string; disabled?: boolean }) => (
+  <button
+    type="button"
+    role="switch"
+    aria-checked={on}
+    aria-label={label}
+    disabled={disabled}
+    className={`ce-switch${on ? " is-on" : ""}`}
+    onClick={() => onChange(!on)}
+  >
     <span />
   </button>
 );
@@ -147,6 +167,7 @@ export const Inspector = (props: Props) => {
   if (selection?.kind === "camera" && doc.camera[selection.index] !== undefined) return <CameraPanel {...props} index={selection.index} />;
   if (selection?.kind === "time" && doc.time[selection.index] !== undefined) return <TimePanel {...props} index={selection.index} />;
   if (selection?.kind === "note" && doc.notes[selection.index] !== undefined) return <NotePanel {...props} index={selection.index} />;
+  if (selection?.kind === "pitch" && doc.pitch !== undefined) return <PitchPanel {...props} calibration={doc.pitch} />;
   return <EditPanel {...props} />;
 };
 
@@ -164,7 +185,7 @@ const PanelHead = ({ title, onDelete, extra }: { title: string; onDelete?: () =>
   </header>
 );
 
-const ItemPanel = ({ doc, item, now, duration, focusText, change, seal, seek, actions }: Props & { item: EditItem }) => {
+const ItemPanel = ({ doc, item, now, duration, focusText, change, select, seal, seek, actions }: Props & { item: EditItem }) => {
   const textRef = useRef<HTMLTextAreaElement & HTMLInputElement>(null);
   useEffect(() => {
     if (focusText > 0) {
@@ -272,6 +293,34 @@ const ItemPanel = ({ doc, item, now, duration, focusText, change, seal, seek, ac
         <Slider value={item.style.fade} min={0} max={2} step={0.1} onChange={(value) => setStyle("fade", value)} onDone={seal} format={(value) => `${value.toFixed(1)}s`} />
       </Field>
 
+      {PITCH_KINDS.has(item.kind) ? (
+        <Field
+          label="On pitch"
+          hint={
+            doc.pitch === undefined
+              ? "Calibrate the pitch first: four points on the pitch markings."
+              : item.plane === "pitch"
+                ? "Lies flat on the grass, in perspective."
+                : "Drawn flat on the picture."
+          }
+        >
+          <Toggle
+            label="On pitch"
+            on={item.plane === "pitch"}
+            disabled={doc.pitch === undefined && item.plane !== "pitch"}
+            onChange={(on) => change(updateItem(doc, item.id, (current) => ({ ...current, plane: on ? "pitch" : "screen" })))}
+          />
+          {doc.pitch === undefined ? (
+            <button type="button" className="ce-mini" onClick={() => change({ ...doc, pitch: starterCalibration("left-box") }, { selection: { kind: "pitch" } })}>
+              Calibrate
+            </button>
+          ) : (
+            <button type="button" className="ce-mini" onClick={() => select({ kind: "pitch" })}>
+              Calibration
+            </button>
+          )}
+        </Field>
+      ) : null}
       {item.kind === "arrow" ? (
         <Field label="Curved">
           <Toggle
@@ -554,7 +603,62 @@ const NotePanel = ({ doc, index, duration, focusText, change, seal, actions }: P
   );
 };
 
-const EditPanel = ({ doc, now, duration, outputDuration, tool, change, seal, actions }: Props) => {
+const PitchPanel = ({ doc, calibration, change, select }: Props & { calibration: PitchCalibration }) => {
+  const labels = pointLabels(calibration);
+  const onPitch = doc.items.filter((item) => item.plane === "pitch").length;
+  const setPreset = (preset: Exclude<PitchPreset, "custom">) => {
+    const pitch = PRESET_POINTS[preset].map((point) => point.pitch);
+    const kept: PitchCalibration = { preset, points: calibration.points.map((point, index) => ({ image: point.image, pitch: [pitch[index]![0], pitch[index]![1]] })) };
+    // The dragged points stay where they are when they still make a pitch; otherwise the preset starts fresh.
+    change({ ...doc, pitch: calibrationProblem(kept) === null ? kept : starterCalibration(preset) });
+  };
+  return (
+    <div className="ce-panel">
+      <PanelHead
+        title="Pitch calibration"
+        onDelete={() => change(withoutPitch(doc), { selection: null })}
+        extra={
+          <button type="button" className="ce-mini" onClick={() => select(null)}>
+            Done
+          </button>
+        }
+      />
+      <p className="ce-help">
+        Drag the four numbered points onto the pitch markings they name. The yellow lines are the pitch as the calibration sees it: when they sit on the
+        painted lines, drawings switched to On pitch lie flat on the grass. Pick a moment where the markings are clearly visible; the calibration assumes a
+        steady camera.
+      </p>
+      <Field label="Markings">
+        <select
+          value={calibration.preset}
+          onChange={(event) => {
+            const preset = event.target.value as PitchPreset;
+            if (preset !== "custom") setPreset(preset);
+          }}
+        >
+          {PITCH_PRESETS.filter((preset) => preset !== "custom" || calibration.preset === "custom").map((preset) => (
+            <option key={preset} value={preset}>
+              {PRESET_LABEL[preset]}
+            </option>
+          ))}
+        </select>
+      </Field>
+      <ol className="ce-pitch-list">
+        {labels.map((label, index) => (
+          <li key={index}>
+            <span className="ce-pitch-num">{index + 1}</span>
+            {label}
+          </li>
+        ))}
+      </ol>
+      <p className="ce-stat">
+        {onPitch === 0 ? "No drawing is on the pitch yet: select one and switch On pitch." : `${onPitch} drawing${onPitch === 1 ? "" : "s"} on the pitch.`}
+      </p>
+    </div>
+  );
+};
+
+const EditPanel = ({ doc, now, duration, outputDuration, tool, change, select, seal, actions }: Props) => {
   const setTrim = (field: "start" | "end", value: number) => {
     const trim = field === "start" ? { ...doc.trim, start: Math.min(value, doc.trim.end - MIN_TRIM_SECONDS) } : { ...doc.trim, end: Math.max(value, doc.trim.start + MIN_TRIM_SECONDS) };
     change({ ...doc, trim: { start: round3(Math.max(0, trim.start)), end: round3(Math.min(duration, trim.end)) } }, { coalesce: `trim-${field}` });
@@ -594,6 +698,22 @@ const EditPanel = ({ doc, now, duration, outputDuration, tool, change, seal, act
           Note <kbd>N</kbd>
         </button>
       </div>
+      <h3 className="ce-subhead">Pitch</h3>
+      {doc.pitch === undefined ? (
+        <>
+          <p className="ce-help">Mark four points on the pitch markings, and rings, zones and arrows can lie flat on the grass in perspective.</p>
+          <button type="button" className="ce-wide" onClick={() => change({ ...doc, pitch: starterCalibration("left-box") }, { selection: { kind: "pitch" } })}>
+            Calibrate the pitch
+          </button>
+        </>
+      ) : (
+        <>
+          <p className="ce-help">Calibrated on the {PRESET_LABEL[doc.pitch.preset].toLowerCase()}.</p>
+          <button type="button" className="ce-wide" onClick={() => select({ kind: "pitch" })}>
+            Adjust the calibration
+          </button>
+        </>
+      )}
       <h3 className="ce-subhead">Keys</h3>
       <dl className="ce-keys-help">
         <dt>Space</dt>

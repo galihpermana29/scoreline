@@ -343,3 +343,69 @@ html[data-tv="on"] .clip-action:focus,
 html[data-tv="on"] .clip-action:focus-visible {
   border-radius: 50%;
 }
+
+/* ---------- the edited video (ticket scl-lvy.8) ---------- */
+
+.clip-badge {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: var(--accent-bg);
+  color: var(--accent-fg);
+  font: var(--style-caption2-em);
+  letter-spacing: 0.02em;
+  vertical-align: 2px;
+}
+
+.clip-version {
+  display: inline-flex;
+  flex: none;
+  padding: 2px;
+  border-radius: 11px;
+  background: var(--fill);
+}
+
+.clip-version button {
+  height: 34px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--label-2);
+  font: var(--style-subhead-em);
+  letter-spacing: var(--track-subhead);
+  cursor: pointer;
+}
+
+.clip-version button.is-on {
+  background: var(--surface);
+  box-shadow: 0 1px 3px var(--shadow);
+  color: var(--label);
+}
+
+.clip-player-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+/* On the phone sheet the version switch shares the first row with the close button,
+   and the actions take the full second row. */
+.clip-player.is-sheet .clip-version {
+  /* the close button is 34px wide, plus the 8px gap */
+  flex: 1 1 calc(100% - 42px);
+}
+
+.clip-player.is-sheet .clip-player-actions:has(.clip-version) .close-button {
+  order: 1;
+}
+
+.clip-player.is-sheet .clip-player-actions:has(.clip-version) .button-tinted {
+  order: 2;
+  flex: 1 1 0;
+}
+
+.clip-player.is-sheet .clip-version button {
+  flex: 1;
+  text-align: center;
+}

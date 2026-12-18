@@ -12,6 +12,10 @@
  * authority. A still frame of the clip at any time comes out of ffmpeg as
  * a PNG, for the editor's poster and for an agent placing drawings.
  *
+ * The edited video (ticket scl-lvy.8) is `<id>.edited.mp4`, written by the
+ * render (server/clip-render.ts): listed with its clip, streamed with Range
+ * support like the clip itself, deleted on its own or with the clip.
+ *
  * No auth: the self-hosted deployment has one user on a private LAN.
  */
 
@@ -28,7 +32,12 @@ const PACKAGE_ID = /^\d{8}-\d{6}-[A-Za-z0-9]{1,24}-[0-9a-f]{4}$/;
 
 export const isPackageId = (value: string): boolean => PACKAGE_ID.test(value);
 
-export type ClipListing = { clips: ClipDescription[]; totalBytes: number };
+/** A clip's edited video, when one was rendered. `stale`: the clip edit changed after the render. */
+export type EditedVideo = { sizeBytes: number; renderedAt: string; stale: boolean };
+
+export type LibraryEntry = ClipDescription & { edited: EditedVideo | null };
+
+export type ClipListing = { clips: LibraryEntry[]; totalBytes: number };
 
 /** Frame widths the frame route renders: a thumbnail up to a 1080p still. */
 const MIN_FRAME_WIDTH = 64;
@@ -44,6 +53,7 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
   const videoPath = (id: string): string => join(libraryDir, `${id}.mp4`);
   const descriptionPath = (id: string): string => join(libraryDir, `${id}.json`);
   const editPath = (id: string): string => join(libraryDir, `${id}.edit.json`);
+  const editedPath = (id: string): string => join(libraryDir, `${id}.edited.mp4`);
 
   /** A package's description, or null when it is not a package of this library. */
   const describe = async (id: string): Promise<ClipDescription | null> => {
@@ -120,20 +130,32 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     const entries = await readdir(libraryDir, { withFileTypes: true });
     let totalBytes = 0;
     const sizes = new Map<string, number>();
+    const modified = new Map<string, number>();
     for (const entry of entries) {
       if (!entry.isFile()) continue;
-      const size = await stat(join(libraryDir, entry.name)).then((info) => info.size, () => 0);
-      totalBytes += size;
-      sizes.set(entry.name, size);
+      const info = await stat(join(libraryDir, entry.name)).catch(() => null);
+      totalBytes += info?.size ?? 0;
+      sizes.set(entry.name, info?.size ?? 0);
+      modified.set(entry.name, info?.mtimeMs ?? 0);
     }
-    const clips: ClipDescription[] = [];
+    const clips: LibraryEntry[] = [];
     for (const name of sizes.keys()) {
       const id = name.endsWith(".json") ? name.slice(0, -".json".length) : null;
       if (id === null || !isPackageId(id) || !sizes.has(`${id}.mp4`)) continue;
       try {
         const description = JSON.parse(await readFile(descriptionPath(id), "utf8")) as ClipDescription;
         if (typeof description !== "object" || description === null || description.id !== id) continue;
-        clips.push({ ...description, sizeBytes: sizes.get(`${id}.mp4`) ?? description.sizeBytes });
+        const editedName = `${id}.edited.mp4`;
+        const editedAt = modified.get(editedName);
+        const edited: EditedVideo | null =
+          editedAt === undefined
+            ? null
+            : {
+                sizeBytes: sizes.get(editedName) ?? 0,
+                renderedAt: new Date(editedAt).toISOString(),
+                stale: (modified.get(`${id}.edit.json`) ?? 0) > editedAt,
+              };
+        clips.push({ ...description, sizeBytes: sizes.get(`${id}.mp4`) ?? description.sizeBytes, edited });
       } catch {
         // A description that does not parse is not a package the screen can show.
       }
@@ -142,10 +164,10 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     return { clips, totalBytes };
   };
 
-  /** Removes every file of a package (video, description, edit); false when none existed. */
+  /** Removes every file of a package (video, description, edit, edited video); false when none existed. */
   const remove = async (id: string): Promise<boolean> => {
     const gone = await Promise.all(
-      [videoPath(id), descriptionPath(id), editPath(id)].map((file) =>
+      [videoPath(id), descriptionPath(id), editPath(id), editedPath(id)].map((file) =>
         unlink(file).then(
           () => true,
           (error: NodeJS.ErrnoException) => {
@@ -158,18 +180,35 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     return gone.some(Boolean);
   };
 
+  /** Removes a clip's edited video alone (the clip and its edit stay); false when there was none. */
+  const removeEdited = async (id: string): Promise<boolean> =>
+    unlink(editedPath(id)).then(
+      () => true,
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return false;
+        throw error;
+      },
+    );
+
   /**
-   * Streams a clip's `.mp4`, honouring a single `Range: bytes=` request with
-   * 206 (seeking) and answering 416 to an unsatisfiable one. `filename` makes
-   * it an attachment (save to device) under that readable name.
+   * Streams a clip's `.mp4` (or, with `which: "edited"`, its edited video),
+   * honouring a single `Range: bytes=` request with 206 (seeking) and
+   * answering 416 to an unsatisfiable one. `filename` makes it an attachment
+   * (save to device) under that readable name.
    */
-  const serveVideo = async (req: IncomingMessage, res: ServerResponse, id: string, filename: string | null): Promise<void> => {
-    const file = videoPath(id);
+  const serveVideo = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    id: string,
+    filename: string | null,
+    which: "clip" | "edited" = "clip",
+  ): Promise<void> => {
+    const file = which === "edited" ? editedPath(id) : videoPath(id);
     const info = await stat(file).catch(() => null);
     if (info === null || !info.isFile()) {
       res.statusCode = 404;
       res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ message: "No such clip." }));
+      res.end(JSON.stringify({ message: which === "edited" ? "This clip has no edited video." : "No such clip." }));
       return;
     }
     const size = info.size;
@@ -206,7 +245,7 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     });
   };
 
-  return { list, remove, serveVideo, describe, readEdit, writeEdit, frame };
+  return { list, remove, removeEdited, serveVideo, describe, readEdit, writeEdit, frame, videoPath, editPath, editedPath };
 };
 
 export type ClipLibrary = ReturnType<typeof createClipLibrary>;

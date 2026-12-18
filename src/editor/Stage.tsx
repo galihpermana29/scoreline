@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { clampCamera, pointsAt, round4, type ClipEdit, type EditItem, type Point, type Style } from "../../shared/clip-edit";
+import { calibrationProblem, pitchGuides, pitchMapping, pointLabels, type PitchCalibration, type Vec2 } from "../../shared/clip-pitch";
 import { renderScene, type Lens } from "../../shared/clip-scene";
 import { momentAtSource, type Timeline } from "../../shared/clip-timeline";
 import type { EditorClock, View } from "./clock";
@@ -10,7 +11,10 @@ import type { Tool } from "./tools";
  * The editor's picture: the clip's <video>, the camera crop, the
  * magnifier lenses and the overlay - the SVG of the shared scene renderer
  * (shared/clip-scene.ts), the same string the server render rasterises -
- * plus, in the edit view, the selection handles and the drawing gestures.
+ * plus, in the edit view, the selection handles and the drawing gestures,
+ * and - while the pitch calibration is selected - its four draggable
+ * points over the projected pitch markings and a faint 5 m grid, so the
+ * fit can be checked against the real lines.
  *
  * The picture updates on every animation frame straight from the clock,
  * without React renders; React only re-renders for document, selection
@@ -25,6 +29,7 @@ type Drag =
   | { type: "radius"; id: string; key: string }
   | { type: "camera-move"; index: number; start: Point; base: { x: number; y: number; w: number }; key: string }
   | { type: "camera-size"; index: number; base: { x: number; y: number; w: number }; key: string }
+  | { type: "pitch-point"; index: number; key: string }
   | { type: "draw"; points: Point[] }
   | { type: "pen"; points: Point[] };
 
@@ -165,6 +170,12 @@ export const Stage = ({
       capture();
       return;
     }
+    const pitchHandle = target.closest("[data-pitch]");
+    if (pitchHandle !== null && selection?.kind === "pitch" && doc.pitch !== undefined) {
+      drag.current = { type: "pitch-point", index: Number(pitchHandle.getAttribute("data-pitch")), key };
+      capture();
+      return;
+    }
     const cameraHandle = target.closest("[data-camera]");
     if (cameraHandle !== null && selection?.kind === "camera") {
       const keyframe = doc.camera[selection.index];
@@ -277,6 +288,19 @@ export const Stage = ({
         change(updateItem(doc, current.id, (candidate) => ({ ...candidate, radius: round4(radius) })), { coalesce: current.key });
         return;
       }
+      case "pitch-point": {
+        const pitch = doc.pitch;
+        if (pitch === undefined) return;
+        const image: Vec2 = [Math.min(1.5, Math.max(-0.5, point[0])), Math.min(1.5, Math.max(-0.5, point[1]))];
+        const next: PitchCalibration = {
+          ...pitch,
+          points: pitch.points.map((entry, index) => (index === current.index ? { ...entry, image } : entry)),
+        };
+        // A point dragged across another (a mirrored or folded shape) cannot be a pitch: it stays put.
+        if (calibrationProblem(next) !== null) return;
+        change({ ...doc, pitch: next }, { coalesce: current.key });
+        return;
+      }
       case "camera-move":
       case "camera-size": {
         const next =
@@ -376,6 +400,7 @@ export const Stage = ({
 
   const selectedPoints = selectedItem !== null ? pointsAt(selectedItem, now).map(toPx) : [];
   const cameraKey = selection?.kind === "camera" ? doc.camera[selection.index] : undefined;
+  const calibrating = selection?.kind === "pitch" && doc.pitch !== undefined ? doc.pitch : null;
   const showHandles = editing && !playing;
 
   return (
@@ -430,6 +455,7 @@ export const Stage = ({
               />
             </g>
           ) : null}
+          {calibrating !== null ? <PitchHandles calibration={calibrating} size={size} /> : null}
           {selectedItem !== null && selectedPoints.length > 0 ? (
             <g>
               <SelectionBox points={selectedPoints} />
@@ -450,6 +476,39 @@ export const Stage = ({
         </svg>
       ) : null}
     </div>
+  );
+};
+
+/** The calibration's four points over the projected pitch: markings, a faint 5 m grid, numbered handles. */
+const PitchHandles = ({ calibration, size }: { calibration: PitchCalibration; size: Size }) => {
+  const mapping = pitchMapping(calibration);
+  const guides = mapping === null ? null : pitchGuides(mapping);
+  const path = (lines: Vec2[][]) => lines.map((line) => line.map(([x, y], index) => `${index === 0 ? "M" : "L"}${(x * size.width).toFixed(1)} ${(y * size.height).toFixed(1)}`).join(" ")).join(" ");
+  const labels = pointLabels(calibration);
+  return (
+    <g className="ce-pitch">
+      {guides !== null ? (
+        <>
+          <path className="ce-pitch-grid" d={path(guides.grid)} />
+          <path className="ce-pitch-lines" d={path(guides.markings)} />
+        </>
+      ) : null}
+      {calibration.points.map((point, index) => {
+        const x = point.image[0] * size.width;
+        const y = point.image[1] * size.height;
+        return (
+          <g key={index} data-pitch={index} className="ce-pitch-point">
+            <circle className="ce-handle is-pitch" cx={x} cy={y} r={9} />
+            <text x={x} y={y + 4} textAnchor="middle">
+              {index + 1}
+            </text>
+            <text className="ce-pitch-label" x={x} y={y - 15} textAnchor="middle">
+              {labels[index]}
+            </text>
+          </g>
+        );
+      })}
+    </g>
   );
 };
 

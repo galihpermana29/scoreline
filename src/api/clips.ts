@@ -157,6 +157,8 @@ export type LibraryClip = {
   quality: { width: number | null; height: number | null; fps: number | null };
   clip: { startAt: string; endAt: string; durationSeconds: number };
   sizeBytes: number;
+  /** The edited video rendered from the clip edit, when there is one. `stale`: the edit changed since. */
+  edited?: { sizeBytes: number; renderedAt: string; stale: boolean } | null;
 };
 
 export type ClipListing = { clips: LibraryClip[]; totalBytes: number };
@@ -207,3 +209,40 @@ export const formatBytes = (bytes: number): string => {
   if (bytes >= 1024) return `${Math.round(bytes / 1024)}\u00a0KB`;
   return `${bytes}\u00a0B`;
 };
+
+// ---------- the edited video (ticket scl-lvy.8) ----------
+
+/** The edited video's player source, streamed with Range support. */
+export const editedVideoUrl = (id: string): string => `/api/clips/${encodeURIComponent(id)}/edited`;
+
+/** Save to device: the edited video under the clip's readable name, marked as edited. */
+export const editedFileName = (clip: LibraryClip): string => clipFileName(clip).replace(/\.mp4$/, " edited.mp4");
+
+export const editedDownloadUrl = (clip: LibraryClip): string =>
+  `${editedVideoUrl(clip.id)}?download=${encodeURIComponent(editedFileName(clip))}`;
+
+/** Removes the edited video alone; the clip and its clip edit stay. */
+export const deleteEditedVideo = async (id: string): Promise<void> => {
+  const response = await fetch(editedVideoUrl(id), { method: "DELETE", cache: "no-store" });
+  if (!response.ok && response.status !== 404) throw new Error(`The clip library answered ${response.status}.`);
+};
+
+export type RenderStatus =
+  | { state: "idle" }
+  | { state: "running"; progress: number; startedAt: string }
+  | { state: "done"; renderedAt: string; sizeBytes: number; durationSeconds: number | null; renderSeconds: number | null; stale: boolean }
+  | { state: "failed"; message: string; finishedAt: string };
+
+const renderUrl = (id: string): string => `/api/clips/${encodeURIComponent(id)}/render`;
+
+const asStatus = async (response: Response): Promise<RenderStatus> => {
+  const body = (await response.json().catch(() => ({}))) as Partial<RenderStatus> & { message?: string };
+  if (typeof body.state === "string") return body as RenderStatus;
+  throw new Error(body.message ?? `The clip library answered ${response.status}.`);
+};
+
+export const fetchRenderStatus = async (id: string): Promise<RenderStatus> => asStatus(await fetch(renderUrl(id), { cache: "no-store" }));
+
+/** Starts rendering the saved clip edit; an already running render answers its own status. */
+export const startRender = async (id: string): Promise<RenderStatus> =>
+  asStatus(await fetch(renderUrl(id), { method: "POST", cache: "no-store" }));

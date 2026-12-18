@@ -197,21 +197,28 @@ export type ClipOutcome =
 /**
  * Spawns a child process (ffmpeg, ffprobe) and collects its output; stdout
  * stays binary so a caller can take image bytes from it. Killed after
- * `timeoutMs`. Shared with the Clip library's frame route.
+ * `timeoutMs`. `input`, when given, is written to its stdin (raw frames for
+ * a PNG encode). Shared with the Clip library's frame route and the render.
  */
 export const runProcess = (
   command: string,
   args: readonly string[],
   timeoutMs = FFMPEG_TIMEOUT_MS,
+  input: Buffer | null = null,
 ): Promise<{ code: number; stdout: Buffer; stderr: string }> =>
   new Promise((resolve) => {
-    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(command, args, { stdio: [input === null ? "ignore" : "pipe", "pipe", "pipe"] });
+    if (input !== null && child.stdin !== null) {
+      // A child that exits early closes its stdin; the exit code tells the story.
+      child.stdin.on("error", () => undefined);
+      child.stdin.end(input);
+    }
     const stdout: Buffer[] = [];
     let stderr = "";
-    child.stdout.on("data", (chunk: Buffer) => {
+    child.stdout?.on("data", (chunk: Buffer) => {
       stdout.push(chunk);
     });
-    child.stderr.on("data", (chunk: Buffer) => {
+    child.stderr?.on("data", (chunk: Buffer) => {
       stderr += chunk.toString();
     });
     const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);

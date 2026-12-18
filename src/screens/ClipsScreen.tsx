@@ -6,6 +6,10 @@ import {
   clipTitle,
   clipVideoUrl,
   deleteClip,
+  deleteEditedVideo,
+  editedDownloadUrl,
+  editedFileName,
+  editedVideoUrl,
   formatBytes,
   listClips,
   type LibraryClip,
@@ -59,6 +63,11 @@ const countLabel = (count: number): string => (count === 1 ? "1 clip" : `${count
  * Range-capable video route), saves to the device in hand under a readable
  * name, or is deleted after a confirm - both files of its package.
  *
+ * A clip with an edited video (the render of its clip edit) carries an
+ * Edited badge; its player opens on the edited video, with a switch back
+ * to the clip, and Save / Delete act on whichever version is showing
+ * (deleting the edited video keeps the clip and its edit).
+ *
  * Every control is a plain button in DOM order, so the TV remote walks it
  * geometrically like the other browse screens; the two dialogs are
  * aria-modal, which traps the remote inside them, and Back closes the
@@ -71,7 +80,7 @@ export const ClipsScreen = () => {
   const tv = useTvMode();
   const canEdit = !phone && tv !== "on";
   const [playing, setPlaying] = useState<LibraryClip | null>(null);
-  const [confirming, setConfirming] = useState<LibraryClip | null>(null);
+  const [confirming, setConfirming] = useState<{ clip: LibraryClip; target: Version } | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   // Removed while the list refetches, so a deleted row never flashes back.
@@ -97,10 +106,10 @@ export const ClipsScreen = () => {
     setPlaying(null);
     restore();
   };
-  const askDelete = (clip: LibraryClip) => {
+  const askDelete = (clip: LibraryClip, target: Version = "clip") => {
     remember();
     setDeleteError(null);
-    setConfirming(clip);
+    setConfirming({ clip, target });
   };
   const cancelDelete = () => {
     setConfirming(null);
@@ -111,8 +120,18 @@ export const ClipsScreen = () => {
     setDeleting(true);
     setDeleteError(null);
     try {
-      await deleteClip(confirming.id);
-      const gone = confirming.id;
+      if (confirming.target === "edited") {
+        await deleteEditedVideo(confirming.clip.id);
+        const kept = { ...confirming.clip, edited: null };
+        setConfirming(null);
+        restore();
+        // The player stays open, now on the clip itself.
+        if (playing?.id === kept.id) setPlaying(kept);
+        reload();
+        return;
+      }
+      await deleteClip(confirming.clip.id);
+      const gone = confirming.clip.id;
       setRemoved((current) => new Set([...current, gone]));
       setConfirming(null);
       openers.current.pop();
@@ -186,7 +205,14 @@ export const ClipsScreen = () => {
                   <span className="clip-length">{lengthOf(clip)}</span>
                 </span>
                 <span className="clip-text">
-                  <span className="clip-title">{clipTitle(clip)}</span>
+                  <span className="clip-title">
+                    {clipTitle(clip)}
+                    {clip.edited != null ? (
+                      <span className="clip-badge" title={clip.edited.stale ? "Edited video (the clip edit changed since it was rendered)" : "Has an edited video"}>
+                        Edited
+                      </span>
+                    ) : null}
+                  </span>
                   {contextOf(clip) !== "" ? <span className="clip-context">{contextOf(clip)}</span> : null}
                   <span className="clip-details">{detailsOf(clip)}</span>
                 </span>
@@ -231,15 +257,16 @@ export const ClipsScreen = () => {
             phone={phone}
             canEdit={canEdit}
             onClose={closePlayer}
-            onDelete={() => askDelete(playing)}
+            onDelete={(version) => askDelete(playing, version)}
           />
         ) : null}
       </AnimatePresence>
       <AnimatePresence>
         {confirming !== null ? (
           <ConfirmDelete
-            key={`confirm-${confirming.id}`}
-            clip={confirming}
+            key={`confirm-${confirming.target}-${confirming.clip.id}`}
+            clip={confirming.clip}
+            target={confirming.target}
             busy={deleting}
             error={deleteError}
             onCancel={cancelDelete}
@@ -250,6 +277,9 @@ export const ClipsScreen = () => {
     </div>
   );
 };
+
+/** Which file of a package the player shows: the clip as recorded, or its edited video. */
+type Version = "clip" | "edited";
 
 const ClipPlayer = ({
   clip,
@@ -262,11 +292,17 @@ const ClipPlayer = ({
   phone: boolean;
   canEdit: boolean;
   onClose: () => void;
-  onDelete: () => void;
+  onDelete: (version: Version) => void;
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const toggleRef = useRef<HTMLButtonElement>(null);
   const [paused, setPaused] = useState(false);
+  const hasEdited = clip.edited != null;
+  // The edited video is what the analysis was for: it plays first.
+  const [version, setVersion] = useState<Version>(hasEdited ? "edited" : "clip");
+  const showing: Version = hasEdited ? version : "clip";
+  const src = showing === "edited" ? editedVideoUrl(clip.id) : clipVideoUrl(clip.id);
+  const download = showing === "edited" ? { href: editedDownloadUrl(clip), name: editedFileName(clip) } : { href: clipDownloadUrl(clip), name: clipFileName(clip) };
 
   // The remote starts inside the dialog, on the one control it needs most.
   useEffect(() => {
@@ -301,9 +337,10 @@ const ClipPlayer = ({
         transition={{ type: "spring", bounce: 0, duration: 0.4 }}
       >
         <video
+          key={showing}
           ref={videoRef}
           className="clip-player-video"
-          src={clipVideoUrl(clip.id)}
+          src={src}
           controls
           autoPlay
           playsInline
@@ -314,9 +351,25 @@ const ClipPlayer = ({
         <div className="clip-player-bar">
           <div className="clip-player-text">
             <h2 id="clip-player-title">{clipTitle(clip)}</h2>
-            <p>{[contextOf(clip), `${lengthOf(clip)}`, detailsOf(clip)].filter((part) => part !== "").join(" · ")}</p>
+            <p>
+              {showing === "edited" && clip.edited != null
+                ? [contextOf(clip), "Edited video", formatBytes(clip.edited.sizeBytes), clip.edited.stale ? "the clip edit changed since this render" : null]
+                    .filter((part): part is string => part !== null && part !== "")
+                    .join(" · ")
+                : [contextOf(clip), `${lengthOf(clip)}`, detailsOf(clip)].filter((part) => part !== "").join(" · ")}
+            </p>
           </div>
           <div className="clip-player-actions">
+            {hasEdited ? (
+              <span className="clip-version" role="group" aria-label="Version">
+                <button type="button" aria-pressed={showing === "edited"} className={showing === "edited" ? "is-on" : ""} onClick={() => setVersion("edited")}>
+                  Edited
+                </button>
+                <button type="button" aria-pressed={showing === "clip"} className={showing === "clip" ? "is-on" : ""} onClick={() => setVersion("clip")}>
+                  Clip
+                </button>
+              </span>
+            ) : null}
             <button ref={toggleRef} className="button-tinted" onClick={toggle}>
               <Icon name={paused ? "play" : "pause"} size={16} />
               {paused ? "Play" : "Pause"}
@@ -327,13 +380,13 @@ const ClipPlayer = ({
                 Edit
               </button>
             ) : null}
-            <a className="button-tinted" href={clipDownloadUrl(clip)} download={clipFileName(clip)}>
+            <a className="button-tinted" href={download.href} download={download.name}>
               <Icon name="download" size={16} />
               Save
             </a>
-            <button className="button-tinted is-destructive" onClick={onDelete}>
+            <button className="button-tinted is-destructive" onClick={() => onDelete(showing)}>
               <Icon name="trash" size={16} />
-              Delete
+              {showing === "edited" ? "Delete edited" : "Delete"}
             </button>
             <button className="close-button" onClick={onClose} aria-label="Close">
               <Icon name="close" size={14} />
@@ -347,12 +400,14 @@ const ClipPlayer = ({
 
 const ConfirmDelete = ({
   clip,
+  target,
   busy,
   error,
   onCancel,
   onConfirm,
 }: {
   clip: LibraryClip;
+  target: Version;
   busy: boolean;
   error: string | null;
   onCancel: () => void;
@@ -384,10 +439,11 @@ const ConfirmDelete = ({
         exit={{ opacity: 0, scale: 0.98 }}
         transition={{ type: "spring", bounce: 0, duration: 0.3 }}
       >
-        <h2 id="clip-confirm-title">Delete this clip?</h2>
+        <h2 id="clip-confirm-title">{target === "edited" ? "Delete the edited video?" : "Delete this clip?"}</h2>
         <p id="clip-confirm-body">
-          {clipTitle(clip)} · {lengthOf(clip)} · {whenOf(clip)}. The video, its description and its clip edit are removed from the home server.
-          This cannot be undone.
+          {target === "edited"
+            ? `${clipTitle(clip)} · ${whenOf(clip)}. The edited video is removed from the home server; the clip and its clip edit stay, so it can be rendered again.`
+            : `${clipTitle(clip)} · ${lengthOf(clip)} · ${whenOf(clip)}. The video, its description, its clip edit and its edited video are removed from the home server. This cannot be undone.`}
         </p>
         {error !== null ? (
           <p className="gate-error" role="alert">

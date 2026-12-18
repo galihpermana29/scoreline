@@ -938,3 +938,159 @@ kbd {
   pointer-events: none;
   z-index: 3;
 }
+
+/* ---------- pitch calibration (ticket scl-lvy.8) ---------- */
+
+.ce-pitch-grid {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.28);
+  stroke-width: 1;
+}
+
+.ce-pitch-lines {
+  fill: none;
+  stroke: rgba(255, 214, 10, 0.9);
+  stroke-width: 1.6;
+  filter: drop-shadow(0 0 1.5px rgba(0, 0, 0, 0.7));
+}
+
+.ce-pitch-point {
+  pointer-events: all;
+  cursor: grab;
+}
+
+.ce-handle.is-pitch {
+  fill: #ffd60a;
+  stroke: #000000;
+  stroke-width: 1.5;
+}
+
+.ce-pitch-point text {
+  fill: #000000;
+  font: 700 11px/1 var(--font-text, system-ui);
+  pointer-events: none;
+  user-select: none;
+}
+
+.ce-pitch-point text.ce-pitch-label {
+  fill: #ffffff;
+  font-weight: 600;
+  paint-order: stroke;
+  stroke: rgba(0, 0, 0, 0.75);
+  stroke-width: 3px;
+}
+
+.ce-pitch-list {
+  display: grid;
+  gap: 6px;
+  margin: 4px 0 12px;
+  padding: 0;
+  list-style: none;
+  font: var(--style-footnote);
+}
+
+.ce-pitch-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ce-pitch-num {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #ffd60a;
+  color: #000000;
+  font-weight: 700;
+  font-size: 11px;
+}
+
+.ce-switch:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* ---------- render (ticket scl-lvy.8) ---------- */
+
+.ce-render {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  color: var(--label-2);
+  font: var(--style-footnote-em);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ce-render-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 14px;
+  border-radius: 8px;
+  background: var(--accent-bg);
+  color: var(--accent-fg);
+  font: var(--style-footnote-em);
+  cursor: pointer;
+}
+
+.ce-render-button.is-done {
+  background: var(--fill);
+  color: var(--label);
+}
+
+.ce-render-button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.ce-render-watch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--label);
+  text-decoration: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ce-render-button:hover:not(:disabled) {
+    background: var(--accent-bg-hover);
+  }
+
+  .ce-render-button.is-done:hover:not(:disabled) {
+    background: var(--fill-hover);
+  }
+
+  .ce-render-watch:hover {
+    text-decoration: underline;
+  }
+}
+
+.ce-render-error {
+  max-width: 220px;
+  overflow: hidden;
+  color: var(--red);
+  text-overflow: ellipsis;
+}
+
+.ce-render-bar {
+  position: relative;
+  width: 96px;
+  height: 6px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--fill);
+}
+
+.ce-render-bar span {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: 3px;
+  background: var(--label);
+  transition: width 0.3s linear;
+}
