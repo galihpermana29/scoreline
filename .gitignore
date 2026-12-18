@@ -13,3 +13,6 @@ server-dist
 # The media worker's wrangler dev/build state
 cloudflare/media-worker/.wrangler
 .cursor/
+
+# The clip library when the self-hosted server runs from the repo (SCORELINE_CLIP_LIBRARY default)
+/clips

@@ -11,7 +11,11 @@
  *     /api/config, /api/probe-player, /api/resolve-redirect;
  *   - the media worker's two routes (the rung-3 player proxy and the /mp
  *     media rescue), ported in server/media-worker.ts, at their
- *     path-mirrored shapes /{lang}/player.html and /mp.
+ *     path-mirrored shapes /{lang}/player.html and /mp;
+ *   - the clip recorder (server/recorder.ts): /mp keeps a rolling buffer
+ *     per recording session, and POST /api/clips turns the trailing 40
+ *     seconds into a Clip package in the Clip library
+ *     (SCORELINE_CLIP_LIBRARY, default ./clips next to the build).
  *
  * The whole point of this shape is EGRESS: the source's media CDN only
  * serves video segments to clean residential IPs (measured 2026-12-13 -
@@ -41,6 +45,7 @@ import { fileURLToPath } from "node:url";
 import { once } from "node:events";
 import { configEndpoint, probePlayerEndpoint, resolveRedirectEndpoint } from "./endpoints.js";
 import { workerRouter } from "./media-worker.js";
+import { createRecorder, recorderConfigFrom, type ClipOutcome, type ClipRequest } from "./recorder.js";
 
 type Env = Record<string, string | undefined>;
 
@@ -52,6 +57,9 @@ const STATIC_DIR = resolve(process.env["SCORELINE_STATIC_DIR"] ?? join(REPO_ROOT
 const SPA_INDEX = join(STATIC_DIR, "index.html");
 
 const PAGE_ROUTE = /^\/[a-z][a-z]\/player\.html$/;
+
+const recorderConfig = recorderConfigFrom(process.env, REPO_ROOT);
+const recorder = createRecorder(recorderConfig);
 
 /** Extension -> content-type for the static build's outputs and public/. */
 const MIME_TYPES: Record<string, string> = {
@@ -102,6 +110,8 @@ const requestFrom = (req: IncomingMessage): Request => {
 const configEnvFor = (origin: string): Env => {
   const env: Env = { ...process.env };
   if ((env["SCORELINE_MEDIA_WORKER_URL"] ?? "").trim() === "") env["SCORELINE_MEDIA_WORKER_URL"] = origin;
+  // This adapter is the only deployment with the clip recorder.
+  env["SCORELINE_RECORDER"] = "1";
   return env;
 };
 
@@ -196,6 +206,87 @@ const logRequest = (req: IncomingMessage, status: number, bytes: number, ms: num
   console.log(`${new Date().toISOString()} ${req.method} ${brief} ${status} ${bytes} ${ms}ms`);
 };
 
+const MAX_BODY_BYTES = 64 * 1024;
+
+/** Reads a small JSON request body; null when it is too large or not JSON. */
+const readJson = async (req: IncomingMessage): Promise<unknown> => {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    const buffer = chunk as Buffer;
+    size += buffer.byteLength;
+    if (size > MAX_BODY_BYTES) return null;
+    chunks.push(buffer);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+  } catch {
+    return null;
+  }
+};
+
+const text = (value: unknown, max = 200): string | null =>
+  typeof value === "string" && value.trim() !== "" ? value.trim().slice(0, max) : null;
+const count = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) ? value : null);
+
+/** Validates the create-clip body into the recorder's request; null when unusable. */
+const clipRequestFrom = (body: unknown): ClipRequest | null => {
+  if (typeof body !== "object" || body === null) return null;
+  const input = body as Record<string, unknown>;
+  const session = text(input["session"], 64);
+  const match = input["match"];
+  if (session === null || typeof match !== "object" || match === null) return null;
+  const m = match as Record<string, unknown>;
+  const competition = (typeof m["competition"] === "object" && m["competition"] !== null ? m["competition"] : {}) as Record<string, unknown>;
+  const score = (typeof m["score"] === "object" && m["score"] !== null ? m["score"] : null) as Record<string, unknown> | null;
+  const scoreHome = count(score?.["home"]);
+  const scoreAway = count(score?.["away"]);
+  const channels = Array.isArray(input["channels"]) ? input["channels"] : [];
+  const lag = count(input["playheadLag"]);
+  return {
+    session,
+    playheadLag: lag !== null && lag >= 0 && lag < 600 ? lag : null,
+    match: {
+      id: text(m["id"], 40) ?? "unknown",
+      sport: text(m["sport"], 60) ?? "",
+      sportId: count(m["sportId"]),
+      home: text(m["home"]) ?? "",
+      away: text(m["away"]) ?? "",
+      titleOnly: m["titleOnly"] === true,
+      competition: { id: text(competition["id"], 40) ?? "", name: text(competition["name"]) ?? "" },
+      status: text(m["status"], 40),
+      minute: text(m["minute"], 40),
+      score: scoreHome !== null && scoreAway !== null ? { home: scoreHome, away: scoreAway } : null,
+    },
+    channels: channels
+      .slice(0, 64)
+      .flatMap((entry: unknown) => {
+        if (typeof entry !== "object" || entry === null) return [];
+        const e = entry as Record<string, unknown>;
+        const streamId = count(e["streamId"]);
+        const name = text(e["name"], 80);
+        return streamId !== null && name !== null ? [{ streamId, name }] : [];
+      }),
+    activeStreamId: count(input["activeStreamId"]),
+    source: input["source"] === "tim" ? "tim" : "source",
+  };
+};
+
+/** HTTP status per outcome: a refusal is a normal answer the app shows, not a server fault. */
+const clipStatus = (outcome: ClipOutcome): number => {
+  switch (outcome.kind) {
+    case "saved":
+      return 201;
+    case "not-enough-buffered":
+    case "no-session":
+      return 409;
+    case "storage-full":
+      return 507;
+    case "failed":
+      return 500;
+  }
+};
+
 const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
   const startedAt = Date.now();
   const url = req.url ?? "/";
@@ -208,6 +299,22 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
 
   try {
     // 1. The same-origin API endpoints (single implementation: server/endpoints.ts).
+    if (pathname === "/api/clips") {
+      if (req.method !== "POST") {
+        res.setHeader("allow", "POST");
+        json(res, 405, { message: "POST only." });
+        return;
+      }
+      const clip = clipRequestFrom(await readJson(req));
+      if (clip === null) {
+        json(res, 400, { kind: "failed", message: "Malformed clip request." });
+        return;
+      }
+      const outcome = await recorder.makeClip(clip);
+      if (outcome.kind === "failed") console.error(`${new Date().toISOString()} clip failed: ${outcome.message}`);
+      json(res, clipStatus(outcome), outcome);
+      return;
+    }
     if (pathname.startsWith("/api/")) {
       if (req.method !== "GET") {
         json(res, 405, { message: "GET only." });
@@ -240,7 +347,7 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
         res.end();
         return;
       }
-      await sendResponse(res, await workerRouter(requestFrom(req)));
+      await sendResponse(res, await workerRouter(requestFrom(req), recorder));
       return;
     }
 
@@ -264,7 +371,12 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
   }
 };
 
-const main = (): void => {
+const main = async (): Promise<void> => {
+  await recorder.start().catch((error: unknown) => {
+    // Watching never depends on the recorder: a missing library folder only
+    // makes every Record press answer "failed".
+    console.error("clip recorder could not start:", error);
+  });
   const server = createServer((req, res) => {
     void handle(req, res);
   });
@@ -272,6 +384,7 @@ const main = (): void => {
     console.log(`scoreline self-hosted server listening on 0.0.0.0:${PORT}`);
     console.log(`static dir: ${STATIC_DIR}`);
     console.log(`media worker url: ${(process.env["SCORELINE_MEDIA_WORKER_URL"] ?? "").trim() || "<self-derived per request>"}`);
+    console.log(`clip library: ${recorderConfig.libraryDir} (recorder buffers in ${recorderConfig.workDir})`);
   });
   server.on("error", (error) => {
     console.error(`server error on port ${PORT}:`, error);
@@ -279,4 +392,4 @@ const main = (): void => {
   });
 };
 
-main();
+void main();

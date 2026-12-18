@@ -1,0 +1,125 @@
+import type { Match } from "../domain/match";
+import type { StreamOption } from "./streams";
+
+/**
+ * The app's half of the clip recorder (server/recorder.ts, ADR 0001): a
+ * recording session id per player mount, the playhead-lag measurement at the
+ * press, and the create-clip call. The server owns the media; the app only
+ * says which session, how far behind the live edge the picture was, and what
+ * match it was.
+ */
+
+/**
+ * A fresh recording session id. `crypto.randomUUID` needs a secure context,
+ * which the LAN deployment (plain http on a private address) is not -
+ * `getRandomValues` works everywhere.
+ */
+export const newRecordingSession = (): string => {
+  const bytes = new Uint8Array(12);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+};
+
+/**
+ * How many seconds the on-screen playhead trails the newest media the player
+ * has buffered - so the clip can end at the moment on screen rather than at
+ * the live edge. The proxied player frame is same-origin on the self-hosted
+ * deployment, so its <video> is readable; null whenever it is not (the
+ * server then ends the clip at the newest received media and says so).
+ */
+export const measurePlayheadLag = (frame: HTMLIFrameElement | null): number | null => {
+  try {
+    const video = frame?.contentDocument?.querySelector("video");
+    if (video == null || video.buffered.length === 0) return null;
+    const now = video.currentTime;
+    let end: number | null = null;
+    for (let index = 0; index < video.buffered.length; index += 1) {
+      if (video.buffered.start(index) <= now + 0.5 && now <= video.buffered.end(index) + 0.5) end = video.buffered.end(index);
+    }
+    if (end === null) end = video.buffered.end(video.buffered.length - 1);
+    const lag = end - now;
+    return Number.isFinite(lag) && lag >= 0 ? Math.round(lag * 100) / 100 : null;
+  } catch {
+    return null;
+  }
+};
+
+export type ClipDescription = {
+  id: string;
+  createdAt: string;
+  video: string;
+  clip: { durationSeconds: number; endRule: "on-screen" | "newest-received" };
+  match: { home: string; away: string; titleOnly: boolean };
+};
+
+export type ClipOutcome =
+  | { kind: "saved"; description: ClipDescription }
+  | { kind: "not-enough-buffered"; availableSeconds: number }
+  | { kind: "storage-full"; freeBytes: number }
+  | { kind: "no-session" }
+  | { kind: "failed"; message: string };
+
+export type ClipPress = {
+  session: string;
+  playheadLag: number | null;
+  match: Match;
+  channels: readonly StreamOption[];
+  activeStreamId: number | null;
+};
+
+/** Asks the server to save the clip that ended at the moment on screen. */
+export const createClip = async ({ session, playheadLag, match, channels, activeStreamId }: ClipPress): Promise<ClipOutcome> => {
+  const body = {
+    session,
+    playheadLag,
+    source: "source",
+    activeStreamId,
+    channels: channels.map((channel) => ({ streamId: channel.streamId, name: channel.name })),
+    match: {
+      id: match.id,
+      sport: match.sport,
+      sportId: match.sportId ?? null,
+      home: match.home.name,
+      away: match.away.name,
+      titleOnly: match.titleOnly === true,
+      competition: { id: match.league.id, name: match.league.name },
+      status: match.status.kind,
+      // The feed's live clock text ("67'", "HT") when it carries one; a bare
+      // "LIVE" says nothing about the minute.
+      minute: match.status.kind === "live" && match.status.label.toUpperCase() !== "LIVE" ? match.status.label : null,
+      score:
+        match.homeScore !== null && match.awayScore !== null ? { home: match.homeScore, away: match.awayScore } : null,
+    },
+  };
+  try {
+    const response = await fetch("/api/clips", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      cache: "no-store",
+    });
+    const outcome = (await response.json()) as Partial<ClipOutcome>;
+    if (typeof outcome.kind === "string") return outcome as ClipOutcome;
+    return { kind: "failed", message: `The recorder answered ${response.status}.` };
+  } catch (error) {
+    return { kind: "failed", message: error instanceof Error ? error.message : String(error) };
+  }
+};
+
+/** The toast for one press: short enough to read without looking away for long. */
+export const clipToast = (outcome: ClipOutcome): string => {
+  switch (outcome.kind) {
+    case "saved": {
+      const { clip, match } = outcome.description;
+      const who = match.titleOnly || match.away === "" ? match.home : `${match.home} v ${match.away}`;
+      return `Clip saved · ${Math.round(clip.durationSeconds)}s · ${who}`;
+    }
+    case "not-enough-buffered":
+    case "no-session":
+      return "Not enough buffered yet - try again in a few seconds";
+    case "storage-full":
+      return "Server storage full - the clip was not saved";
+    case "failed":
+      return "Recording failed - the clip was not saved";
+  }
+};

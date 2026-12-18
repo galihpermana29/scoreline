@@ -76,6 +76,9 @@ export const configEndpoint = (env?: Env): Response =>
     // The media worker's origin (cloudflare/media-worker). Unset = player
     // mode stays unavailable; the app degrades to the honest page mode.
     mediaWorkerUrl: envValue("SCORELINE_MEDIA_WORKER_URL", env),
+    // The clip recorder exists only on the self-hosted adapter, which sets
+    // this itself; everywhere else the app hides Record.
+    recorder: envValue("SCORELINE_RECORDER", env) === "1",
   });
 
 /**

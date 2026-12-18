@@ -7,7 +7,8 @@ import { MORPH_SPRING, MatchCard, Shelf, StatusBadge, kickoffLabel, type OpenMat
 import { Icon } from "../components/icons";
 import { Crest, Notice } from "../components/ui";
 import { parseMatchRoute, sourceUrl } from "../lib/route";
-import { cachedPlaySiteDomains, mediaWorkerOrigin } from "../api/source-sites";
+import { cachedPlaySiteDomains, mediaWorkerOrigin, recorderAvailable } from "../api/source-sites";
+import { clipToast, createClip, measurePlayheadLag, newRecordingSession } from "../api/clips";
 import { useEntryOrigin } from "../lib/useEntryOrigin";
 import { gateSpoofOrigin, pickPlayerUrl, playerProxyUrl } from "../api/player";
 import { pickNoAdMirrorUrl } from "../api/no-ad-mirror";
@@ -465,10 +466,16 @@ export const StreamScreen = ({
   // one small config fetch - fast enough that the play click almost always
   // finds it ready, and the arm below switches a stopped screen over.
   const [workerOrigin, setWorkerOrigin] = useState("");
+  // The clip recorder (self-hosted adapter only, server/recorder.ts): read
+  // from the same config fetch as the worker origin, so it is settled before
+  // the first player pick mints a recording session.
+  const [recorderOn, setRecorderOn] = useState(false);
   useEffect(() => {
     let cancelled = false;
-    void mediaWorkerOrigin().then((origin) => {
-      if (!cancelled) setWorkerOrigin(origin);
+    void Promise.all([mediaWorkerOrigin(), recorderAvailable()]).then(([origin, recorder]) => {
+      if (cancelled) return;
+      setRecorderOn(recorder);
+      setWorkerOrigin(origin);
     });
     return () => {
       cancelled = true;
@@ -508,7 +515,7 @@ export const StreamScreen = ({
   // by epoch + match + sport so every remount re-probes, a match switch
   // never replays the previous match's frame, and a background host-list
   // refresh mid-play never restarts a working frame.
-  const [playerPick, setPlayerPick] = useState<{ key: string; url: string } | null>(null);
+  const [playerPick, setPlayerPick] = useState<{ key: string; url: string; session: string | null } | null>(null);
   // Set when the probe itself gave up on the direct player and this screen
   // fell back to the full page embed; cleared like fullscreenDenied.
   const [playerNotice, setPlayerNotice] = useState<string | null>(null);
@@ -542,9 +549,13 @@ export const StreamScreen = ({
     void pickPlayerUrl(candidates, source).then((pick) => {
       if (cancelled) return;
       if (pick.kind === "embed") {
-        setPlayerPick({ key, url: playerProxyUrl(mountedOrigin, { ...source, host: pick.host }, claimedOrigin) });
+        // One recording session per player mount: a remount (new epoch)
+        // starts a fresh server buffer, so a clip never spans two mounts.
+        const session = recorderOn ? newRecordingSession() : null;
+        setPlayerPick({ key, url: playerProxyUrl(mountedOrigin, { ...source, host: pick.host }, claimedOrigin, session), session });
         return;
       }
+      if (recorderOn) setRecordToast({ text: "Recording unavailable on this channel", refusal: true });
       // Every listed host refused the embed or none answered: the direct
       // player is done for now. Fall back to their own match page - which
       // still hands itself off to the live player client-side - and say
@@ -569,6 +580,19 @@ export const StreamScreen = ({
   }, [playing, embedMode, embedEpoch, playerPick, route?.lang, route?.matchId, match.sportId]);
 
   const playerPickUrl = embedMode === "player" ? (playerPick?.url ?? null) : null;
+
+  // Record (epic scl-lvy): the press toast, the in-flight guard, and the
+  // per-session "recording is off" verdict the proxied frame reports when
+  // routing its media through the server kept failing (it hands the media
+  // back to the direct path, so watching carries on, and Record hides).
+  const [recordToast, setRecordToast] = useState<{ text: string; refusal: boolean } | null>(null);
+  const [recordBusy, setRecordBusy] = useState(false);
+  const [recordingOffFor, setRecordingOffFor] = useState<string | null>(null);
+  useEffect(() => {
+    if (recordToast === null) return;
+    const timer = window.setTimeout(() => setRecordToast(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [recordToast]);
 
   // Ads guard. Off: the entry page, ads and all. On: a mirror whose banner
   // config is empty, probed before mount. A miss (no such brand, every
@@ -782,6 +806,61 @@ export const StreamScreen = ({
   };
   // The auto-start on the best known server lives further down, after the
   // zoom-kick state it waits on (`embedSettled`, below).
+
+  // Record is offered only where it can work: a proxied source player on
+  // stage with a live recording session, on the deployment that records.
+  // Page mode, a tim channel and any fallback embed hide it.
+  const recordSession = playerPickUrl !== null ? (playerPick?.session ?? null) : null;
+  const canRecord =
+    recorderOn && playing && !timMounted && embedFailures < 2 && recordSession !== null && recordingOffFor !== recordSession;
+  // The frame says its media went back to the direct path: this mount can
+  // no longer record (the watching itself is unaffected).
+  useEffect(() => {
+    if (recordSession === null) return;
+    const onMessage = (event: MessageEvent) => {
+      const frame = embedFrameRef.current;
+      if (frame === null || event.source !== frame.contentWindow) return;
+      const data = event.data as { scoreline?: unknown } | null;
+      if (data === null || typeof data !== "object" || data.scoreline !== "recording-unavailable") return;
+      setRecordingOffFor(recordSession);
+      setRecordToast({ text: "Recording unavailable on this channel", refusal: true });
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [recordSession]);
+  // The press: the server saves the 40 seconds that ended at the moment on
+  // screen (the frame's playhead lag tells it where that is). Nothing here
+  // touches playback, fullscreen or focus - the toast is the only feedback.
+  const pressRecord = () => {
+    if (!canRecord || recordBusy || recordSession === null) return;
+    setRecordBusy(true);
+    void createClip({
+      session: recordSession,
+      playheadLag: measurePlayheadLag(embedFrameRef.current),
+      match,
+      channels: streamOptions,
+      activeStreamId,
+    })
+      .then((outcome) => setRecordToast({ text: clipToast(outcome), refusal: outcome.kind !== "saved" }))
+      .finally(() => setRecordBusy(false));
+  };
+  const pressRecordRef = useRef(pressRecord);
+  pressRecordRef.current = pressRecord;
+  // Desktop: R records while focus is in our chrome (inside the player
+  // frame their page owns the keyboard; typing never records).
+  useEffect(() => {
+    if (!canRecord) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
+      if (event.key !== "r" && event.key !== "R") return;
+      const target = event.target;
+      if (target instanceof HTMLElement && (target.isContentEditable || target.closest("input, textarea, select") !== null)) return;
+      event.preventDefault();
+      pressRecordRef.current();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [canRecord]);
 
   // Fullscreen state mirrors document.fullscreenElement so the control stays
   // in sync even when the browser exits fullscreen on its own (Esc key).
@@ -1355,6 +1434,17 @@ export const StreamScreen = ({
           <Icon name={hideAds ? "shield-fill" : "shield"} size={16} />
         </button>
       ) : null}
+      {canRecord ? (
+        <button
+          className={`toolbar-button toolbar-record${recordBusy ? " is-busy" : ""}`}
+          onClick={pressRecord}
+          aria-busy={recordBusy}
+          aria-label="Record"
+          title="Record: save the 40 seconds that ended at the moment on screen to the clip library (R)"
+        >
+          <Icon name="record" size={16} />
+        </button>
+      ) : null}
       <button
         className="toolbar-button"
         onClick={() => window.location.reload()}
@@ -1576,6 +1666,11 @@ export const StreamScreen = ({
               {quietNotice !== null ? (
                 <div className="player-embed-denied" role="status">
                   {quietNotice}
+                </div>
+              ) : null}
+              {recordToast !== null ? (
+                <div className={`player-embed-denied player-record-toast${recordToast.refusal ? " is-refusal" : ""}`} role="status">
+                  {recordToast.text}
                 </div>
               ) : null}
               {/* The second source's stage notes, per docs/tim-ad-popups.md.

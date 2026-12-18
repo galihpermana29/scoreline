@@ -55,9 +55,19 @@ type ServerDefaults = {
   timApiHosts: readonly string[];
   /** The media worker's origin - empty when not deployed/configured. */
   mediaWorkerUrl: string;
+  /** True only on the self-hosted adapter, the one deployment with the clip recorder. */
+  recorder: boolean;
 };
 
-const EMPTY_DEFAULTS: ServerDefaults = { entryHosts: [], redirectingEntryHosts: [], apiHosts: [], playerHosts: [], timApiHosts: [], mediaWorkerUrl: "" };
+const EMPTY_DEFAULTS: ServerDefaults = {
+  entryHosts: [],
+  redirectingEntryHosts: [],
+  apiHosts: [],
+  playerHosts: [],
+  timApiHosts: [],
+  mediaWorkerUrl: "",
+  recorder: false,
+};
 
 let serverDefaults: Promise<ServerDefaults> | null = null;
 
@@ -94,6 +104,9 @@ export const timApiOrigins = async (): Promise<readonly string[]> => (await load
  * unavailable and the watch screen degrades to the honest page mode.
  */
 export const mediaWorkerOrigin = async (): Promise<string> => (await loadServerDefaults()).mediaWorkerUrl;
+
+/** Whether this deployment records clips (the self-hosted adapter only). */
+export const recorderAvailable = async (): Promise<boolean> => (await loadServerDefaults()).recorder === true;
 
 /**
  * The env-seeded player hosts - the previous generation(s) the operator has

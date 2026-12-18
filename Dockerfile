@@ -44,6 +44,18 @@ COPY --from=build /app/package.json ./
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/server-dist ./server-dist
 
+# The clip recorder (server/recorder.ts) remuxes buffered MPEG-TS segments
+# into .mp4 with ffmpeg stream copy (no re-encode) and reads the result's
+# quality with ffprobe - runtime stage only, the build never needs it. The
+# Clip library is a bind-mounted host folder (docker-compose.yml) at /clips;
+# the rolling buffers live in the container's own /tmp.
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ffmpeg \
+  && rm -rf /var/lib/apt/lists/* \
+  && mkdir -p /clips \
+  && chown node:node /clips
+ENV SCORELINE_CLIP_LIBRARY=/clips
+
 USER node
 EXPOSE 5188
 

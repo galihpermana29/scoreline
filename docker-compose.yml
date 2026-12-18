@@ -16,6 +16,17 @@
 #   SCORELINE_API_HOSTS
 #   SCORELINE_PLAYER_HOSTS
 #   SCORELINE_TIM_API_HOSTS
+#   SCORELINE_CLIP_LIBRARY_HOST (optional) the HOST folder that holds the
+#                            Clip library (recorded clips, kept until deleted
+#                            by hand; it survives redeploys because it lives
+#                            outside the container). Default
+#                            /var/lib/scoreline/clips. It must be writable by
+#                            the container's user (uid 1000, "node"):
+#                              sudo mkdir -p /var/lib/scoreline/clips
+#                              sudo chown 1000:1000 /var/lib/scoreline/clips
+#   SCORELINE_CLIP_MIN_FREE_MB  (optional) Record refuses with "storage full"
+#                            when the library disk has less free space than
+#                            this (default 2048).
 #   SCORELINE_MEDIA_WORKER_URL  (optional) when unset, /api/config serves the
 #                            request's own origin - this service IS the
 #                            media worker, so player mode arms on the LAN
@@ -42,8 +53,11 @@ services:
     dns:
       - 1.1.1.1
       - 8.8.8.8
+    volumes:
+      - ${SCORELINE_CLIP_LIBRARY_HOST:-/var/lib/scoreline/clips}:/clips
     environment:
       PORT: "5188"
+      SCORELINE_CLIP_MIN_FREE_MB: ${SCORELINE_CLIP_MIN_FREE_MB:-2048}
       SCORELINE_ENTRY_HOSTS: ${SCORELINE_ENTRY_HOSTS:-}
       SCORELINE_REDIRECTING_ENTRY_HOSTS: ${SCORELINE_REDIRECTING_ENTRY_HOSTS:-}
       SCORELINE_API_HOSTS: ${SCORELINE_API_HOSTS:-}

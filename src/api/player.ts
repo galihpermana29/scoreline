@@ -72,9 +72,13 @@ export const playerProxyUrl = (
   workerOrigin: string,
   { host, lang, matchId, sportType }: PlayerSource,
   spoof: string,
+  recordingSession: string | null = null,
 ): string => {
   const mdata = btoa(`${matchId}_${sportType}`);
   const params = new URLSearchParams({ host, mdata, ilang: lang, spoof });
+  // The clip recorder's session for this mount (self-hosted only): the
+  // server tags and keeps every segment it relays for it (src/api/clips.ts).
+  if (recordingSession !== null) params.set("rec", recordingSession);
   return `${workerOrigin.replace(/\/+$/, "")}/${lang}/player.html?${params.toString()}`;
 };
 

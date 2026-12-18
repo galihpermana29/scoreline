@@ -23,6 +23,7 @@ export type IconName =
   | "player"
   | "page"
   | "stop"
+  | "record"
   | "fullscreen"
   | "fullscreen-exit"
   | "close"
@@ -133,6 +134,12 @@ const PATHS: Record<IconName, React.ReactNode> = {
     </>
   ),
   stop: <rect fill="currentColor" x="4.5" y="4.5" width="11" height="11" rx="2" />,
+  record: (
+    <>
+      <circle {...STROKE} cx="10" cy="10" r="7" />
+      <circle fill="currentColor" stroke="none" cx="10" cy="10" r="3.6" />
+    </>
+  ),
   fullscreen: <path {...STROKE} d="M3.4 7.6V3.4h4.2M16.6 7.6V3.4h-4.2M3.4 12.4v4.2h4.2M16.6 12.4v4.2h-4.2" />,
   "fullscreen-exit": <path {...STROKE} d="M7.6 3.4v4.2H3.4M12.4 3.4v4.2h4.2M7.6 16.6v-4.2H3.4M12.4 16.6v-4.2h4.2" />,
   close: <path {...STROKE} strokeWidth={2} d="m5 5 10 10M15 5 5 15" />,

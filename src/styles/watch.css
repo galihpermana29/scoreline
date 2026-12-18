@@ -930,6 +930,34 @@ body.scoreline-shell-max .watch-layer {
   pointer-events: none;
 }
 
+/* The Record press toast ("Clip saved · 40s · Home v Away", a refusal, or
+   "Recording unavailable on this channel"): the same pill, centred at the
+   top so it never covers the player's own chrome at the bottom or the
+   transient notices on the right. White - it is news, not a warning. */
+.player-record-toast {
+  left: 50%;
+  right: auto;
+  top: 16px;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--label);
+  font-weight: 600;
+}
+
+.player-record-toast.is-refusal {
+  color: var(--orange);
+}
+
+.toolbar-record.is-busy {
+  opacity: 0.55;
+}
+
+.toolbar-record svg circle:last-child {
+  color: #ff453a;
+}
+
 /* The second-source ad-tab notice shares the denied pill, but it is
    interactive (dismissible) and sits at the frame's top-left so it never
    fights the player's own chrome at the bottom. */
