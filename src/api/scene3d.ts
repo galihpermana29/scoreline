@@ -1,0 +1,89 @@
+import type { Scene3d, SceneProblem } from "../../shared/clip-scene3d";
+import type { ClipTracking } from "../../shared/clip-tracking";
+
+/**
+ * The app's half of the 3D moment API (server/selfhost.ts, documented in
+ * docs/clip-scene3d-format.md and docs/clip-tracking-format.md): a clip's
+ * 3D scene document, the tracking stretch a 3D moment draws from, and the
+ * tracking job that measures a moment.
+ */
+
+const clipUrl = (id: string, rest: string): string => `/api/clips/${encodeURIComponent(id)}/${rest}`;
+
+/** The clip's 3D scene (an empty one when none was saved). */
+export const fetchScene3d = async (id: string): Promise<Scene3d> => {
+  const response = await fetch(clipUrl(id, "scene3d"), { cache: "no-store" });
+  if (!response.ok) throw new Error(`The clip library answered ${response.status}.`);
+  return (await response.json()) as Scene3d;
+};
+
+export type Scene3dSave = { kind: "saved" } | { kind: "invalid"; problems: SceneProblem[] } | { kind: "failed"; message: string };
+
+export const saveScene3d = async (scene: Scene3d): Promise<Scene3dSave> => {
+  try {
+    const response = await fetch(clipUrl(scene.clipId, "scene3d"), {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(scene),
+      cache: "no-store",
+    });
+    if (response.ok) return { kind: "saved" };
+    if (response.status === 422) {
+      const body = (await response.json().catch(() => ({}))) as { problems?: SceneProblem[] };
+      return { kind: "invalid", problems: Array.isArray(body.problems) ? body.problems : [] };
+    }
+    return { kind: "failed", message: `The clip library answered ${response.status}.` };
+  } catch (error) {
+    return { kind: "failed", message: error instanceof Error ? error.message : String(error) };
+  }
+};
+
+/**
+ * The clip's tracking between two source times (the server adds a second
+ * either side - the same slice the render reads), or null when the clip
+ * has none yet.
+ */
+export const fetchTrackingSlice = async (id: string, from: number, to: number): Promise<ClipTracking | null> => {
+  const response = await fetch(`${clipUrl(id, "tracking")}?from=${from}&to=${to}`, { cache: "no-store" });
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(`The clip library answered ${response.status}.`);
+  return (await response.json()) as ClipTracking;
+};
+
+export type TrackRange = { from: number; to: number };
+
+export type TrackStatus =
+  | { state: "idle" }
+  | { state: "running"; progress: number; stage: string; startedAt: string; range: TrackRange | null }
+  | { state: "done"; trackedAt: string; seconds: number | null; stale: boolean; ranges: TrackRange[] | null }
+  | { state: "failed"; message: string; finishedAt: string };
+
+export const fetchTrackStatus = async (id: string): Promise<TrackStatus> => {
+  const response = await fetch(clipUrl(id, "track"), { cache: "no-store" });
+  if (!response.ok) throw new Error(`The clip library answered ${response.status}.`);
+  return (await response.json()) as TrackStatus;
+};
+
+/** Starts tracking one 3D moment (the server adds a second each side); answers the job's status or why it could not start. */
+export const startTrack = async (id: string, range: TrackRange): Promise<{ ok: true; status: TrackStatus } | { ok: false; message: string }> => {
+  const response = await fetch(clipUrl(id, "track"), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(range),
+    cache: "no-store",
+  });
+  const body = (await response.json().catch(() => ({}))) as TrackStatus & { message?: string };
+  if (response.status === 202) return { ok: true, status: body };
+  return { ok: false, message: body.message ?? `The clip library answered ${response.status}.` };
+};
+
+/** Whether a tracking covers the whole of [from, to]. */
+export const tracksCover = (ranges: TrackRange[] | null, from: number, to: number): boolean => {
+  if (ranges === null) return true;
+  let reached = from;
+  for (const range of [...ranges].sort((a, b) => a.from - b.from)) {
+    if (range.from > reached + 0.05) break;
+    reached = Math.max(reached, range.to);
+  }
+  return reached >= to - 0.05;
+};

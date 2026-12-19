@@ -10,6 +10,10 @@ import { momentAtOutput, momentAtSource, outputAtSource, type Moment, type Timel
  *   pauses the video on its frame for the hold, a slow stretch lowers the
  *   playback rate, and the output time is derived from the video's own
  *   currentTime inside each piece so drawings stay locked to the picture.
+ *   A 3D moment runs on the wall clock like a hold: its beats set the
+ *   scene's clock, and the video only follows that clock (paused while the
+ *   scene is held, at the beat's rate while it plays, re-seeked on drift)
+ *   so the 3D picture's inset shows the matching footage.
  *
  * Imperative on purpose: the stage's animation frame reads `moment()`
  * every frame without React renders; the UI subscribes at a lower rate.
@@ -195,6 +199,16 @@ export class EditorClock {
       }
       return;
     }
+    if (piece.kind === "3d") {
+      if (this.holdStart === null) this.holdStart = now - (this.output - piece.outFrom) * 1000;
+      this.output = Math.min(piece.outTo, piece.outFrom + (now - this.holdStart) / 1000);
+      if (this.output >= piece.outTo - EPSILON) {
+        this.output = piece.outTo;
+        this.holdStart = null;
+      }
+      this.follow(video, momentAtOutput(this.timeline, this.output));
+      return;
+    }
     this.holdStart = null;
     if (video.playbackRate !== piece.rate) video.playbackRate = piece.rate;
     if (video.paused && !video.seeking) {
@@ -206,9 +220,24 @@ export class EditorClock {
       this.output = piece.outTo;
       // The next piece may be a hold or the end: stop the picture on this frame.
       const next = this.pieceAt(this.output);
-      if (next === null || next.kind === "hold") video.pause();
+      if (next === null || next.kind !== "play") video.pause();
       return;
     }
     this.output = piece.outFrom + (source - piece.srcFrom) / piece.rate;
+  }
+
+  /** Inside a 3D moment: keeps the video on the scene's clock. */
+  private follow(video: HTMLVideoElement, moment: Moment): void {
+    const at = moment.three?.at;
+    if (at === undefined) return;
+    const still = at.frozen;
+    if (still) {
+      if (!video.paused) video.pause();
+      if (!video.seeking && Math.abs(video.currentTime - moment.source) > 0.02) video.currentTime = moment.source;
+      return;
+    }
+    if (video.playbackRate !== at.rate) video.playbackRate = at.rate;
+    if (!video.seeking && Math.abs(video.currentTime - moment.source) > 0.15) video.currentTime = moment.source;
+    if (video.paused && !video.seeking) void video.play().catch(() => this.pause());
   }
 }

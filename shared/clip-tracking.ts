@@ -124,6 +124,13 @@ export type ClipTracking = {
     /** The clip-edit calibrations used, with the analysis frame each was anchored at. */
     calibrations: { at: number; frame: number; located: boolean }[];
   };
+  /**
+   * The stretches of the clip that were tracked (source seconds), when not the whole clip: a 3D
+   * moment's "Track" measures only that moment plus a second each side and merges it in. Frames,
+   * tracks and the ball exist only inside these; look a frame up by its `i`, not its position.
+   * Absent: the whole clip was tracked.
+   */
+  ranges?: { from: number; to: number }[];
   /** Source times where the picture cuts to another shot. */
   cuts: number[];
   shots: Shot[];
@@ -132,4 +139,24 @@ export type ClipTracking = {
   teams: { "team-a": string | null; "team-b": string | null };
   tracks: Track[];
   ball: { samples: BallSample[]; note: string };
+};
+
+/**
+ * The part of a tracking a stretch of the clip needs: its frames, the
+ * samples of every track inside it and the ball there, `margin` seconds
+ * either side. Shots, teams and the rest are kept whole.
+ */
+export const sliceTracking = (tracking: ClipTracking, from: number, to: number, margin = 1): ClipTracking => {
+  const first = Math.floor((from - margin) * tracking.analysis.fps);
+  const last = Math.ceil((to + margin) * tracking.analysis.fps);
+  const inside = (f: number) => f >= first && f <= last;
+  return {
+    ...tracking,
+    frames: tracking.frames.filter((frame) => inside(frame.i)),
+    tracks: tracking.tracks
+      .filter((track) => track.lastFrame >= first && track.firstFrame <= last)
+      .map((track) => ({ ...track, samples: track.samples.filter((sample) => inside(sample.f)) }))
+      .filter((track) => track.samples.length > 0),
+    ball: { ...tracking.ball, samples: tracking.ball.samples.filter((sample) => inside(sample.f)) },
+  };
 };

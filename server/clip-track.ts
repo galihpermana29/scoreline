@@ -4,20 +4,33 @@
  * server/tracking/pipeline.ts. Run from the self-hosted server
  * (`POST/GET /api/clips/<id>/track`) or the CLI (`npm run clip:track`).
  *
+ * A run can cover the whole clip or one stretch (a 3D moment plus a second
+ * each side, ticket scl-99s.2): a stretch is merged into the clip's
+ * existing tracking (server/tracking/merge.ts), replacing what was measured
+ * there before and keeping the rest.
+ *
  * One tracking at a time across the whole library: it keeps every CPU core
  * (or the Apple Neural Engine) busy for minutes, and two at once would
  * only both be slower. The job state lives in memory; the finished
  * document on disk (written as a hidden part file, renamed when done).
  */
 
-import { rename, stat, unlink, writeFile } from "node:fs/promises";
+import { readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ClipEdit } from "../shared/clip-edit.js";
+import type { ClipTracking } from "../shared/clip-tracking.js";
+import { mergeTracking } from "./tracking/merge.js";
 import { trackClip } from "./tracking/pipeline.js";
+
+/** A stretch of source seconds to track; the whole clip when absent. */
+export type TrackRange = { from: number; to: number };
+
+/** Seconds tracked beyond each side of a 3D moment. */
+export const MOMENT_MARGIN = 1;
 
 export type TrackStatus =
   | { state: "idle" }
-  | { state: "running"; progress: number; stage: string; startedAt: string }
+  | { state: "running"; progress: number; stage: string; startedAt: string; range: TrackRange | null }
   | {
       state: "done";
       trackedAt: string;
@@ -27,6 +40,8 @@ export type TrackStatus =
       framesPerSecond: number | null;
       /** The clip edit changed after the tracking: its calibrations may differ. */
       stale: boolean;
+      /** The stretches tracked (source seconds); null = the whole clip. */
+      ranges: TrackRange[] | null;
     }
   | { state: "failed"; message: string; finishedAt: string };
 
@@ -56,13 +71,15 @@ export const runTracking = async (
     isCancelled?: () => boolean;
     log?: (line: string) => void;
     limitSeconds?: number;
+    /** Track this stretch only and merge it into the clip's tracking. */
+    range?: TrackRange;
   } = {},
 ): Promise<{ seconds: number; framesPerSecond: number; frames: number; tracks: number; ballFrames: number; cuts: number[] }> => {
   const found = await library.readEdit(id);
   if (found === null) throw new Error("No such clip.");
   const part = join(config.libraryDir, `.${id}.tracking.${process.pid}.part`);
   try {
-    const tracking = await trackClip({
+    const measured = await trackClip({
       ffmpeg: config.ffmpeg,
       ffprobe: config.ffprobe,
       modelsDir: config.modelsDir,
@@ -71,15 +88,23 @@ export const runTracking = async (
       edit: found.saved ? found.edit : null,
       ...hooks,
     });
+    let tracking = measured;
+    if (hooks.range !== undefined) {
+      const old = await readFile(library.trackingPath(id), "utf8").then(
+        (text) => JSON.parse(text) as ClipTracking,
+        () => null,
+      );
+      tracking = mergeTracking(old, measured);
+    }
     await writeFile(part, JSON.stringify(tracking));
     await rename(part, library.trackingPath(id));
     return {
-      seconds: tracking.analysis.seconds,
-      framesPerSecond: tracking.analysis.framesPerSecond,
-      frames: tracking.analysis.frames,
-      tracks: tracking.tracks.length,
-      ballFrames: tracking.ball.samples.filter((sample) => sample.source === "detected").length,
-      cuts: tracking.cuts,
+      seconds: measured.analysis.seconds,
+      framesPerSecond: measured.analysis.framesPerSecond,
+      frames: measured.analysis.frames,
+      tracks: measured.tracks.length,
+      ballFrames: measured.ball.samples.filter((sample) => sample.source === "detected").length,
+      cuts: measured.cuts,
     };
   } catch (error) {
     await unlink(part).catch(() => undefined);
@@ -104,6 +129,10 @@ export const createTrackingJobs = (config: TrackerConfig, library: TrackLibrary)
     if (file !== null && file.isFile()) {
       const edit = await stat(library.editPath(id)).catch(() => null);
       const last = finished.get(id);
+      const ranges = await readFile(library.trackingPath(id), "utf8").then(
+        (text) => (JSON.parse(text) as ClipTracking).ranges ?? null,
+        () => null,
+      );
       return {
         state: "done",
         trackedAt: file.mtime.toISOString(),
@@ -111,26 +140,28 @@ export const createTrackingJobs = (config: TrackerConfig, library: TrackLibrary)
         seconds: last?.seconds ?? null,
         framesPerSecond: last?.framesPerSecond ?? null,
         stale: edit !== null && edit.mtimeMs > file.mtimeMs,
+        ranges,
       };
     }
     return { state: "idle" };
   };
 
-  const start = async (id: string): Promise<TrackStart> => {
+  const start = async (id: string, range?: TrackRange): Promise<TrackStart> => {
     const busy = running();
     if (busy !== null) return { kind: "busy", status: busy[1].status, clipId: busy[0] };
     if ((await library.readEdit(id)) === null) return { kind: "no-clip" };
     const raced = running();
     if (raced !== null) return { kind: "busy", status: raced[1].status, clipId: raced[0] };
-    const job: Job = { status: { state: "running", progress: 0, stage: "starting", startedAt: new Date().toISOString() }, cancelled: false };
+    const job: Job = { status: { state: "running", progress: 0, stage: "starting", startedAt: new Date().toISOString(), range: range ?? null }, cancelled: false };
     jobs.set(id, job);
     const startedAt = (job.status as { startedAt: string }).startedAt;
     void runTracking(config, library, id, {
       onProgress: (progress, stage) => {
-        if (job.status.state === "running") job.status = { state: "running", progress: Math.round(progress * 1000) / 1000, stage, startedAt };
+        if (job.status.state === "running") job.status = { state: "running", progress: Math.round(progress * 1000) / 1000, stage, startedAt, range: range ?? null };
       },
       isCancelled: () => job.cancelled,
       log: (line) => console.log(`${new Date().toISOString()} track ${id}: ${line}`),
+      ...(range !== undefined ? { range } : {}),
     }).then(
       (result) => {
         finished.set(id, { seconds: result.seconds, framesPerSecond: result.framesPerSecond });

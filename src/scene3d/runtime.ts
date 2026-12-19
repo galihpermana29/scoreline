@@ -1,0 +1,81 @@
+import type { ClipEdit } from "../../shared/clip-edit";
+import { sceneFor, type Scene3d } from "../../shared/clip-scene3d";
+import { prepareMoment, sceneStateAt, type Prepared, type SceneState } from "../../shared/clip-scene3d-state";
+import type { ClipTracking } from "../../shared/clip-tracking";
+import type { Moment } from "../../shared/clip-timeline";
+
+/**
+ * The 3D moments of one clip, ready to draw (ticket scl-99s.2): holds the
+ * clip edit, the 3D scene and each moment's tracking slice, prepares each
+ * moment once (shared/clip-scene3d-state.ts `prepareMoment`) and answers the
+ * scene state for any timeline Moment inside a 3D moment. The editor
+ * preview, the debug viewer and the render page all draw through this, so
+ * they cannot disagree.
+ */
+
+export type ClipLook = { width: number; height: number; fps: number; insetLabel: string };
+
+/** The key a moment's tracking slice is stored under. */
+export const sliceKey = (from: number, to: number): string => `${from.toFixed(3)}-${to.toFixed(3)}`;
+
+export class Moments3d {
+  private edit: Pick<ClipEdit, "camera" | "pitch" | "pitches"> | null = null;
+  private scene: Scene3d | null = null;
+  private readonly slices = new Map<string, ClipTracking | null>();
+  private readonly prepared = new Map<string, { key: string; prepared: Prepared }>();
+  private look: ClipLook;
+
+  constructor(look: ClipLook) {
+    this.look = look;
+  }
+
+  setLook(look: ClipLook): void {
+    this.look = look;
+    this.prepared.clear();
+  }
+
+  setDocs(edit: Pick<ClipEdit, "camera" | "pitch" | "pitches">, scene: Scene3d | null): void {
+    if (edit === this.edit && scene === this.scene) return;
+    this.edit = edit;
+    this.scene = scene;
+  }
+
+  /** The tracking slice of a moment (null: never tracked). */
+  setTracking(from: number, to: number, tracking: ClipTracking | null): void {
+    this.slices.set(sliceKey(from, to), tracking);
+    this.prepared.delete(sliceKey(from, to));
+  }
+
+  hasTracking(from: number, to: number): boolean {
+    return this.slices.has(sliceKey(from, to));
+  }
+
+  private preparedFor(from: number, to: number): Prepared | null {
+    if (this.edit === null) return null;
+    const key = sliceKey(from, to);
+    const entry = sceneFor(this.scene, { from, to });
+    // Re-prepared whenever anything it reads changed.
+    const version = JSON.stringify([entry ?? null, this.edit.camera, this.edit.pitch ?? null, this.edit.pitches ?? null, this.slices.has(key)]);
+    const cached = this.prepared.get(key);
+    if (cached !== undefined && cached.key === version) return cached.prepared;
+    const prepared = prepareMoment({
+      range: { from, to },
+      entry,
+      tracking: this.slices.get(key) ?? null,
+      edit: this.edit,
+      aspect: this.look.width / this.look.height,
+      fps: this.look.fps,
+      insetLabel: this.look.insetLabel,
+    });
+    this.prepared.set(key, { key: version, prepared });
+    return prepared;
+  }
+
+  /** The scene state at a timeline moment, or null outside 3D moments. */
+  stateAt(moment: Moment): SceneState | null {
+    const three = moment.three;
+    if (three === undefined) return null;
+    const prepared = this.preparedFor(three.from, three.to);
+    return prepared === null ? null : sceneStateAt(prepared, three.at);
+  }
+}

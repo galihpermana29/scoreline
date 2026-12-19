@@ -1,0 +1,612 @@
+import * as THREE from "three";
+import { LineMaterial } from "three/examples/jsm/lines/LineMaterial.js";
+import { LineSegments2 } from "three/examples/jsm/lines/LineSegments2.js";
+import { LineSegmentsGeometry } from "three/examples/jsm/lines/LineSegmentsGeometry.js";
+import { HALF_LENGTH, HALF_WIDTH, pitchToWorld, projectPoint, type CameraPose, type Vec3 } from "../../shared/clip-camera3d";
+import { pitchMarkings, PITCH_LENGTH, PITCH_WIDTH, type Vec2 } from "../../shared/clip-pitch";
+import { CLIP_FONT_FAMILY, CLIP_FONT_FILE } from "../../shared/clip-scene";
+import { insetRect, STYLE, type Figure, type SceneState } from "../../shared/clip-scene3d-state";
+
+/**
+ * The 3D view of a 3D moment (ticket scl-99s.2): draws one SceneState
+ * (shared/clip-scene3d-state.ts) into a canvas. three.js renders the pitch
+ * - the dark stripes, the painted markings as constant-width lines, the
+ * goals with their nets - through the state's camera; a 2D layer on top
+ * draws, through the SAME camera projection, everything that must stay
+ * crisp at any distance: shadows, rings, the ball and its trail,
+ * measurements, the stick figures and their labels, callout chips, and the
+ * flat overlay (header, headline metric, timeline, event log, the inset's
+ * frame). Nothing here reads a clock: the same state always draws the same
+ * picture, which is what lets the server render step through it frame by
+ * frame and the editor preview play it live.
+ */
+
+const GOAL_WIDTH = 7.32;
+const GOAL_HEIGHT = 2.44;
+const GOAL_DEPTH = 2;
+
+let fontReady: Promise<void> | null = null;
+
+/** Loads the clip font (Barlow SemiBold) once; the overlay waits for it so its text never falls back. */
+export const ensureSceneFont = (): Promise<void> => {
+  fontReady ??= (async () => {
+    if (typeof FontFace === "undefined") return;
+    const face = new FontFace(CLIP_FONT_FAMILY, `url(${CLIP_FONT_FILE})`, { weight: "600" });
+    await face.load();
+    document.fonts.add(face);
+  })().catch(() => undefined);
+  return fontReady;
+};
+
+const lineSegments = (lines: Vec3[][]): number[] => {
+  const out: number[] = [];
+  for (const line of lines) for (let index = 1; index < line.length; index += 1) out.push(...line[index - 1]!, ...line[index]!);
+  return out;
+};
+
+export class Scene3dView {
+  readonly canvas: HTMLCanvasElement;
+  private readonly gl: THREE.WebGLRenderer;
+  private readonly scene = new THREE.Scene();
+  private readonly camera = new THREE.PerspectiveCamera(30, 16 / 9, 0.3, 3000);
+  private readonly materials: LineMaterial[] = [];
+  private width: number;
+  private height: number;
+
+  constructor(width: number, height: number, canvas?: HTMLCanvasElement) {
+    this.width = width;
+    this.height = height;
+    this.canvas = canvas ?? document.createElement("canvas");
+    this.canvas.width = width;
+    this.canvas.height = height;
+    const glCanvas = document.createElement("canvas");
+    this.gl = new THREE.WebGLRenderer({ canvas: glCanvas, antialias: true, preserveDrawingBuffer: true, alpha: false, powerPreference: "high-performance" });
+    this.gl.setPixelRatio(1);
+    this.gl.setSize(width, height, false);
+    this.gl.outputColorSpace = THREE.SRGBColorSpace;
+    this.scene.background = new THREE.Color(STYLE.background);
+    this.buildPitch();
+  }
+
+  resize(width: number, height: number): void {
+    if (width === this.width && height === this.height) return;
+    this.width = width;
+    this.height = height;
+    this.canvas.width = width;
+    this.canvas.height = height;
+    this.gl.setSize(width, height, false);
+    for (const material of this.materials) material.resolution.set(width, height);
+  }
+
+  dispose(): void {
+    this.gl.dispose();
+    this.scene.traverse((object) => {
+      const mesh = object as THREE.Mesh;
+      mesh.geometry?.dispose();
+      const material = mesh.material as THREE.Material | THREE.Material[] | undefined;
+      if (Array.isArray(material)) material.forEach((item) => item.dispose());
+      else material?.dispose();
+    });
+  }
+
+  private lines(segments: number[], colour: string, width: number, opacity = 1): void {
+    const geometry = new LineSegmentsGeometry();
+    geometry.setPositions(segments);
+    const material = new LineMaterial({ color: new THREE.Color(colour).getHex(), linewidth: width, transparent: opacity < 1, opacity, worldUnits: false });
+    material.resolution.set(this.width, this.height);
+    this.materials.push(material);
+    const mesh = new LineSegments2(geometry, material);
+    mesh.computeLineDistances();
+    this.scene.add(mesh);
+  }
+
+  private buildPitch(): void {
+    // The ground round the pitch, then the pitch in mowing stripes, a hair above it.
+    const ground = new THREE.Mesh(new THREE.PlaneGeometry(PITCH_LENGTH + 120, PITCH_WIDTH + 90), new THREE.MeshBasicMaterial({ color: STYLE.background }));
+    ground.rotation.x = -Math.PI / 2;
+    ground.position.y = -0.02;
+    this.scene.add(ground);
+    const stripes = 14;
+    const stripe = PITCH_LENGTH / stripes;
+    for (let index = 0; index < stripes; index += 1) {
+      const mesh = new THREE.Mesh(
+        new THREE.PlaneGeometry(stripe, PITCH_WIDTH + 6),
+        new THREE.MeshBasicMaterial({ color: index % 2 === 0 ? STYLE.pitch : STYLE.stripe }),
+      );
+      mesh.rotation.x = -Math.PI / 2;
+      mesh.position.set(-HALF_LENGTH + stripe * (index + 0.5), -0.01, 0);
+      this.scene.add(mesh);
+    }
+    const end = new THREE.MeshBasicMaterial({ color: STYLE.pitch });
+    for (const side of [-1, 1]) {
+      const mesh = new THREE.Mesh(new THREE.PlaneGeometry(4, PITCH_WIDTH + 6), end);
+      mesh.rotation.x = -Math.PI / 2;
+      mesh.position.set(side * (HALF_LENGTH + 2), -0.01, 0);
+      this.scene.add(mesh);
+    }
+
+    const markings = pitchMarkings().map((line) => {
+      // Straight lines get intermediate points so near-camera clipping stays clean.
+      const dense: Vec2[] = [];
+      line.forEach((point, index) => {
+        const next = line[index + 1];
+        dense.push(point);
+        if (next === undefined || line.length > 6) return;
+        const steps = Math.ceil(Math.hypot(next[0] - point[0], next[1] - point[1]) / 4);
+        for (let step = 1; step < steps; step += 1) dense.push([point[0] + ((next[0] - point[0]) * step) / steps, point[1] + ((next[1] - point[1]) * step) / steps]);
+      });
+      return dense.map((point) => pitchToWorld(point, 0.005));
+    });
+    this.lines(lineSegments(markings), STYLE.line, 1.6, 0.92);
+    // Penalty spots and the centre spot as tiny crosses.
+    const spots: Vec3[][] = [];
+    for (const x of [11, PITCH_LENGTH / 2, PITCH_LENGTH - 11]) {
+      spots.push([pitchToWorld([x - 0.2, HALF_WIDTH], 0.005), pitchToWorld([x + 0.2, HALF_WIDTH], 0.005)]);
+      spots.push([pitchToWorld([x, HALF_WIDTH - 0.2], 0.005), pitchToWorld([x, HALF_WIDTH + 0.2], 0.005)]);
+    }
+    this.lines(lineSegments(spots), STYLE.line, 2, 0.9);
+
+    // Goals: posts and bar bright, the net a faint mesh behind.
+    for (const side of [0, 1]) {
+      const x = side === 0 ? 0 : PITCH_LENGTH;
+      const back = side === 0 ? -GOAL_DEPTH : PITCH_LENGTH + GOAL_DEPTH;
+      const left = HALF_WIDTH - GOAL_WIDTH / 2;
+      const right = HALF_WIDTH + GOAL_WIDTH / 2;
+      const frame: Vec3[][] = [[pitchToWorld([x, left], 0), pitchToWorld([x, left], GOAL_HEIGHT), pitchToWorld([x, right], GOAL_HEIGHT), pitchToWorld([x, right], 0)]];
+      this.lines(lineSegments(frame), "#ffffff", 3, 1);
+      const net: Vec3[][] = [];
+      for (let k = 0; k <= 8; k += 1) {
+        const y = left + (GOAL_WIDTH * k) / 8;
+        net.push([pitchToWorld([x, y], GOAL_HEIGHT), pitchToWorld([back, y], GOAL_HEIGHT * 0.8), pitchToWorld([back, y], 0)]);
+      }
+      for (let k = 1; k <= 4; k += 1) {
+        const h = (GOAL_HEIGHT * 0.8 * k) / 4;
+        net.push([pitchToWorld([back, left], h), pitchToWorld([back, right], h)]);
+      }
+      for (const y of [left, right]) net.push([pitchToWorld([x, y], GOAL_HEIGHT), pitchToWorld([back, y], GOAL_HEIGHT * 0.8), pitchToWorld([back, y], 0), pitchToWorld([x, y], 0)]);
+      for (let k = 1; k <= 3; k += 1) {
+        const d = (GOAL_DEPTH * k) / 4;
+        const bx = side === 0 ? -d : PITCH_LENGTH + d;
+        const h = GOAL_HEIGHT - (GOAL_HEIGHT * 0.2 * k) / 4;
+        net.push([pitchToWorld([bx, left], h), pitchToWorld([bx, right], h)]);
+      }
+      this.lines(lineSegments(net), "#c8d3dc", 1, 0.35);
+    }
+  }
+
+  private place(pose: CameraPose): void {
+    const camera = this.camera;
+    camera.fov = pose.fov;
+    camera.aspect = this.width / this.height;
+    camera.position.set(...pose.position);
+    camera.quaternion.set(...pose.quaternion);
+    camera.updateProjectionMatrix();
+    // The optical centre off the middle (a fitted broadcast camera): shift the projection.
+    const [ox, oy] = pose.offset ?? [0, 0];
+    camera.projectionMatrix.elements[8] = (-2 * ox) / camera.aspect;
+    camera.projectionMatrix.elements[9] = 2 * oy;
+    camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+    camera.updateMatrixWorld(true);
+  }
+
+  /**
+   * Draws a state. `inset`: the footage for the inset (the editor's video);
+   * null leaves the inset black for the server render to paste the frame in.
+   */
+  render(state: SceneState, inset: CanvasImageSource | null = null): void {
+    this.place(state.pose);
+    this.gl.render(this.scene, this.camera);
+    const ctx = this.canvas.getContext("2d");
+    if (ctx === null) return;
+    ctx.save();
+    ctx.globalAlpha = 1;
+    ctx.drawImage(this.gl.domElement, 0, 0, this.width, this.height);
+    const draw = new Overlay(ctx, this.width, this.height, state.pose);
+    draw.vignette();
+    draw.world(state);
+    ctx.globalAlpha = state.hud;
+    if (state.hud > 0.001) draw.hud(state, inset);
+    ctx.restore();
+  }
+}
+
+type Px = [number, number];
+
+/** The 2D layer: the world's crisp parts through the camera, then the flat overlay. */
+class Overlay {
+  private readonly k: number;
+  private readonly aspect: number;
+  constructor(
+    private readonly ctx: CanvasRenderingContext2D,
+    private readonly width: number,
+    private readonly height: number,
+    private readonly pose: CameraPose,
+  ) {
+    this.k = height / 720;
+    this.aspect = width / height;
+  }
+
+  private px(point: Vec3): Px | null {
+    const at = projectPoint(this.pose, this.aspect, point);
+    return at === null ? null : [at[0] * this.width, at[1] * this.height];
+  }
+
+  private font(size: number): string {
+    return `600 ${Math.round(size * this.k * 10) / 10}px ${CLIP_FONT_FAMILY}, sans-serif`;
+  }
+
+  private spaced(text: string, x: number, y: number, size: number, spacing: number, align: "left" | "right" = "left"): void {
+    const ctx = this.ctx;
+    ctx.font = this.font(size);
+    const letter = spacing * this.k;
+    const widths = [...text].map((char) => ctx.measureText(char).width + letter);
+    const total = widths.reduce((sum, value) => sum + value, 0) - letter;
+    let at = align === "left" ? x : x - total;
+    [...text].forEach((char, index) => {
+      ctx.fillText(char, at, y);
+      at += widths[index]!;
+    });
+  }
+
+  private polyline(points: Vec3[]): Px[][] {
+    const runs: Px[][] = [];
+    let run: Px[] = [];
+    for (const point of points) {
+      const p = this.px(point);
+      if (p === null) {
+        if (run.length > 1) runs.push(run);
+        run = [];
+        continue;
+      }
+      run.push(p);
+    }
+    if (run.length > 1) runs.push(run);
+    return runs;
+  }
+
+  private stroke(points: Vec3[], colour: string, width: number, dash: number[] = []): void {
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.strokeStyle = colour;
+    ctx.lineWidth = width * this.k;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.setLineDash(dash.map((value) => value * this.k));
+    for (const run of this.polyline(points)) {
+      ctx.beginPath();
+      run.forEach(([x, y], index) => (index === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  private groundCircle(centre: Vec3, radius: number, segments = 48): Vec3[] {
+    const out: Vec3[] = [];
+    for (let index = 0; index <= segments; index += 1) {
+      const a = (index / segments) * Math.PI * 2;
+      out.push([centre[0] + Math.cos(a) * radius, centre[1], centre[2] + Math.sin(a) * radius]);
+    }
+    return out;
+  }
+
+  vignette(): void {
+    const ctx = this.ctx;
+    const gradient = ctx.createRadialGradient(this.width * 0.55, this.height * 0.45, this.height * 0.3, this.width * 0.5, this.height * 0.5, this.width * 0.75);
+    gradient.addColorStop(0, "rgba(6, 12, 20, 0)");
+    gradient.addColorStop(1, "rgba(6, 12, 20, 0.55)");
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, this.width, this.height);
+  }
+
+  /** How tall a person standing at `foot` is in pixels: the scale of everything drawn at them. */
+  private personPx(foot: Vec3): number {
+    const a = this.px(foot);
+    const b = this.px([foot[0], foot[1] + 1.8, foot[2]]);
+    return a === null || b === null ? 0 : Math.abs(a[1] - b[1]);
+  }
+
+  world(state: SceneState): void {
+    const ctx = this.ctx;
+    const depth = (point: Vec3) => Math.hypot(point[0] - state.pose.position[0], point[1] - state.pose.position[1], point[2] - state.pose.position[2]);
+    const figures = [...state.figures].filter((figure) => this.px(figure.foot) !== null).sort((a, b) => depth(b.foot) - depth(a.foot));
+
+    // Shadows under everyone first.
+    for (const figure of figures) {
+      const runs = this.polyline(this.groundCircle([figure.foot[0], 0.01, figure.foot[2]], 0.55, 24));
+      ctx.fillStyle = "rgba(2, 6, 12, 0.5)";
+      for (const run of runs) {
+        ctx.beginPath();
+        run.forEach(([x, y], index) => (index === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
+        ctx.fill();
+      }
+    }
+    for (const ring of state.rings) {
+      const circle = this.groundCircle(ring.centre, ring.radius);
+      const runs = this.polyline(circle);
+      ctx.save();
+      ctx.fillStyle = `${ring.colour}1f`;
+      for (const run of runs) {
+        ctx.beginPath();
+        run.forEach(([x, y], index) => (index === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
+        ctx.fill();
+      }
+      ctx.restore();
+      this.stroke(circle, ring.colour, 2.2);
+    }
+    for (const measure of state.measures) {
+      if (measure.points.length > 1) this.stroke(measure.points, measure.colour, 2, measure.dashed ? [7, 6] : []);
+      if (measure.dot && measure.points.length > 0) {
+        const end = this.px(measure.points[measure.points.length - 1]!);
+        if (end !== null) {
+          ctx.fillStyle = measure.colour;
+          ctx.beginPath();
+          ctx.arc(end[0], end[1], 3.5 * this.k, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+    for (const trail of state.trails) this.stroke(trail.points, trail.dashed ? "rgba(240, 246, 250, 0.9)" : STYLE.focus, 2, trail.dashed ? [6, 5] : []);
+
+    for (const figure of figures) this.figure(figure);
+
+    if (state.ball !== null) {
+      const at = this.px(state.ball);
+      if (at !== null) {
+        const r = Math.max(3.5 * this.k, this.personPx([state.ball[0], 0, state.ball[2]]) * 0.065);
+        ctx.fillStyle = "#ffffff";
+        ctx.strokeStyle = "rgba(10, 20, 31, 0.6)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.arc(at[0], at[1], r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+
+    for (const measure of state.measures) if (measure.label !== null && measure.labelAt !== null) this.measureLabel(measure.labelAt, measure.label, measure.colour);
+    for (const callout of state.callouts) this.callout(callout);
+  }
+
+  private figure(figure: Figure): void {
+    const ctx = this.ctx;
+    const height = this.personPx(figure.foot);
+    if (height < 2) return;
+    const joints = figure.joints.map((joint) => this.px(joint));
+    const width = Math.max(1.3, height * 0.05);
+    ctx.save();
+    ctx.strokeStyle = figure.colour;
+    ctx.fillStyle = figure.colour;
+    ctx.lineWidth = width;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    const seg = (a: number, b: number) => {
+      const pa = joints[a];
+      const pb = joints[b];
+      if (pa === null || pb === null || pa === undefined || pb === undefined) return;
+      ctx.beginPath();
+      ctx.moveTo(pa[0], pa[1]);
+      ctx.lineTo(pb[0], pb[1]);
+      ctx.stroke();
+    };
+    const mid = (a: number, b: number): Px | null => {
+      const pa = joints[a];
+      const pb = joints[b];
+      return pa === null || pb === null || pa === undefined || pb === undefined ? null : [(pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2];
+    };
+    // Legs, arms, the torso as a spine plus shoulder and hip bars.
+    for (const [a, b] of [[11, 13], [13, 15], [12, 14], [14, 16], [5, 7], [7, 9], [6, 8], [8, 10], [5, 6], [11, 12]] as const) seg(a, b);
+    const neck = mid(5, 6);
+    const pelvis = mid(11, 12);
+    if (neck !== null && pelvis !== null) {
+      ctx.beginPath();
+      ctx.moveTo(neck[0], neck[1]);
+      ctx.lineTo(pelvis[0], pelvis[1]);
+      ctx.stroke();
+    }
+    const head = this.px([figure.head[0], figure.head[1] + 0.06, figure.head[2]]);
+    if (head !== null) {
+      if (neck !== null) {
+        ctx.beginPath();
+        ctx.moveTo(neck[0], neck[1]);
+        ctx.lineTo(head[0], head[1]);
+        ctx.stroke();
+      }
+      ctx.beginPath();
+      ctx.arc(head[0], head[1], Math.max(2.2, height * 0.075), 0, Math.PI * 2);
+      ctx.fill();
+      if (figure.label !== null) {
+        ctx.font = this.font(Math.min(15, Math.max(9, (height / this.k) * 0.15)));
+        ctx.textBaseline = "middle";
+        ctx.fillText(figure.label, head[0] + Math.max(5, height * 0.12), head[1] - height * 0.06);
+      }
+    }
+    ctx.restore();
+  }
+
+  private measureLabel(at: Vec3, label: string, colour: string): void {
+    const ctx = this.ctx;
+    const p = this.px(at);
+    if (p === null) return;
+    ctx.save();
+    ctx.font = this.font(15);
+    const w = ctx.measureText(label).width + 14 * this.k;
+    const h = 24 * this.k;
+    const x = p[0] + 8 * this.k;
+    const y = p[1] - h - 8 * this.k;
+    ctx.fillStyle = "rgba(8, 18, 28, 0.92)";
+    ctx.fillRect(x, y, w, h);
+    ctx.strokeStyle = colour === STYLE.red ? STYLE.red : "#e8eef3";
+    ctx.lineWidth = 1.2;
+    ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+    ctx.fillStyle = "#ffffff";
+    ctx.textBaseline = "middle";
+    ctx.fillText(label, x + 7 * this.k, y + h / 2 + 0.5);
+    ctx.restore();
+  }
+
+  private callout(callout: SceneState["callouts"][number]): void {
+    const ctx = this.ctx;
+    const anchor = this.px(callout.anchor);
+    if (anchor === null) return;
+    const k = this.k;
+    const colour = callout.tone === "mistake" ? STYLE.red : STYLE.green;
+    ctx.save();
+    ctx.textBaseline = "middle";
+    const h = 24 * k;
+    const box = callout.number !== null ? 20 * k : 0;
+    ctx.font = this.font(15);
+    const nameW = ctx.measureText(callout.name).width;
+    ctx.font = this.font(9.5);
+    const action = callout.action?.toUpperCase() ?? "";
+    const actionW = action === "" ? 0 : [...action].reduce((sum, char) => sum + ctx.measureText(char).width + 1.2 * k, 0);
+    const w = (box > 0 ? box + 6 * k : 4 * k) + nameW + (actionW > 0 ? 10 * k + actionW : 0) + 10 * k;
+    const x = Math.min(this.width - w - 8 * k, anchor[0] - w * 0.35);
+    const y = anchor[1] - h - 34 * k;
+    // The leader from the chip to the player.
+    ctx.strokeStyle = colour;
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(x + w * 0.55, y + h);
+    ctx.lineTo(anchor[0], anchor[1]);
+    ctx.stroke();
+    ctx.fillStyle = "rgba(8, 20, 30, 0.9)";
+    ctx.fillRect(x, y, w, h);
+    ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+    let at = x + 3 * k;
+    if (box > 0) {
+      ctx.fillStyle = colour;
+      ctx.fillRect(at, y + 3 * k, box, h - 6 * k);
+      ctx.fillStyle = "#06121b";
+      ctx.font = this.font(12);
+      ctx.textAlign = "center";
+      ctx.fillText(callout.number!, at + box / 2, y + h / 2 + 0.5);
+      ctx.textAlign = "left";
+      at += box + 6 * k;
+    } else at += 4 * k;
+    ctx.fillStyle = "#ffffff";
+    ctx.font = this.font(15);
+    ctx.fillText(callout.name, at, y + h / 2 + 0.5);
+    if (action !== "") {
+      ctx.fillStyle = colour;
+      this.spaced(action, at + nameW + 10 * k, y + h / 2 + 1, 9.5, 1.2);
+    }
+    ctx.restore();
+  }
+
+  hud(state: SceneState, inset: CanvasImageSource | null): void {
+    const ctx = this.ctx;
+    const k = this.k;
+    const W = this.width;
+    ctx.save();
+    ctx.textBaseline = "middle";
+    // Header.
+    ctx.fillStyle = STYLE.muted;
+    let x = 58 * k;
+    for (const stat of state.header.stats) {
+      this.spaced(stat, x, 27 * k, 11.5, 2);
+      ctx.font = this.font(11.5);
+      x += [...stat].reduce((sum, char) => sum + ctx.measureText(char).width + 2 * k, 0) + 24 * k;
+    }
+    ctx.fillStyle = STYLE.green;
+    this.spaced(state.header.title, W - 58 * k, 27 * k, 11.5, 2, "right");
+
+    // The headline metric.
+    const left = 360 * k;
+    if (state.metric !== null) {
+      const colour = state.metric.tone === "mistake" ? STYLE.red : STYLE.green;
+      ctx.fillStyle = colour;
+      ctx.textBaseline = "alphabetic";
+      ctx.font = this.font(56);
+      ctx.fillText(state.metric.value, left, 470 * k);
+      const valueW = ctx.measureText(state.metric.value).width;
+      if (state.metric.unit !== "") {
+        ctx.font = this.font(22);
+        ctx.fillText(state.metric.unit, left + valueW + 4 * k, 470 * k);
+      }
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = STYLE.text;
+      this.spaced(state.metric.label.toUpperCase(), left, 490 * k, 12, 1.6);
+    }
+
+    // The timeline: clock, bar with event ticks, speed.
+    const tl = state.timeline;
+    const barLeft = 436 * k;
+    const barRight = W - 300 * k;
+    const span = Math.max(0.001, tl.to - tl.from);
+    const xAt = (t: number) => barLeft + ((t - tl.from) / span) * (barRight - barLeft);
+    ctx.fillStyle = STYLE.text;
+    ctx.font = this.font(16);
+    ctx.fillText(formatClock(tl.now), left, 529 * k);
+    ctx.fillStyle = "rgba(232, 238, 243, 0.16)";
+    ctx.fillRect(barLeft, 528 * k, barRight - barLeft, 1.5 * k);
+    ctx.fillStyle = STYLE.green;
+    ctx.fillRect(barLeft, 527.5 * k, Math.max(0, xAt(tl.now) - barLeft), 2.5 * k);
+    for (const tick of tl.ticks) {
+      const past = tick.t <= tl.now + 1e-6;
+      ctx.fillStyle = tick.tone === "mistake" ? STYLE.red : past ? STYLE.green : "rgba(232, 238, 243, 0.4)";
+      ctx.fillRect(xAt(tick.t) - 1 * k, 522 * k, 2 * k, 7 * k);
+    }
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(xAt(tl.now) - 1.2 * k, 518 * k, 2.4 * k, 18 * k);
+    ctx.fillStyle = STYLE.muted;
+    this.spaced(tl.speed, W - 58 * k, 530 * k, 12, 2, "right");
+
+    // A rule across the whole picture, then the event log.
+    ctx.fillStyle = "rgba(232, 238, 243, 0.1)";
+    ctx.fillRect(0, 557 * k, W, 1 * k);
+    const logLeft = 550 * k;
+    const logRight = W - 58 * k;
+    const whoX = logLeft + (logRight - logLeft) * 0.5;
+    ctx.fillStyle = STYLE.text;
+    // No events, no log: an empty "EVENT LOG" heading reads as something missing.
+    if (state.log.total > 0) this.spaced("EVENT LOG", logLeft, 580 * k, 12, 2);
+    if (state.log.total > 0) {
+      ctx.fillStyle = STYLE.muted;
+      this.spaced(`${Math.max(0, state.log.current + 1)} / ${state.log.total}`, logRight, 580 * k, 12, 1.5, "right");
+    }
+    const rows = state.log.rows;
+    const visible = 5;
+    const first = Math.max(0, Math.min(rows.length - visible, state.log.current - 2));
+    for (let index = first; index < Math.min(rows.length, first + visible); index += 1) {
+      const row = rows[index]!;
+      const y = 604 * k + (index - first) * 23 * k;
+      const current = index === state.log.current;
+      const future = index > state.log.current;
+      if (current) {
+        ctx.fillStyle = row.tone === "mistake" ? "rgba(242, 119, 95, 0.12)" : "rgba(46, 211, 160, 0.1)";
+        ctx.fillRect(logLeft - 6 * k, y - 11 * k, logRight - logLeft + 12 * k, 22 * k);
+        ctx.fillStyle = row.tone === "mistake" ? STYLE.red : STYLE.green;
+        ctx.fillRect(logLeft - 6 * k, y - 11 * k, 2.5 * k, 22 * k);
+      }
+      ctx.font = this.font(14);
+      ctx.fillStyle = current ? "#ffffff" : future ? "rgba(232, 238, 243, 0.32)" : "rgba(232, 238, 243, 0.72)";
+      ctx.textAlign = "left";
+      ctx.fillText(row.label, logLeft, y);
+      ctx.fillText(row.who, whoX, y);
+      ctx.textAlign = "right";
+      ctx.fillText(formatClock(row.t), logRight, y);
+      ctx.textAlign = "left";
+    }
+
+    // The inset: its frame and caption; the footage itself is the caller's (or the render's) to fill.
+    if (state.inset.show) {
+      const rect = insetRect(this.width, this.height);
+      ctx.fillStyle = STYLE.text;
+      this.spaced(state.inset.label.toUpperCase(), rect.x, rect.y - 13 * k, 11, 1.6);
+      ctx.fillStyle = "#000000";
+      ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+      if (inset !== null) ctx.drawImage(inset, rect.x, rect.y, rect.w, rect.h);
+      ctx.strokeStyle = "rgba(232, 238, 243, 0.55)";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(rect.x - 0.5, rect.y - 0.5, rect.w + 1, rect.h + 1);
+    }
+    ctx.restore();
+  }
+}
+
+export const formatClock = (seconds: number): string => {
+  // Tenths, counted in whole tenths so 20.4 (stored as 20.39999...) reads 0:20.4.
+  const tenths = Math.floor(Math.max(0, seconds) * 10 + 1e-6);
+  const whole = Math.floor(tenths / 10);
+  return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, "0")}.${tenths % 10}`;
+};

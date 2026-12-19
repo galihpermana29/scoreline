@@ -14,10 +14,18 @@ The tracking runs on the self-hosted server (it needs ffmpeg, the ONNX runtime a
 
 | Request | Answer |
 |---|---|
-| `POST /api/clips/<id>/track` | Starts tracking the clip. 202 with the status. 409 with `{message, clipId, ...status}` while a tracking runs (one at a time across the whole library: it keeps every core busy). 404 when the clip does not exist. |
-| `GET /api/clips/<id>/track` | The status: `{state: "idle"}`, `{state: "running", progress: 0..1, stage, startedAt}`, `{state: "done", trackedAt, sizeBytes, seconds, framesPerSecond, stale}` or `{state: "failed", message, finishedAt}`. `stale` is true when the clip edit was saved after the tracking (its calibrations may have changed: track again). `seconds` and `framesPerSecond` are null after a server restart. |
-| `GET /api/clips/<id>/tracking` | The tracking document. 404 when the clip was never tracked. |
+| `POST /api/clips/<id>/track` | Starts tracking the clip. With a JSON body `{from, to}` (a 3D moment, source seconds) it tracks only that stretch plus a second each side and merges it into the clip's tracking (below); a bad range answers 422. 202 with the status. 409 with `{message, clipId, ...status}` while a tracking runs (one at a time across the whole library: it keeps every core busy). 404 when the clip does not exist. |
+| `GET /api/clips/<id>/track` | The status: `{state: "idle"}`, `{state: "running", progress: 0..1, stage, startedAt, range}`, `{state: "done", trackedAt, sizeBytes, seconds, framesPerSecond, stale, ranges}` or `{state: "failed", message, finishedAt}`. `stale` is true when the clip edit was saved after the tracking (its calibrations may have changed: track again). `seconds` and `framesPerSecond` are null after a server restart. |
+| `GET /api/clips/<id>/tracking` | The tracking document. 404 when the clip was never tracked. `?from=A&to=B` answers only that stretch plus a second each side (frames, tracks and ball trimmed to it, frame indices and times unchanged). |
 | `DELETE /api/clips/<id>` | Deletes the clip with all its files, its tracking included (a running tracking of it is stopped). |
+
+### Tracking one 3D moment
+
+A 3D moment only needs its own stretch measured, so the editor tracks per moment.
+A range run decodes from the nearest pitch calibration within 15 s before the stretch (the camera is carried from it) and detects only inside the stretch.
+Its result replaces the old tracking inside the stretch and keeps everything outside it: old tracks are cut at the stretch's edges, the new tracks get ids above every old id, and the teams are lined up with the old ones by shirt colour.
+The document's `ranges` lists the stretches tracked so far (source seconds, merged where they touch); a tracking of the whole clip has no `ranges`.
+Read the stretch of a 3D moment back with `GET /api/clips/<id>/tracking?from=<from>&to=<to>`.
 
 Stages reported while running: `starting` (checking or downloading the models), `measuring` (decoding and detecting, up to 90%), `camera`, `tracks`, `ball`, `done`.
 

@@ -152,13 +152,32 @@ export const assignTeams = (tracks: TeamInput[]): TeamResult => {
   const weights = usable.map((entry) => Math.sqrt(tracks[entry.index]!.colours.length));
   let centres = twoMeans(labs, weights);
   // Outliers (a referee's or keeper's kit) would pull a team centre; cluster again without them.
-  const nearest = labs.map((lab) => Math.min(distance(lab, centres[0]), distance(lab, centres[1])));
-  const typical = [...nearest].sort((a, b) => a - b)[Math.floor(nearest.length / 2)]!;
-  const limit = Math.max(18, typical * 2.5);
-  const core = labs.map((_, index) => nearest[index]! <= limit);
+  const limitFor = (current: [Lab, Lab]): number => {
+    const nearest = labs.map((lab) => nearestTo(lab, current));
+    const typical = [...nearest].sort((a, b) => a - b)[Math.floor(nearest.length / 2)]!;
+    return Math.max(18, typical * 2.5);
+  };
+  let limit = limitFor(centres);
+  const core = labs.map((lab) => nearestTo(lab, centres) <= limit);
   if (core.filter(Boolean).length >= 2) {
     centres = twoMeans(labs.filter((_, index) => core[index]), weights.filter((_, index) => core[index]));
   }
+  // With few tracks (one 3D moment) a keeper and a referee in bright kits can claim a cluster of
+  // their own and lump both teams into the other: a cluster under a fifth of the weight is outliers.
+  for (let pass = 0; pass < 2; pass += 1) {
+    const weightOf = [0, 0];
+    labs.forEach((lab, index) => {
+      if (core[index]) weightOf[distance(lab, centres[0]) <= distance(lab, centres[1]) ? 0 : 1]! += weights[index]!;
+    });
+    const small = weightOf[0]! <= weightOf[1]! ? 0 : 1;
+    if (weightOf[small]! >= 0.2 * (weightOf[0]! + weightOf[1]!)) break;
+    labs.forEach((lab, index) => {
+      if (core[index] && (distance(lab, centres[0]) <= distance(lab, centres[1]) ? 0 : 1) === small) core[index] = false;
+    });
+    if (core.filter(Boolean).length < 2) break;
+    centres = twoMeans(labs.filter((_, index) => core[index]), weights.filter((_, index) => core[index]));
+  }
+  limit = limitFor(centres);
   const membership = labs.map((lab) => (distance(lab, centres[0]) <= distance(lab, centres[1]) ? 0 : 1));
   const size = [0, 0];
   membership.forEach((c, index) => {

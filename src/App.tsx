@@ -22,6 +22,7 @@ import { LinkScreen } from "./screens/LinkScreen";
 import { SearchScreen } from "./screens/SearchScreen";
 import { StreamScreen, StreamSkeleton, StreamUnavailable } from "./screens/StreamScreen";
 import { ClipsScreen } from "./screens/ClipsScreen";
+import { Clip3dScreen } from "./screens/Clip3dScreen";
 import { ClipEditorScreen } from "./screens/ClipEditorScreen";
 import { TablesScreen } from "./screens/TablesScreen";
 import { WatchLayer } from "./screens/WatchLayer";
@@ -122,6 +123,8 @@ const browseKey = (route: BrowseRoute): string => {
       return "clips";
     case "clip-edit":
       return `clip-edit:${route.id}`;
+    case "clip-3d":
+      return `clip-3d:${route.id}`;
     case "search":
       return "search";
     case "link":
@@ -314,6 +317,8 @@ export const App = () => {
         return <ClipsScreen />;
       case "clip-edit":
         return <ClipEditorScreen id={browseRoute.id} phone={phone} tv={tv === "on"} />;
+      case "clip-3d":
+        return <Clip3dScreen id={browseRoute.id} phone={phone} tv={tv === "on"} />;
       case "search":
         return <SearchScreen route={browseRoute} matches={feed.matches} onOpen={openMatch} onMore={setSelected} />;
       case "link":

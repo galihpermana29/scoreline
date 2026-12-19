@@ -1,0 +1,225 @@
+# Clip 3D scene format (version 1)
+
+A clip's 3D scene tells the story of each 3D moment of its clip edit on a 3D pitch: who is who, what happens, and what the viewer should look at.
+It is a JSON document, one per clip, stored next to the clip as `<clip id>.scene3d.json`.
+This page is written for the agent that writes it (the "director"): every field, its units, and how each one shows up in the picture.
+
+The types and the validator live in `shared/clip-scene3d.ts` (`Scene3d`, `validateScene3d`).
+If this page and that file ever disagree, the file is right and this page needs fixing.
+
+## Where it fits
+
+1. The clip edit (`docs/clip-edit-format.md`) marks a stretch of the clip as a 3D moment: `{"kind": "3d", "from": 19, "to": 22.4}` in its `time` list.
+2. The tracking (`docs/clip-tracking-format.md`) measures that stretch: people, skeletons, teams, the ball and the camera.
+3. This document says what the moment means: names, events, callouts, rings, measurements, a headline metric, the camera path and the pacing.
+4. The editor's Preview, the 3D viewer (`/clips/<id>/3d`) and the edited-video render draw the moment from those three with the same code (`src/scene3d/`), so they cannot disagree.
+
+A 3D moment without an entry here still plays: every tracked person as a stick figure, the ball with its trail, a default camera move and the transitions, with no callouts.
+
+## The HTTP API
+
+| Request | Answer |
+|---|---|
+| `GET /api/clips/<id>/scene3d` | The document. A clip without one answers an empty document (`moments: []`) with the header `x-scene3d: empty`; a saved one carries `x-scene3d: saved`. 404 when the clip does not exist. |
+| `PUT /api/clips/<id>/scene3d` | Saves the document. 200 with the saved document, or 422 with `{message, problems: [{path, message}]}` naming every problem (`moments[0].callouts[2].track`: "must be a track id"). Nothing is saved while any problem remains. |
+
+Saving makes a finished edited video stale (its render status says so), exactly like saving the clip edit.
+Deleting the clip deletes this document too.
+
+## Units
+
+- Times are SOURCE seconds of the clip, the same clock as the clip edit and the tracking.
+  Every time inside an entry must lie inside that entry's `from`..`to`.
+- Pitch points are metres on a 105 x 68 pitch: `x` from the left goal line, `y` from the far touchline (the same as the clip edit's pitch and the tracking's `pitch` positions).
+- Track ids are the `id`s of the clip's tracking (`tracks[].id`).
+  Read the tracking first: `GET /api/clips/<id>/tracking?from=<from>&to=<to>` answers only that stretch (plus a second each side).
+  Tracking a moment again gives its people new track ids, so a moment's entry must be re-checked against the new tracking after every Track.
+
+## The document
+
+```json
+{
+  "version": 1,
+  "clipId": "20261218-184450-ae4435388-e7d7",
+  "moments": [ { "from": 19, "to": 22.4, "...": "one entry per 3D moment" } ]
+}
+```
+
+Each entry belongs to the 3D moment of the clip edit it overlaps most, so moving a moment's edges a little in the editor keeps its story.
+Entries must not overlap each other.
+
+## A moment entry
+
+| Field | Type | Meaning |
+|---|---|---|
+| `from`, `to` | source s | The stretch this entry tells, at least 0.5 s. Normally the same as the 3D moment's. |
+| `title` | text | The caption top right. Default "3D REPLAY · SAME MOMENT". |
+| `header` | up to 6 texts | The stats top left. Default `["<n> TRACKED", "<fps> FPS", "1 CLIP"]`. |
+| `teams` | `{"team-a": {name, colour}, "team-b": {...}}` | Names and figure colours (`"#f5c518"`) of the two teams. Default colours: yellow for team-a, light blue for team-b. |
+| `identities` | list | Who the tracked people are (below). |
+| `corrections` | object | Fixes to the tracking for this moment (below). |
+| `events` | list | The event log and the timeline ticks (below). |
+| `callouts` | list | Name chips above players (below). |
+| `rings` | list | Rings on the grass around players (below). |
+| `measurements` | list | Distances, speeds and runs (below). |
+| `metrics` | list | The big headline number on the left (below). |
+| `camera` | list | The analysis camera path (below). |
+| `pacing` | list | Slow motion, freezes and replays inside the 3D play (below). |
+| `inset` | true or false | The original footage as a small picture-in-picture bottom left. Default true. |
+| `transition` | `{fade, fly}` | Seconds of the cross-fade (0.1 to 2, default 0.5) and of each camera flight (0.3 to 5, default 1.6). |
+
+### Identities
+
+```json
+{ "track": 12, "team": "team-a", "number": "15", "label": "Mannheim 15", "focus": true }
+```
+
+| Field | Meaning |
+|---|---|
+| `track` | A track id. Each track at most once. |
+| `team` | Overrides the tracking's team vote: `team-a`, `team-b`, `referee`, `keeper` or `unknown`. |
+| `number` | The jersey number as read in the frames, as a string ("15"). Drawn beside the head and in callouts. |
+| `label` | What callouts and the event log call them. Never invent a player's name: use what can be read or a neutral label like "Köln 4". |
+| `focus` | The player the moment is about: drawn in the focus colour (cyan). |
+
+People without an identity are drawn in their tracked team's colour with no label.
+
+### Corrections
+
+```json
+{ "merge": [[12, 31]], "hide": [44], "ball": [{ "t": 19.2, "at": [61.5, 40.2] }, { "t": 20.1, "at": [70.0, 31.0] }] }
+```
+
+| Field | Meaning |
+|---|---|
+| `merge` | Pairs `[keep, other]`: the two tracks are one person (the tracker lost and re-found them). `other` takes `keep`'s identity and fills its gaps. |
+| `hide` | Track ids that are not players (a false detection, a ball kid, a coach). |
+| `ball` | Ball positions on the ground, in increasing time order. Between the first and the last key they replace the tracked ball, glided linearly; outside them the tracked ball stays. |
+
+### Events
+
+```json
+{ "t": 19.6, "kind": "pass", "by": 12, "to": 7, "label": "Pass into the box", "tone": "normal" }
+```
+
+| Field | Meaning |
+|---|---|
+| `t` | When it happens. |
+| `kind` | `pass`, `carry`, `dribble`, `shot`, `goal`, `tackle`, `interception`, `run` or `mistake`. |
+| `by` | The track id of who did it, or `null` for a team event. |
+| `to` | The receiver of a pass or the opponent of a tackle (optional). |
+| `label` | The event log's words; defaults to the kind ("Pass"). |
+| `tone` | `normal` (green) or `mistake` (red). Default `mistake` for kind `mistake`, else `normal`. |
+
+The event log (right) lists every event with who did it; the current one is highlighted and the count reads "3 / 7".
+Each event is also a tick on the timeline bar at the bottom.
+The ball's trail (its last 1.2 s) is drawn dashed from a `pass` or `shot` event until the next event, and solid otherwise (a carry); with no event before it, the ball's pace decides (faster than 9 m/s is a pass).
+
+### Callouts
+
+```json
+{ "from": 19.4, "to": 20.6, "track": 12, "text": "Mannheim 15", "action": "RECEIVES", "tone": "normal" }
+```
+
+A chip above the player's head while the scene clock is between `from` and `to`: the number box, the name (`text`, else the identity's label, else "No. 15"), and the action in capitals.
+`tone: "mistake"` draws it red.
+
+### Rings
+
+```json
+{ "from": 19.4, "to": 21, "track": 12, "tone": "attack" }
+```
+
+A ring on the grass under the player: `attack` (green, default), `mistake` (red) or `focus` (cyan).
+
+### Measurements
+
+```json
+{ "kind": "distance", "from": 19.4, "to": 20.4, "a": { "track": 12 }, "b": { "track": 9 }, "tone": "normal" }
+{ "kind": "speed", "from": 20.4, "to": 21.6, "track": 12 }
+{ "kind": "run", "from": 19.8, "to": 22.0, "track": 7, "label": "Third-man run" }
+```
+
+| Kind | Drawn as |
+|---|---|
+| `distance` | A dashed line on the grass between `a` and `b` (each `{"track": id}` or `{"point": [x, y]}`) with a box reading the live distance ("7.3 m"), unless `label` says otherwise. |
+| `speed` | A box at the player's feet with their measured speed ("24 km/h", from the tracked pitch positions over 0.6 s), unless `label` says otherwise. |
+| `run` | The player's path from `from` to `to` as a dashed line on the grass, with `label` at its end if given. |
+
+`tone: "mistake"` draws a measurement red; default green.
+Speeds and distances are only as good as the tracking's pitch positions (see "Reading it well" in the tracking format).
+
+### Metrics
+
+```json
+{ "from": 19.4, "to": 22.4, "value": "8.5", "unit": "m", "label": "Space to receive", "tone": "normal" }
+```
+
+The headline on the left: a big number with its unit and a caption underneath, green or red.
+When several overlap, the last one in the list shows.
+
+### Camera
+
+```json
+{ "t": 19, "target": [62, 38], "distance": 30, "height": 17, "angle": 40, "ease": "ease" }
+```
+
+The analysis camera orbits `target` (pitch metres): `distance` metres away along the ground (5 to 150), `height` metres up (1 to 120), seen from `angle` degrees (0 = from the near touchline side, positive turning towards the right goal).
+Keys glide into each other with the `ease` of the earlier key (`linear`, `ease`, `ease-in`, `ease-out`, `hold`); before the first key and after the last the camera holds.
+Without keys the camera looks at the players' centre from 30 m away, 17 m up, 22 degrees round from the broadcast camera's side, turning 12 degrees more as the moment plays.
+
+The flights in and out are always automatic: the 3D camera starts exactly where the broadcast camera was (its pose measured from the pitch calibration, so the 3D pitch lines lie on the real ones during the cross-fade), flies to the first analysis camera, and at the end flies back to the broadcast camera of the moment's last frame.
+
+### Pacing
+
+```json
+{ "kind": "slow", "from": 19.6, "to": 20.4, "rate": 0.5 }
+{ "kind": "freeze", "at": 20.4, "hold": 1.5, "label": "FREEZE" }
+{ "kind": "replay", "from": 19.4, "to": 20.6, "rate": 0.5, "label": "REPLAY" }
+```
+
+| Kind | Meaning |
+|---|---|
+| `slow` | That stretch of the 3D play runs at `rate` (0.5 or 0.25). Slow stretches must not overlap. |
+| `freeze` | The 3D play stops at `at` for `hold` output seconds (0.1 to 20). |
+| `replay` | After the play reaches `to` of the entry, this stretch plays again at `rate` (1, 0.5 or 0.25). Replays run in list order. |
+
+The speed caption on the timeline bar follows the pacing: "REAL TIME", "0.5× SPEED", "FREEZE", "REPLAY", or the pace's own `label`.
+
+## How a 3D moment plays
+
+A 3D moment's output is a sequence of beats (`momentBeats` in `shared/clip-scene3d.ts`), the same in the editor's Preview and the render:
+
+1. Fade in: the footage holds on the moment's first frame and the 3D picture, lined up on it, fades in over `transition.fade`.
+2. Fly in: the camera flies from the broadcast view to the analysis camera over `transition.fly`; the overlay (header, timeline, event log, metric, inset) fades in.
+3. The play: the scene clock runs from `from` to `to` with the pacing's slow stretches and freezes, then any replays.
+4. Fly out: the camera flies back to the broadcast view of the last frame; the overlay fades out.
+5. Fade out: the 3D picture fades out over the footage held on the last frame, and the footage plays on.
+
+So a moment's length in the edited video is `2 x fade + 2 x fly + (to - from)` plus the extra time of its slow stretches, freezes and replays, at most 180 s.
+Its sound is silent.
+
+## A full example
+
+```json
+{
+  "version": 1,
+  "clipId": "20261218-184450-ae4435388-e7d7",
+  "moments": [
+    {
+      "from": 19,
+      "to": 22.4,
+      "title": "3D REPLAY · SAME MOMENT",
+      "teams": { "team-a": { "name": "Köln" }, "team-b": { "name": "Mannheim" } },
+      "identities": [{ "track": 12, "team": "team-b", "number": "15", "label": "Mannheim 15", "focus": true }],
+      "events": [{ "t": 19.6, "kind": "pass", "by": 9, "to": 12 }],
+      "callouts": [{ "from": 19.4, "to": 20.6, "track": 12, "action": "RECEIVES" }],
+      "rings": [{ "from": 19.4, "to": 21, "track": 12, "tone": "attack" }],
+      "measurements": [{ "kind": "speed", "from": 20.4, "to": 21.6, "track": 12 }],
+      "metrics": [{ "from": 19.4, "to": 22.4, "value": "8.5", "unit": "m", "label": "Space to receive" }],
+      "camera": [{ "t": 19, "target": [62, 38], "distance": 30, "height": 17, "angle": 40, "ease": "ease" }],
+      "pacing": [{ "kind": "slow", "from": 19.6, "to": 20.4, "rate": 0.5 }]
+    }
+  ]
+}
+```

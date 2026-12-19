@@ -293,6 +293,20 @@
   display: block;
 }
 
+/* The 3D picture of a 3D moment (preview): drawn at the clip's own size, scaled to the stage. */
+.ce-three {
+  position: absolute;
+  inset: 0;
+  display: none;
+  pointer-events: none;
+}
+
+.ce-three canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
 .ce-scene.is-hittable [data-item] {
   pointer-events: visiblePainted;
   cursor: move;
@@ -612,10 +626,26 @@
 }
 
 .ce-wide {
+  display: flex;
+  align-items: center;
+  justify-content: center;
   height: 34px;
   border-radius: 9px;
   background: var(--fill);
   font: var(--style-footnote-em);
+}
+
+.ce-wide:disabled {
+  color: var(--label-3);
+}
+
+a.ce-wide {
+  color: var(--label);
+  text-decoration: none;
+}
+
+.ce-help.is-error {
+  color: var(--red);
 }
 
 kbd {
@@ -912,6 +942,11 @@ kbd {
   text-overflow: ellipsis;
 }
 
+.ce-tl-slow.is-3d {
+  background: color-mix(in srgb, #2ed3b7 26%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, #2ed3b7 75%, transparent);
+}
+
 .ce-tl-freeze.is-selected,
 .ce-tl-slow.is-selected,
 .ce-tl-note.is-selected {
@@ -1103,4 +1138,67 @@ kbd {
   margin: 0 0 10px;
   padding: 0;
   list-style: none;
+}
+
+.ce-stat .ce-render-bar {
+  display: inline-block;
+  vertical-align: middle;
+}
+
+/* The 3D viewer (/clips/<id>/3d): one 3D moment, scrubbed or played, with a free orbit camera. */
+.c3d {
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  height: 100%;
+  min-height: 0;
+  gap: 10px;
+  padding: 12px 16px;
+}
+
+.c3d-head,
+.c3d-controls {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.c3d-head h1 {
+  flex: 1;
+  margin: 0;
+  font: var(--style-headline);
+}
+
+.c3d-stage {
+  display: grid;
+  place-items: center;
+  min-height: 0;
+  overflow: hidden;
+  container-type: size;
+}
+
+.c3d-stage.is-free {
+  cursor: grab;
+}
+
+/* The largest box of the clip's aspect (--aspect) that fits the stage. */
+.c3d-canvas {
+  width: min(100cqw, calc(100cqh * var(--aspect)));
+  aspect-ratio: var(--aspect);
+}
+
+.c3d-canvas canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.c3d-controls input[type="range"] {
+  flex: 1;
+}
+
+.c3d-readout {
+  color: var(--label-2);
+  font: var(--style-footnote);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }

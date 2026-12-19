@@ -6,8 +6,8 @@ import { KIND_LABEL } from "./tools";
 /**
  * The editor's timeline, in SOURCE seconds across the whole clip: the
  * ruler with the trim (shaded outside, draggable ends) and the playhead,
- * a row each for camera keyframes, time effects (freezes, slow stretches)
- * and notes, and one lane per drawing - its bar from `from` to `to` with
+ * a row each for camera keyframes, time effects (freezes, slow stretches),
+ * 3D moments and notes, and one lane per drawing - its bar from `from` to `to` with
  * its keyframes as diamonds. Everything drags; a drag is one undo step.
  */
 
@@ -180,8 +180,8 @@ export const Timeline = ({ doc, duration, now, selection, change, select, seal, 
         const delta = t - current.startT;
         let next: TimeEffect;
         if (base.kind === "freeze") next = { ...base, at: round3(Math.max(0, Math.min(total, base.at + delta))) };
-        else if (current.edge === "from") next = { ...base, from: round3(Math.max(0, Math.min(base.to - 0.1, t))) };
-        else if (current.edge === "to") next = { ...base, to: round3(Math.min(total, Math.max(base.from + 0.1, t))) };
+        else if (current.edge === "from") next = { ...base, from: round3(Math.max(0, Math.min(base.to - (base.kind === "3d" ? 1 : 0.1), t))) };
+        else if (current.edge === "to") next = { ...base, to: round3(Math.min(total, Math.max(base.from + (base.kind === "3d" ? 1 : 0.1), t))) };
         else {
           const span = base.to - base.from;
           const from = Math.max(0, Math.min(total - span, base.from + delta));
@@ -286,6 +286,7 @@ export const Timeline = ({ doc, duration, now, selection, change, select, seal, 
                   ❚❚ {effect.hold}s
                 </span>
               );
+            if (effect.kind === "3d") return null;
             return (
               <span
                 key={index}
@@ -296,6 +297,29 @@ export const Timeline = ({ doc, duration, now, selection, change, select, seal, 
               >
                 <span className="ce-tl-edge is-from" data-effect={index} data-edge="from" />
                 {effect.rate}x
+                <span className="ce-tl-edge is-to" data-effect={index} data-edge="to" />
+              </span>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="ce-tl-row">
+        <div className="ce-tl-label">3D</div>
+        <div className="ce-tl-track" data-lane-bg>
+          {doc.time.map((effect, index) => {
+            if (effect.kind !== "3d") return null;
+            const selected = isSelected("time", (value) => value.kind === "time" && value.index === index);
+            return (
+              <span
+                key={index}
+                data-effect={index}
+                className={`ce-tl-slow is-3d${selected ? " is-selected" : ""}`}
+                style={{ left: x(effect.from), width: Math.max(6, x(effect.to) - x(effect.from)) }}
+                title={`3D moment ${formatTime(effect.from)} to ${formatTime(effect.to)}`}
+              >
+                <span className="ce-tl-edge is-from" data-effect={index} data-edge="from" />
+                3D
                 <span className="ce-tl-edge is-to" data-effect={index} data-edge="to" />
               </span>
             );

@@ -41,7 +41,15 @@
  *     docs/clip-tracking-format.md): POST /api/clips/<id>/track starts
  *     measuring the clip into `<id>.tracking.json` (one tracking at a time),
  *     GET reports idle | running (progress, stage) | done | failed, and
- *     GET /api/clips/<id>/tracking answers the document itself.
+ *     GET /api/clips/<id>/tracking answers the document itself
+ *     (`?from=&to=` a slice of it: one 3D moment's frames and samples);
+ *     a POST body `{from, to}` tracks only that 3D moment plus a second
+ *     each side and merges it in (ticket scl-99s.2);
+ *   - the 3D scene (ticket scl-99s.2, docs/clip-scene3d-format.md):
+ *     GET/PUT /api/clips/<id>/scene3d read and write `<id>.scene3d.json`
+ *     (PUT validates and answers 422 with `{problems: [{path, message}]}`);
+ *     the edited-video render draws the clip edit's 3D moments from it
+ *     through `/scene3d.html` in headless Chromium.
  *
  * The whole point of this shape is EGRESS: the source's media CDN only
  * serves video segments to clean residential IPs (measured 2026-12-13 -
@@ -76,7 +84,8 @@ import { workerRouter } from "./media-worker.js";
 import { createRecorder, recorderConfigFrom, type ClipOutcome, type ClipRequest } from "./recorder.js";
 import { createClipLibrary, isPackageId, safeDownloadName } from "./clip-library.js";
 import { createRenderer } from "./clip-render.js";
-import { createTrackingJobs, modelsDirFrom } from "./clip-track.js";
+import { createTrackingJobs, modelsDirFrom, MOMENT_MARGIN } from "./clip-track.js";
+import { sliceTracking, type ClipTracking } from "../shared/clip-tracking.js";
 import { CLIP_FONT_FILE } from "../shared/clip-scene.js";
 import { forwardTimAsset, isTimRoute, timAssetOrigin, timRouter } from "./tim-proxy.js";
 
@@ -98,7 +107,15 @@ const library = createClipLibrary(recorderConfig.libraryDir, { ffmpeg: recorderC
 /** The one text font of clip edits: the client build's copy, or public/ when running from a checkout without a build. */
 const CLIP_FONT_PATH = [join(STATIC_DIR, CLIP_FONT_FILE), join(REPO_ROOT, "public", CLIP_FONT_FILE)].find((file) => existsSync(file)) ?? join(STATIC_DIR, CLIP_FONT_FILE);
 const renderer = createRenderer(
-  { ffmpeg: recorderConfig.ffmpeg, ffprobe: recorderConfig.ffprobe, fontFile: CLIP_FONT_PATH, libraryDir: recorderConfig.libraryDir },
+  {
+    ffmpeg: recorderConfig.ffmpeg,
+    ffprobe: recorderConfig.ffprobe,
+    fontFile: CLIP_FONT_PATH,
+    libraryDir: recorderConfig.libraryDir,
+    // 3D moments are drawn by this server's own /scene3d.html in headless Chromium.
+    scenePageUrl: `http://127.0.0.1:${PORT}/scene3d.html`,
+    chromium: (process.env["SCORELINE_CHROMIUM"] ?? "").trim() || null,
+  },
   library,
 );
 
@@ -117,6 +134,7 @@ const CLIP_RENDER_ROUTE = /^\/api\/clips\/([^/]+)\/render$/;
 const CLIP_EDITED_ROUTE = /^\/api\/clips\/([^/]+)\/edited$/;
 const CLIP_TRACK_ROUTE = /^\/api\/clips\/([^/]+)\/track$/;
 const CLIP_TRACKING_ROUTE = /^\/api\/clips\/([^/]+)\/tracking$/;
+const CLIP_SCENE3D_ROUTE = /^\/api\/clips\/([^/]+)\/scene3d$/;
 
 /** Extension -> content-type for the static build's outputs and public/. */
 const MIME_TYPES: Record<string, string> = {
@@ -495,7 +513,20 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
         json(res, 200, await tracking.status(id));
         return;
       }
-      const started = await tracking.start(id);
+      // An optional body {from, to}: track that 3D moment only (plus a second each side), merged into the clip's tracking.
+      const body = await readJsonBody(req, 4096);
+      let range: { from: number; to: number } | undefined;
+      if (body.ok && typeof body.value === "object" && body.value !== null) {
+        const { from, to } = body.value as { from?: unknown; to?: unknown };
+        if (from !== undefined || to !== undefined) {
+          if (typeof from !== "number" || typeof to !== "number" || !Number.isFinite(from) || !Number.isFinite(to) || from < 0 || to - from < 0.1) {
+            json(res, 422, { message: "from and to must be source seconds with to after from.", problems: [{ path: "from", message: "must be a number of seconds before to" }] });
+            return;
+          }
+          range = { from: Math.max(0, from - MOMENT_MARGIN), to: to + MOMENT_MARGIN };
+        }
+      }
+      const started = await tracking.start(id, range);
       if (started.kind === "no-clip") json(res, 404, { message: "No such clip." });
       else if (started.kind === "busy") {
         const message = started.clipId === id ? "This clip is already being tracked." : `Clip ${started.clipId} is being tracked; one tracking runs at a time.`;
@@ -511,16 +542,59 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
         json(res, 405, { message: "GET only." });
         return;
       }
-      const body = isPackageId(id) ? await readFile(library.trackingPath(id)).catch(() => null) : null;
+      let body = isPackageId(id) ? await readFile(library.trackingPath(id)).catch(() => null) : null;
       if (body === null) {
         json(res, 404, { message: "This clip has no tracking yet: POST /api/clips/<id>/track." });
         return;
+      }
+      const params = new URL(url, "http://x").searchParams;
+      if (params.has("from") || params.has("to")) {
+        const from = Number.parseFloat(params.get("from") ?? "");
+        const to = Number.parseFloat(params.get("to") ?? "");
+        if (!Number.isFinite(from) || !Number.isFinite(to) || to < from) {
+          json(res, 400, { message: "from and to must be source seconds, to not before from." });
+          return;
+        }
+        body = Buffer.from(JSON.stringify(sliceTracking(JSON.parse(body.toString("utf8")) as ClipTracking, from, to)));
       }
       res.statusCode = 200;
       res.setHeader("content-type", "application/json");
       res.setHeader("content-length", String(body.byteLength));
       res.setHeader("cache-control", "no-store");
       res.end(body);
+      return;
+    }
+    const scene3dRoute = CLIP_SCENE3D_ROUTE.exec(pathname);
+    if (scene3dRoute !== null) {
+      const id = scene3dRoute[1] ?? "";
+      if (req.method !== "GET" && req.method !== "PUT") {
+        res.setHeader("allow", "GET, PUT");
+        json(res, 405, { message: "GET or PUT only." });
+        return;
+      }
+      if (!isPackageId(id)) {
+        json(res, 404, { message: "No such clip." });
+        return;
+      }
+      if (req.method === "GET") {
+        const found = await library.readScene3d(id);
+        if (found === null) json(res, 404, { message: "No such clip." });
+        else {
+          res.setHeader("x-scene3d", found.saved ? "saved" : "empty");
+          json(res, 200, found.scene);
+        }
+        return;
+      }
+      const body = await readJsonBody(req, MAX_EDIT_BYTES);
+      if (!body.ok) {
+        if (body.reason === "too-large") json(res, 413, { message: `A 3D scene may be at most ${MAX_EDIT_BYTES / 1024 / 1024} MB.` });
+        else json(res, 400, { message: "The body is not JSON.", problems: [{ path: "", message: "must be a JSON object" }] });
+        return;
+      }
+      const outcome = await library.writeScene3d(id, body.value);
+      if (outcome.kind === "no-clip") json(res, 404, { message: "No such clip." });
+      else if (outcome.kind === "invalid") json(res, 422, { message: "The 3D scene is not valid.", problems: outcome.problems });
+      else json(res, 200, outcome.scene);
       return;
     }
     const editRoute = CLIP_EDIT_ROUTE.exec(pathname);

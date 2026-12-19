@@ -1,0 +1,67 @@
+import type { ClipEdit } from "../../shared/clip-edit";
+import type { Scene3d } from "../../shared/clip-scene3d";
+import { buildTimeline, momentAtOutput, type Timeline } from "../../shared/clip-timeline";
+import type { ClipTracking } from "../../shared/clip-tracking";
+import { Moments3d, type ClipLook } from "./runtime";
+import { ensureSceneFont, Scene3dView } from "./view";
+
+/**
+ * `/scene3d.html`: the page the edited-video render (server/clip-render.ts)
+ * drives in headless Chromium, one output frame at a time. The server hands
+ * it everything (clip edit, 3D scene, tracking slices) so the page fetches
+ * nothing but its own code and font; `frame(t)` draws the 3D picture at
+ * output second t and answers its raw RGBA bytes (base64) with the
+ * cross-fade and overlay opacities. No clock is read anywhere: the same
+ * call always answers the same bytes.
+ */
+
+type OpenArgs = {
+  look: ClipLook;
+  edit: ClipEdit;
+  scene: Scene3d | null;
+  slices: { from: number; to: number; tracking: ClipTracking | null }[];
+};
+
+type FrameAnswer = { pixels: string; alpha: number; hud: number; inset: boolean; source: number } | null;
+
+let view: Scene3dView | null = null;
+let moments: Moments3d | null = null;
+let timeline: Timeline | null = null;
+
+const toBase64 = (bytes: Uint8ClampedArray): string => {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let index = 0; index < bytes.length; index += chunk) binary += String.fromCharCode(...bytes.subarray(index, index + chunk));
+  return btoa(binary);
+};
+
+const api = {
+  async open(args: OpenArgs): Promise<{ ok: true; duration: number }> {
+    await ensureSceneFont();
+    view?.dispose();
+    view = new Scene3dView(args.look.width, args.look.height);
+    document.body.replaceChildren(view.canvas);
+    moments = new Moments3d(args.look);
+    moments.setDocs(args.edit, args.scene);
+    for (const slice of args.slices) moments.setTracking(slice.from, slice.to, slice.tracking);
+    timeline = buildTimeline(args.edit, args.scene);
+    return { ok: true, duration: timeline.duration };
+  },
+  frame(output: number): FrameAnswer {
+    if (view === null || moments === null || timeline === null) throw new Error("open() first");
+    const moment = momentAtOutput(timeline, output);
+    const state = moments.stateAt(moment);
+    if (state === null) return null;
+    view.render(state, null);
+    const ctx = view.canvas.getContext("2d")!;
+    const data = ctx.getImageData(0, 0, view.canvas.width, view.canvas.height).data;
+    return { pixels: toBase64(data), alpha: state.alpha, hud: state.hud, inset: state.inset.show, source: moment.source };
+  },
+};
+
+declare global {
+  interface Window {
+    scoreline3d?: typeof api;
+  }
+}
+window.scoreline3d = api;

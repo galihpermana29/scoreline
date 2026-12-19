@@ -1,0 +1,681 @@
+/**
+ * A clip's 3D scene (epic scl-99s, ticket scl-99s.2): the story of each 3D
+ * moment of its clip edit, told on a 3D pitch - who is who, the events, the
+ * callouts, rings and measurements, the headline metric, the camera path
+ * and the pacing (slow motion, freezes, a replay). Stored next to the clip
+ * as `<id>.scene3d.json`, written by hand or by the director agent through
+ * `PUT /api/clips/<id>/scene3d`; `docs/clip-scene3d-format.md` documents
+ * every field for that reader and `validateScene3d` is the authority both
+ * the server (422 with its list) and the app use.
+ *
+ * Each entry of `moments` tells the story of one 3D moment of the clip edit
+ * (`time` entries of kind "3d"): it belongs to the 3D moment it overlaps
+ * most, so dragging a moment's edges a little keeps its story. A 3D moment
+ * without an entry still plays: players, poses, teams, ball, a default
+ * camera move and the transitions, with no callouts.
+ *
+ * Units follow the clip edit: times in SOURCE seconds, pitch positions in
+ * metres on a 105 x 68 pitch (x from the left goal line, y from the far
+ * touchline), track ids from the clip's tracking.
+ *
+ * Also here: the pacing of a 3D moment as a list of beats (fade in, fly
+ * in, the play with its slow motion, freezes and replays, fly out, fade
+ * out), shared by the output timeline (shared/clip-timeline.ts), the editor
+ * preview and the render, so all three play the same video.
+ *
+ * Pure data and pure functions only: imported by the app and the server.
+ */
+
+import { applyEase, clamp, EASES, round3, type Ease, type Moment3d } from "./clip-edit.js";
+import type { Vec2 } from "./clip-pitch.js";
+import type { TrackRole } from "./clip-tracking.js";
+
+export const SCENE3D_VERSION = 1;
+
+export const EVENT_KINDS = ["pass", "carry", "dribble", "shot", "goal", "tackle", "interception", "run", "mistake"] as const;
+export type EventKind = (typeof EVENT_KINDS)[number];
+
+export const TONES = ["normal", "mistake"] as const;
+/** "normal" is drawn in the house green, "mistake" in red. */
+export type Tone = (typeof TONES)[number];
+
+export const RING_TONES = ["attack", "mistake", "focus"] as const;
+export type RingTone = (typeof RING_TONES)[number];
+
+export const TEAM_ROLES = ["team-a", "team-b", "referee", "keeper", "unknown"] as const satisfies readonly TrackRole[];
+
+/** A place in the scene: a tracked person (where they are at that moment) or a fixed pitch point in metres. */
+export type Ref = { track: number } | { point: Vec2 };
+
+export type Identity = {
+  /** A track id of the clip's tracking. */
+  track: number;
+  /** Overrides the tracking's team vote. */
+  team?: TrackRole;
+  /** Jersey number, as read in the frames ("25"). */
+  number?: string;
+  /** What callouts and the event log call them ("Mendes", "Köln 4"). Never an invented name. */
+  label?: string;
+  /** The player the moment is about: drawn in the focus colour. */
+  focus?: boolean;
+};
+
+export type SceneEvent = {
+  t: number;
+  kind: EventKind;
+  /** Track id of who did it, or null (a team event). */
+  by: number | null;
+  /** Track id of the receiver (a pass) or the opponent (a tackle). */
+  to?: number;
+  /** The event log's words; defaults to the kind ("Pass"). */
+  label?: string;
+  tone?: Tone;
+};
+
+export type Callout = { from: number; to: number; track: number; text?: string; action?: string; tone?: Tone };
+
+export type Ring = { from: number; to: number; track: number; tone?: RingTone };
+
+export type Measurement =
+  | { kind: "distance"; from: number; to: number; a: Ref; b: Ref; label?: string; tone?: Tone }
+  | { kind: "speed"; from: number; to: number; track: number; label?: string; tone?: Tone }
+  | { kind: "run"; from: number; to: number; track: number; label?: string; tone?: Tone };
+export const MEASUREMENT_KINDS = ["distance", "speed", "run"] as const;
+
+export type Metric = { from: number; to: number; value: string; unit?: string; label: string; tone?: Tone };
+
+/** An analysis camera: orbiting `target` (pitch metres) at `distance` metres, `height` metres up, from `angle` degrees (0 = from the near touchline). */
+export type CameraKey = { t: number; target: Vec2; distance: number; height: number; angle: number; ease: Ease };
+
+export const SCENE_SLOW_RATES = [0.5, 0.25] as const;
+export const REPLAY_RATES = [1, 0.5, 0.25] as const;
+export type Pace =
+  | { kind: "slow"; from: number; to: number; rate: (typeof SCENE_SLOW_RATES)[number]; label?: string }
+  | { kind: "freeze"; at: number; hold: number; label?: string }
+  | { kind: "replay"; from: number; to: number; rate: (typeof REPLAY_RATES)[number]; label?: string };
+export const PACE_KINDS = ["slow", "freeze", "replay"] as const;
+
+export type Corrections = {
+  /** [keep, other]: the two track ids are one person; `other` takes `keep`'s identity. */
+  merge?: [number, number][];
+  /** Track ids that are not players (a false detection, a ball kid). */
+  hide?: number[];
+  /** Ball positions on the ground, in pitch metres; between the first and last key they replace the tracked ball. */
+  ball?: { t: number; at: Vec2 }[];
+};
+
+export type TeamLook = { name?: string; colour?: string };
+
+export type MomentScene = {
+  from: number;
+  to: number;
+  /** Top-right caption ("3D REPLAY · SAME MOMENT"). */
+  title?: string;
+  /** Top-left stats; defaults to "<n> TRACKED", "<fps> FPS", "1 CLIP". */
+  header?: string[];
+  teams?: Partial<Record<"team-a" | "team-b", TeamLook>>;
+  identities?: Identity[];
+  corrections?: Corrections;
+  events?: SceneEvent[];
+  callouts?: Callout[];
+  rings?: Ring[];
+  measurements?: Measurement[];
+  metrics?: Metric[];
+  camera?: CameraKey[];
+  pacing?: Pace[];
+  /** The original footage as a small inset; default true. */
+  inset?: boolean;
+  /** Seconds of the cross-fade and of each camera flight; defaults 0.5 and 1.6. */
+  transition?: { fade?: number; fly?: number };
+};
+
+export type Scene3d = { version: typeof SCENE3D_VERSION; clipId: string; moments: MomentScene[] };
+
+export const emptyScene3d = (clipId: string): Scene3d => ({ version: SCENE3D_VERSION, clipId, moments: [] });
+
+export const DEFAULT_FADE = 0.5;
+export const DEFAULT_FLY = 1.6;
+const MAX_MOMENT_OUTPUT = 180;
+
+/**
+ * The scene entry of a 3D moment: the entry overlapping it most (ties go
+ * to the earlier entry), or undefined.
+ */
+export const sceneFor = (scene: Scene3d | null | undefined, moment: Pick<Moment3d, "from" | "to">): MomentScene | undefined => {
+  if (scene === null || scene === undefined) return undefined;
+  let best: MomentScene | undefined;
+  let bestOverlap = 0;
+  for (const entry of scene.moments) {
+    const overlap = Math.min(entry.to, moment.to) - Math.max(entry.from, moment.from);
+    if (overlap > bestOverlap + 1e-6) {
+      best = entry;
+      bestOverlap = overlap;
+    }
+  }
+  return best;
+};
+
+// ---------- beats: the pacing of one 3D moment ----------
+
+export type Beat =
+  | { kind: "fade-in" | "fly-in"; at: number; outFrom: number; outTo: number; label: string }
+  | { kind: "play"; srcFrom: number; srcTo: number; rate: number; replay: boolean; outFrom: number; outTo: number; label: string }
+  | { kind: "hold"; at: number; outFrom: number; outTo: number; label: string }
+  | { kind: "fly-out" | "fade-out"; at: number; outFrom: number; outTo: number; label: string };
+
+export type Beats = { from: number; to: number; beats: Beat[]; duration: number; fade: number; fly: number };
+
+/** Where a 3D moment is at one of its own output times. */
+export type BeatMoment = {
+  beat: Beat;
+  /** Seconds into the moment's output. */
+  local: number;
+  /** The scene's clock, in source seconds (held during fades, flights and freezes). */
+  scene: number;
+  /** 0..1 through the current beat. */
+  progress: number;
+  /** Opacity of the 3D picture over the footage. */
+  alpha: number;
+  /** Opacity of the 2D overlay (headline, timeline, event log, header, inset). */
+  hud: number;
+  /** "in" = broadcast -> analysis camera (eased p), "out" = analysis -> broadcast, "analysis" = on the analysis path. */
+  flight: { phase: "broadcast-in" | "in" | "analysis" | "out" | "broadcast-out"; p: number };
+  /** The speed caption: "REAL TIME", "0.5× SPEED", "FREEZE", "REPLAY" or the pace's own label. */
+  speed: string;
+  frozen: boolean;
+  rate: number;
+};
+
+const EPSILON = 1e-6;
+
+const speedLabel = (rate: number): string => (rate >= 1 ? "REAL TIME" : `${rate}× SPEED`);
+
+/**
+ * The beats of a 3D moment [from, to] under its scene entry's pacing:
+ * fade in and fly in (the scene held at `from`), the play (real time, slow
+ * stretches, freezes, then any replays), fly out and fade out (held at
+ * `to`). The moment's output length is the sum of its beats.
+ */
+export const momentBeats = (range: { from: number; to: number }, entry?: MomentScene): Beats => {
+  const from = range.from;
+  const to = Math.max(from, range.to);
+  const fade = clamp(entry?.transition?.fade ?? DEFAULT_FADE, 0.1, 2);
+  const fly = clamp(entry?.transition?.fly ?? DEFAULT_FLY, 0.3, 5);
+  const pacing = entry?.pacing ?? [];
+  const slows = pacing
+    .flatMap((pace) => (pace.kind === "slow" ? [{ from: Math.max(from, pace.from), to: Math.min(to, pace.to), rate: pace.rate, label: pace.label }] : []))
+    .filter((slow) => slow.to - slow.from > EPSILON)
+    .sort((a, b) => a.from - b.from);
+  const freezes = pacing
+    .flatMap((pace) => (pace.kind === "freeze" && pace.at >= from - EPSILON && pace.at <= to + EPSILON ? [{ at: clamp(pace.at, from, to), hold: pace.hold, label: pace.label }] : []))
+    .sort((a, b) => a.at - b.at);
+  const replays = pacing.flatMap((pace) =>
+    pace.kind === "replay" ? [{ from: Math.max(from, pace.from), to: Math.min(to, pace.to), rate: pace.rate, label: pace.label }] : [],
+  );
+
+  const beats: Beat[] = [];
+  let out = 0;
+  const push = (beat: Beat) => {
+    beats.push(beat);
+    out = beat.outTo;
+  };
+  push({ kind: "fade-in", at: from, outFrom: out, outTo: out + fade, label: "FREEZE" });
+  push({ kind: "fly-in", at: from, outFrom: out, outTo: out + fly, label: "FREEZE" });
+
+  const cuts = new Set<number>([from, to]);
+  for (const slow of slows) cuts.add(slow.from).add(slow.to);
+  for (const freeze of freezes) cuts.add(freeze.at);
+  const points = [...cuts].sort((a, b) => a - b);
+  let freezeIndex = 0;
+  for (let index = 0; index < points.length; index += 1) {
+    const at = points[index]!;
+    while (freezeIndex < freezes.length && Math.abs(freezes[freezeIndex]!.at - at) <= EPSILON) {
+      const freeze = freezes[freezeIndex]!;
+      push({ kind: "hold", at, outFrom: out, outTo: out + freeze.hold, label: freeze.label ?? "FREEZE" });
+      freezeIndex += 1;
+    }
+    const next = points[index + 1];
+    if (next === undefined || next - at <= EPSILON) continue;
+    const mid = (at + next) / 2;
+    const slow = slows.find((candidate) => mid >= candidate.from && mid <= candidate.to);
+    const rate = slow?.rate ?? 1;
+    push({ kind: "play", srcFrom: at, srcTo: next, rate, replay: false, outFrom: out, outTo: out + (next - at) / rate, label: slow?.label ?? speedLabel(rate) });
+  }
+  for (const replay of replays) {
+    if (replay.to - replay.from <= EPSILON) continue;
+    push({
+      kind: "play",
+      srcFrom: replay.from,
+      srcTo: replay.to,
+      rate: replay.rate,
+      replay: true,
+      outFrom: out,
+      outTo: out + (replay.to - replay.from) / replay.rate,
+      label: replay.label ?? (replay.rate >= 1 ? "REPLAY" : `REPLAY · ${replay.rate}×`),
+    });
+  }
+  // The flight out starts where the story ended: the moment's last frame.
+  push({ kind: "fly-out", at: to, outFrom: out, outTo: out + fly, label: "FREEZE" });
+  push({ kind: "fade-out", at: to, outFrom: out, outTo: out + fade, label: "FREEZE" });
+  return { from, to, beats, duration: out, fade, fly };
+};
+
+const smooth = (p: number): number => applyEase("ease", p);
+
+/** The moment at one of its own output times (clamped to its length). */
+export const beatAt = (beats: Beats, local: number): BeatMoment => {
+  const t = clamp(local, 0, beats.duration);
+  let beat = beats.beats[beats.beats.length - 1]!;
+  for (const candidate of beats.beats) {
+    if (t <= candidate.outTo + EPSILON) {
+      beat = candidate;
+      break;
+    }
+  }
+  const span = beat.outTo - beat.outFrom;
+  const progress = span <= EPSILON ? 1 : clamp((t - beat.outFrom) / span, 0, 1);
+  const base = { beat, local: t, progress, speed: beat.label };
+  switch (beat.kind) {
+    case "fade-in":
+      return { ...base, scene: beat.at, alpha: progress, hud: 0, flight: { phase: "broadcast-in", p: 0 }, frozen: true, rate: 0 };
+    case "fly-in":
+      return { ...base, scene: beat.at, alpha: 1, hud: smooth(clamp(progress * 1.6 - 0.3, 0, 1)), flight: { phase: "in", p: smooth(progress) }, frozen: true, rate: 0 };
+    case "play":
+      return {
+        ...base,
+        scene: beat.srcFrom + (t - beat.outFrom) * beat.rate,
+        alpha: 1,
+        hud: 1,
+        flight: { phase: "analysis", p: 0 },
+        frozen: false,
+        rate: beat.rate,
+      };
+    case "hold":
+      return { ...base, scene: beat.at, alpha: 1, hud: 1, flight: { phase: "analysis", p: 0 }, frozen: true, rate: 0 };
+    case "fly-out":
+      return { ...base, scene: beat.at, alpha: 1, hud: 1 - smooth(clamp(progress * 1.6, 0, 1)), flight: { phase: "out", p: smooth(progress) }, frozen: true, rate: 0 };
+    case "fade-out":
+      return { ...base, scene: beat.at, alpha: 1 - progress, hud: 0, flight: { phase: "broadcast-out", p: 1 }, frozen: true, rate: 0 };
+  }
+};
+
+/** The first output time of a moment at which its scene shows source time `source` (in the play, not a replay). */
+export const localAtScene = (beats: Beats, source: number): number => {
+  for (const beat of beats.beats) {
+    if (beat.kind === "play" && !beat.replay && source >= beat.srcFrom - EPSILON && source <= beat.srcTo + EPSILON) {
+      return beat.outFrom + (clamp(source, beat.srcFrom, beat.srcTo) - beat.srcFrom) / beat.rate;
+    }
+    if (beat.kind === "hold" && Math.abs(beat.at - source) <= EPSILON) return beat.outFrom;
+  }
+  return source <= beats.from ? 0 : beats.duration;
+};
+
+/** The analysis camera at a scene time: keys held before the first and after the last, glided in between. */
+export const cameraKeyAt = (keys: readonly CameraKey[], t: number): Omit<CameraKey, "t" | "ease"> | null => {
+  const sorted = [...keys].sort((a, b) => a.t - b.t);
+  const first = sorted[0];
+  if (first === undefined) return null;
+  if (sorted.length === 1 || t <= first.t) return first;
+  for (let index = 0; index < sorted.length - 1; index += 1) {
+    const a = sorted[index]!;
+    const b = sorted[index + 1]!;
+    if (t >= a.t && t <= b.t) {
+      const span = b.t - a.t;
+      const p = span <= 0 ? 1 : applyEase(a.ease, (t - a.t) / span);
+      return {
+        target: [a.target[0] + (b.target[0] - a.target[0]) * p, a.target[1] + (b.target[1] - a.target[1]) * p],
+        distance: a.distance + (b.distance - a.distance) * p,
+        height: a.height + (b.height - a.height) * p,
+        angle: a.angle + (b.angle - a.angle) * p,
+      };
+    }
+  }
+  return sorted[sorted.length - 1]!;
+};
+
+// ---------- validation ----------
+
+export type SceneProblem = { path: string; message: string };
+
+const COLOR = /^#[0-9a-fA-F]{6}$/;
+const MAX_TEXT = 120;
+
+type Ctx = { problems: SceneProblem[]; duration: number | null };
+
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+const num = (ctx: Ctx, value: unknown, path: string, min: number, max: number): number | null => {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    ctx.problems.push({ path, message: "must be a number" });
+    return null;
+  }
+  if (value < min || value > max) {
+    ctx.problems.push({ path, message: `must be between ${min} and ${max}` });
+    return null;
+  }
+  return value;
+};
+
+const time = (ctx: Ctx, value: unknown, path: string, range?: { from: number; to: number }): number | null => {
+  const t = num(ctx, value, path, 0, ctx.duration === null ? 3600 : round3(ctx.duration + 0.05));
+  if (t !== null && range !== undefined && (t < range.from - 0.05 || t > range.to + 0.05)) {
+    ctx.problems.push({ path, message: `must lie inside this moment (${range.from}..${range.to})` });
+    return null;
+  }
+  return t;
+};
+
+const oneOf = <T extends string | number>(ctx: Ctx, value: unknown, path: string, options: readonly T[]): T | null => {
+  if (!options.includes(value as T)) {
+    ctx.problems.push({ path, message: `must be one of ${options.map((option) => JSON.stringify(option)).join(", ")}` });
+    return null;
+  }
+  return value as T;
+};
+
+const list = (ctx: Ctx, value: unknown, path: string, max: number): unknown[] | null => {
+  if (!Array.isArray(value)) {
+    ctx.problems.push({ path, message: "must be an array" });
+    return null;
+  }
+  if (value.length > max) {
+    ctx.problems.push({ path, message: `must have at most ${max} entries` });
+    return null;
+  }
+  return value;
+};
+
+const optional = (value: unknown): boolean => value === undefined;
+
+const text = (ctx: Ctx, value: unknown, path: string, required: boolean): void => {
+  if (value === undefined && !required) return;
+  if (typeof value !== "string" || value.length > MAX_TEXT || (required && value.trim() === "")) {
+    ctx.problems.push({ path, message: `must be ${required ? "a non-empty" : "a"} string of at most ${MAX_TEXT} characters` });
+  }
+};
+
+const trackId = (ctx: Ctx, value: unknown, path: string): void => {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) ctx.problems.push({ path, message: "must be a track id (a whole number from the tracking)" });
+};
+
+const pitchPoint = (ctx: Ctx, value: unknown, path: string): void => {
+  if (!Array.isArray(value) || value.length !== 2) {
+    ctx.problems.push({ path, message: "must be a pitch point [x, y] in metres" });
+    return;
+  }
+  num(ctx, value[0], `${path}[0]`, -20, 125);
+  num(ctx, value[1], `${path}[1]`, -20, 88);
+};
+
+const tone = (ctx: Ctx, value: unknown, path: string, options: readonly string[] = TONES): void => {
+  if (value !== undefined) oneOf(ctx, value, path, options);
+};
+
+const only = (ctx: Ctx, value: Record<string, unknown>, path: string, keys: string[], what: string): void => {
+  for (const key of Object.keys(value)) if (!keys.includes(key)) ctx.problems.push({ path: `${path}.${key}`, message: `is not ${what} field` });
+};
+
+/** A {from, to} span inside the moment. */
+const span = (ctx: Ctx, value: Record<string, unknown>, path: string, range: { from: number; to: number }): void => {
+  const from = time(ctx, value["from"], `${path}.from`, range);
+  const to = time(ctx, value["to"], `${path}.to`, range);
+  if (from !== null && to !== null && to < from) ctx.problems.push({ path: `${path}.to`, message: "must not be before from" });
+};
+
+const ref = (ctx: Ctx, value: unknown, path: string): void => {
+  if (!isObject(value)) {
+    ctx.problems.push({ path, message: 'must be {"track": id} or {"point": [x, y]}' });
+    return;
+  }
+  if (value["track"] !== undefined && value["point"] === undefined) trackId(ctx, value["track"], `${path}.track`);
+  else if (value["point"] !== undefined && value["track"] === undefined) pitchPoint(ctx, value["point"], `${path}.point`);
+  else ctx.problems.push({ path, message: 'must be {"track": id} or {"point": [x, y]}' });
+};
+
+const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
+  if (!isObject(value)) {
+    ctx.problems.push({ path, message: "must be an object" });
+    return;
+  }
+  only(
+    ctx,
+    value,
+    path,
+    ["from", "to", "title", "header", "teams", "identities", "corrections", "events", "callouts", "rings", "measurements", "metrics", "camera", "pacing", "inset", "transition"],
+    "a 3D moment",
+  );
+  const from = time(ctx, value["from"], `${path}.from`);
+  const to = time(ctx, value["to"], `${path}.to`);
+  if (from === null || to === null) return;
+  if (to - from < 0.5) {
+    ctx.problems.push({ path: `${path}.to`, message: "must be at least 0.5s after from" });
+    return;
+  }
+  const range = { from, to };
+  text(ctx, value["title"], `${path}.title`, false);
+  if (!optional(value["header"])) list(ctx, value["header"], `${path}.header`, 6)?.forEach((entry, index) => text(ctx, entry, `${path}.header[${index}]`, true));
+  if (value["inset"] !== undefined && typeof value["inset"] !== "boolean") ctx.problems.push({ path: `${path}.inset`, message: "must be true or false" });
+
+  const teams = value["teams"];
+  if (teams !== undefined) {
+    if (!isObject(teams)) ctx.problems.push({ path: `${path}.teams`, message: 'must be an object {"team-a": {...}, "team-b": {...}}' });
+    else
+      for (const [key, look] of Object.entries(teams)) {
+        const lookPath = `${path}.teams.${key}`;
+        if (key !== "team-a" && key !== "team-b") {
+          ctx.problems.push({ path: lookPath, message: 'is not a team; use "team-a" or "team-b"' });
+          continue;
+        }
+        if (!isObject(look)) {
+          ctx.problems.push({ path: lookPath, message: "must be an object {name, colour}" });
+          continue;
+        }
+        only(ctx, look, lookPath, ["name", "colour"], "a team");
+        text(ctx, look["name"], `${lookPath}.name`, false);
+        if (look["colour"] !== undefined && (typeof look["colour"] !== "string" || !COLOR.test(look["colour"]))) {
+          ctx.problems.push({ path: `${lookPath}.colour`, message: 'must be a colour like "#f5c518"' });
+        }
+      }
+  }
+
+  const seen = new Set<number>();
+  list(ctx, value["identities"] ?? [], `${path}.identities`, 200)?.forEach((entry, index) => {
+    const itemPath = `${path}.identities[${index}]`;
+    if (!isObject(entry)) return void ctx.problems.push({ path: itemPath, message: "must be an object" });
+    only(ctx, entry, itemPath, ["track", "team", "number", "label", "focus"], "an identity");
+    trackId(ctx, entry["track"], `${itemPath}.track`);
+    if (typeof entry["track"] === "number") {
+      if (seen.has(entry["track"])) ctx.problems.push({ path: `${itemPath}.track`, message: `names track ${entry["track"]} a second time` });
+      seen.add(entry["track"]);
+    }
+    if (entry["team"] !== undefined) oneOf(ctx, entry["team"], `${itemPath}.team`, TEAM_ROLES);
+    if (entry["number"] !== undefined && (typeof entry["number"] !== "string" || !/^[0-9]{1,3}$/.test(entry["number"]))) {
+      ctx.problems.push({ path: `${itemPath}.number`, message: 'must be a jersey number as a string, like "25"' });
+    }
+    text(ctx, entry["label"], `${itemPath}.label`, false);
+    if (entry["focus"] !== undefined && typeof entry["focus"] !== "boolean") ctx.problems.push({ path: `${itemPath}.focus`, message: "must be true or false" });
+  });
+
+  const corrections = value["corrections"];
+  if (corrections !== undefined) {
+    const cPath = `${path}.corrections`;
+    if (!isObject(corrections)) ctx.problems.push({ path: cPath, message: "must be an object {merge, hide, ball}" });
+    else {
+      only(ctx, corrections, cPath, ["merge", "hide", "ball"], "a corrections");
+      list(ctx, corrections["merge"] ?? [], `${cPath}.merge`, 100)?.forEach((pair, index) => {
+        if (!Array.isArray(pair) || pair.length !== 2) return void ctx.problems.push({ path: `${cPath}.merge[${index}]`, message: "must be a pair [keep, other] of track ids" });
+        trackId(ctx, pair[0], `${cPath}.merge[${index}][0]`);
+        trackId(ctx, pair[1], `${cPath}.merge[${index}][1]`);
+        if (pair[0] === pair[1]) ctx.problems.push({ path: `${cPath}.merge[${index}]`, message: "must name two different tracks" });
+      });
+      list(ctx, corrections["hide"] ?? [], `${cPath}.hide`, 200)?.forEach((id, index) => trackId(ctx, id, `${cPath}.hide[${index}]`));
+      let lastT = -Infinity;
+      list(ctx, corrections["ball"] ?? [], `${cPath}.ball`, 500)?.forEach((key, index) => {
+        const keyPath = `${cPath}.ball[${index}]`;
+        if (!isObject(key)) return void ctx.problems.push({ path: keyPath, message: "must be an object {t, at}" });
+        only(ctx, key, keyPath, ["t", "at"], "a ball key");
+        const t = time(ctx, key["t"], `${keyPath}.t`, range);
+        if (t !== null) {
+          if (t <= lastT) ctx.problems.push({ path: `${keyPath}.t`, message: "ball keys must be in increasing time order" });
+          lastT = t;
+        }
+        pitchPoint(ctx, key["at"], `${keyPath}.at`);
+      });
+    }
+  }
+
+  list(ctx, value["events"] ?? [], `${path}.events`, 100)?.forEach((event, index) => {
+    const itemPath = `${path}.events[${index}]`;
+    if (!isObject(event)) return void ctx.problems.push({ path: itemPath, message: "must be an object" });
+    only(ctx, event, itemPath, ["t", "kind", "by", "to", "label", "tone"], "an event");
+    time(ctx, event["t"], `${itemPath}.t`, range);
+    oneOf(ctx, event["kind"], `${itemPath}.kind`, EVENT_KINDS);
+    if (event["by"] !== null) trackId(ctx, event["by"], `${itemPath}.by`);
+    if (event["to"] !== undefined) trackId(ctx, event["to"], `${itemPath}.to`);
+    text(ctx, event["label"], `${itemPath}.label`, false);
+    tone(ctx, event["tone"], `${itemPath}.tone`);
+  });
+
+  list(ctx, value["callouts"] ?? [], `${path}.callouts`, 100)?.forEach((callout, index) => {
+    const itemPath = `${path}.callouts[${index}]`;
+    if (!isObject(callout)) return void ctx.problems.push({ path: itemPath, message: "must be an object" });
+    only(ctx, callout, itemPath, ["from", "to", "track", "text", "action", "tone"], "a callout");
+    span(ctx, callout, itemPath, range);
+    trackId(ctx, callout["track"], `${itemPath}.track`);
+    text(ctx, callout["text"], `${itemPath}.text`, false);
+    text(ctx, callout["action"], `${itemPath}.action`, false);
+    tone(ctx, callout["tone"], `${itemPath}.tone`);
+  });
+
+  list(ctx, value["rings"] ?? [], `${path}.rings`, 100)?.forEach((ring, index) => {
+    const itemPath = `${path}.rings[${index}]`;
+    if (!isObject(ring)) return void ctx.problems.push({ path: itemPath, message: "must be an object" });
+    only(ctx, ring, itemPath, ["from", "to", "track", "tone"], "a ring");
+    span(ctx, ring, itemPath, range);
+    trackId(ctx, ring["track"], `${itemPath}.track`);
+    tone(ctx, ring["tone"], `${itemPath}.tone`, RING_TONES);
+  });
+
+  list(ctx, value["measurements"] ?? [], `${path}.measurements`, 100)?.forEach((measurement, index) => {
+    const itemPath = `${path}.measurements[${index}]`;
+    if (!isObject(measurement)) return void ctx.problems.push({ path: itemPath, message: "must be an object" });
+    const kind = oneOf(ctx, measurement["kind"], `${itemPath}.kind`, MEASUREMENT_KINDS);
+    span(ctx, measurement, itemPath, range);
+    text(ctx, measurement["label"], `${itemPath}.label`, false);
+    tone(ctx, measurement["tone"], `${itemPath}.tone`);
+    if (kind === "distance") {
+      only(ctx, measurement, itemPath, ["kind", "from", "to", "a", "b", "label", "tone"], "a distance measurement");
+      ref(ctx, measurement["a"], `${itemPath}.a`);
+      ref(ctx, measurement["b"], `${itemPath}.b`);
+    } else if (kind !== null) {
+      only(ctx, measurement, itemPath, ["kind", "from", "to", "track", "label", "tone"], `a ${kind} measurement`);
+      trackId(ctx, measurement["track"], `${itemPath}.track`);
+    }
+  });
+
+  list(ctx, value["metrics"] ?? [], `${path}.metrics`, 50)?.forEach((metric, index) => {
+    const itemPath = `${path}.metrics[${index}]`;
+    if (!isObject(metric)) return void ctx.problems.push({ path: itemPath, message: "must be an object" });
+    only(ctx, metric, itemPath, ["from", "to", "value", "unit", "label", "tone"], "a metric");
+    span(ctx, metric, itemPath, range);
+    if (typeof metric["value"] !== "string" || metric["value"].trim() === "" || metric["value"].length > 12) {
+      ctx.problems.push({ path: `${itemPath}.value`, message: 'must be a short number as a string, like "8.5"' });
+    }
+    if (metric["unit"] !== undefined && (typeof metric["unit"] !== "string" || metric["unit"].length > 8)) {
+      ctx.problems.push({ path: `${itemPath}.unit`, message: 'must be a short unit, like "m" or "s"' });
+    }
+    text(ctx, metric["label"], `${itemPath}.label`, true);
+    tone(ctx, metric["tone"], `${itemPath}.tone`);
+  });
+
+  let lastCameraT = -Infinity;
+  list(ctx, value["camera"] ?? [], `${path}.camera`, 50)?.forEach((key, index) => {
+    const itemPath = `${path}.camera[${index}]`;
+    if (!isObject(key)) return void ctx.problems.push({ path: itemPath, message: "must be an object" });
+    only(ctx, key, itemPath, ["t", "target", "distance", "height", "angle", "ease"], "a camera key");
+    const t = time(ctx, key["t"], `${itemPath}.t`, range);
+    if (t !== null) {
+      if (t <= lastCameraT) ctx.problems.push({ path: `${itemPath}.t`, message: "camera keys must be in increasing time order" });
+      lastCameraT = t;
+    }
+    pitchPoint(ctx, key["target"], `${itemPath}.target`);
+    num(ctx, key["distance"], `${itemPath}.distance`, 5, 150);
+    num(ctx, key["height"], `${itemPath}.height`, 1, 120);
+    num(ctx, key["angle"], `${itemPath}.angle`, -720, 720);
+    oneOf(ctx, key["ease"], `${itemPath}.ease`, EASES);
+  });
+
+  const slows: { from: number; to: number; index: number }[] = [];
+  list(ctx, value["pacing"] ?? [], `${path}.pacing`, 40)?.forEach((pace, index) => {
+    const itemPath = `${path}.pacing[${index}]`;
+    if (!isObject(pace)) return void ctx.problems.push({ path: itemPath, message: "must be an object" });
+    const kind = oneOf(ctx, pace["kind"], `${itemPath}.kind`, PACE_KINDS);
+    text(ctx, pace["label"], `${itemPath}.label`, false);
+    if (kind === "freeze") {
+      only(ctx, pace, itemPath, ["kind", "at", "hold", "label"], "a freeze");
+      time(ctx, pace["at"], `${itemPath}.at`, range);
+      num(ctx, pace["hold"], `${itemPath}.hold`, 0.1, 20);
+    } else if (kind !== null) {
+      only(ctx, pace, itemPath, ["kind", "from", "to", "rate", "label"], `a ${kind}`);
+      span(ctx, pace, itemPath, range);
+      oneOf(ctx, pace["rate"], `${itemPath}.rate`, kind === "slow" ? SCENE_SLOW_RATES : REPLAY_RATES);
+      if (kind === "slow" && typeof pace["from"] === "number" && typeof pace["to"] === "number") slows.push({ from: pace["from"], to: pace["to"], index });
+    }
+  });
+  slows.sort((a, b) => a.from - b.from);
+  for (let index = 1; index < slows.length; index += 1) {
+    if (slows[index]!.from < slows[index - 1]!.to) {
+      ctx.problems.push({ path: `${path}.pacing[${slows[index]!.index}].from`, message: `overlaps the slow stretch pacing[${slows[index - 1]!.index}]` });
+    }
+  }
+
+  const transition = value["transition"];
+  if (transition !== undefined) {
+    if (!isObject(transition)) ctx.problems.push({ path: `${path}.transition`, message: "must be an object {fade, fly}" });
+    else {
+      only(ctx, transition, `${path}.transition`, ["fade", "fly"], "a transition");
+      if (transition["fade"] !== undefined) num(ctx, transition["fade"], `${path}.transition.fade`, 0.1, 2);
+      if (transition["fly"] !== undefined) num(ctx, transition["fly"], `${path}.transition.fly`, 0.3, 5);
+    }
+  }
+
+  // Only once everything above is well formed: a moment's output may not run for ever.
+  if (ctx.problems.length === 0) {
+    const length = momentBeats(range, value as unknown as MomentScene).duration;
+    if (length > MAX_MOMENT_OUTPUT) ctx.problems.push({ path: `${path}.pacing`, message: `makes this moment ${Math.round(length)}s long; at most ${MAX_MOMENT_OUTPUT}s` });
+  }
+};
+
+/**
+ * Checks a 3D scene document. Every problem comes back as a path
+ * (`moments[0].callouts[2].track`) and a message; an empty list means the
+ * document is valid. `clipId` and `durationSeconds` tie it to its clip.
+ */
+export const validateScene3d = (value: unknown, expect: { clipId?: string; durationSeconds?: number } = {}): SceneProblem[] => {
+  if (!isObject(value)) return [{ path: "", message: "must be a JSON object" }];
+  const ctx: Ctx = { problems: [], duration: expect.durationSeconds ?? null };
+  if (value["version"] !== SCENE3D_VERSION) ctx.problems.push({ path: "version", message: `must be ${SCENE3D_VERSION}` });
+  if (typeof value["clipId"] !== "string") ctx.problems.push({ path: "clipId", message: "must be the clip's id" });
+  else if (expect.clipId !== undefined && value["clipId"] !== expect.clipId) {
+    ctx.problems.push({ path: "clipId", message: `must be "${expect.clipId}", the clip this 3D scene belongs to` });
+  }
+  const moments = list(ctx, value["moments"], "moments", 40);
+  moments?.forEach((moment, index) => {
+    const before = ctx.problems.length;
+    const local: Ctx = { problems: [], duration: ctx.duration };
+    validateMoment(local, moment, `moments[${index}]`);
+    ctx.problems.splice(before, 0, ...local.problems);
+  });
+  // Two entries for the same stretch would fight over one 3D moment.
+  const spans = (moments ?? [])
+    .map((moment, index) => (isObject(moment) && typeof moment["from"] === "number" && typeof moment["to"] === "number" ? { from: moment["from"], to: moment["to"], index } : null))
+    .filter((entry): entry is { from: number; to: number; index: number } => entry !== null)
+    .sort((a, b) => a.from - b.from);
+  for (let index = 1; index < spans.length; index += 1) {
+    if (spans[index]!.from < spans[index - 1]!.to - 1e-6) {
+      ctx.problems.push({ path: `moments[${spans[index]!.index}].from`, message: `overlaps moments[${spans[index - 1]!.index}]; one entry per 3D moment` });
+    }
+  }
+  for (const key of Object.keys(value)) if (!["version", "clipId", "moments"].includes(key)) ctx.problems.push({ path: key, message: "is not a 3D scene field" });
+  return ctx.problems;
+};

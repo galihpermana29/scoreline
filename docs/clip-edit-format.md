@@ -111,8 +111,13 @@ Drawings follow the picture through a zoom (they stay on the same players) but k
 |---|---|---|
 | `freeze` | `at` (source s), `hold` (0.1 to 30 output seconds) | The picture stops at `at` for `hold` seconds, then play continues. Several freezes at the same time add up. Audio is silent during a freeze. |
 | `slow` | `from`, `to` (source s, at least 0.1 apart), `rate` (`0.5` or `0.25`) | That stretch plays at `rate` speed, so it lasts `(to - from) / rate` seconds in the edited video. Slow stretches must not overlap each other. |
+| `3d` | `from`, `to` (source s, 1 to 30 apart) | A 3D moment: that stretch becomes a 3D replay on a 3D pitch, told by the clip's 3D scene (`docs/clip-scene3d-format.md`). |
 
 Effects outside the trim are ignored; a slow stretch crossing a trim edge is cut at that edge.
+
+A 3D moment sets its own pace (its 3D scene's slow motion, freezes and replays), so no freeze, slow stretch or other 3D moment may fall inside it: the save answers 422 naming the clashing entry (`time[1].at`: "is inside the 3D moment time[3]").
+A 3D moment crossing a trim edge is cut at that edge, and dropped when less than half a second of it is left.
+Its tracking runs per moment: the editor's Track button (or `POST /api/clips/<id>/track` with `{from, to}`) measures the moment plus a second each side.
 
 ### Notes
 
@@ -263,7 +268,10 @@ The edited video is built from the document by one rule set, the same in the edi
 
 1. Only `trim.start` to `trim.end` plays.
 2. Inside it, slow stretches play at their rate and freezes insert their hold.
-3. The edited video's length is therefore `trim.end - trim.start`, plus every hold, plus the extra time of every slow stretch.
+3. Each 3D moment replaces its stretch with its beats (fade in, fly in, the 3D play with its own pacing, fly out, fade out; see "How a 3D moment plays" in `docs/clip-scene3d-format.md`), so it lasts `2 x fade + 2 x fly + (to - from)` plus its own slow motion, freezes and replays.
+4. The edited video's length is therefore `trim.end - trim.start`, plus every hold, plus the extra time of every slow stretch and every 3D moment.
+
+During a 3D moment the drawings of this document are not drawn: the 3D scene tells that stretch.
 
 A drawing is on screen while the source time is between its `from` and `to`.
 Its fades run in edited-video time, so:
@@ -289,10 +297,16 @@ The edited video is H.264 (yuv420p, BT.709 tags for HD clips) at the clip's own 
 Frames are drawn by the same scene code as the editor (`shared/clip-scene.ts`) and rasterised on the server; the font is the same Barlow SemiBold.
 A 42-second 720p60 clip with every kind of drawing renders in about 30 seconds on an Apple M4.
 
+3D moments are drawn by the app's own 3D page (`/scene3d.html`, the same drawing as the editor's Preview) in headless Chromium, one frame at a time, and stitched into the same encode: the 3D picture replaces the footage, cross-fades over it at the moment's edges, and gets the moment's footage pasted into its inset.
+The Chromium is the newest one Playwright cached (`~/Library/Caches/ms-playwright` or `~/.cache/ms-playwright`, or `PLAYWRIGHT_BROWSERS_PATH`); `SCORELINE_CHROMIUM` names another executable.
+It draws with SwiftShader (software WebGL), so the same document renders the same frames every time.
+A render with no 3D moment never starts a browser.
+
 The sound follows the picture:
 
 - normal stretches keep the clip's sound;
 - freezes are silent for their hold;
+- 3D moments are silent for their whole length;
 - slow stretches keep their sound, slowed with the pitch kept (`atempo`), so voices sound slow, not deep;
 - a clip without sound gives a silent sound track of the right length.
 

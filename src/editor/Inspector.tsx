@@ -1,4 +1,7 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { sceneFor, type Scene3d } from "../../shared/clip-scene3d";
+import { fetchTrackStatus, startTrack, tracksCover, type TrackStatus } from "../api/scene3d";
+import { browsePath } from "../lib/router";
 import {
   clampCamera,
   MAX_FREEZE_HOLD,
@@ -61,7 +64,12 @@ type Props = {
   select: (selection: Selection) => void;
   seal: () => void;
   seek: (source: number) => void;
-  actions: { addCamera: () => void; addFreeze: () => void; addSlow: () => void; addNote: () => void; remove: () => void };
+  actions: { addCamera: () => void; addFreeze: () => void; addSlow: () => void; add3d: () => void; addNote: () => void; remove: () => void };
+  clipId: string;
+  /** The clip's 3D scene (null while loading). */
+  scene: Scene3d | null;
+  /** A tracking run finished: the 3D moments reload their tracking. */
+  onTracked: () => void;
 };
 
 const FILLABLE = new Set(["ellipse", "rect", "zone", "chain", "spotlight"]);
@@ -546,8 +554,100 @@ const CameraPanel = ({ doc, index, duration, change, seal, actions }: Props & { 
   );
 };
 
-const TimePanel = ({ doc, index, duration, change, seal, actions }: Props & { index: number }) => {
+const TRACK_POLL_MS = 1000;
+
+const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, scene, onTracked }: Props & { index: number }) => {
   const effect = doc.time[index]!;
+  const [status, setStatus] = useState<TrackStatus | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const running = status?.state === "running";
+  useEffect(() => {
+    let cancelled = false;
+    let wasRunning = false;
+    const poll = () =>
+      fetchTrackStatus(clipId).then(
+        (next) => {
+          if (cancelled) return;
+          setStatus(next);
+          if (wasRunning && next.state !== "running") onTracked();
+          wasRunning = next.state === "running";
+        },
+        () => undefined,
+      );
+    void poll();
+    const timer = window.setInterval(() => void poll(), TRACK_POLL_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [clipId, onTracked]);
+  if (effect.kind !== "3d") return null;
+  const replace = (field: string, next: typeof effect) =>
+    change({ ...doc, time: doc.time.map((candidate, effectIndex) => (effectIndex === index ? next : candidate)) }, { coalesce: `time-${index}-${field}` });
+  const entry = sceneFor(scene, effect);
+  const covered = status?.state === "done" && tracksCover(status.ranges, effect.from, effect.to);
+  const track = async () => {
+    setError(null);
+    const started = await startTrack(clipId, { from: effect.from, to: effect.to });
+    if (started.ok) setStatus(started.status);
+    else setError(started.message);
+  };
+  const percent = running ? Math.round(status.progress * 100) : 0;
+  return (
+    <div className="ce-panel">
+      <PanelHead title="3D moment" onDelete={actions.remove} />
+      <p className="ce-help">
+        The edited video turns this stretch into a 3D replay: it fades into a 3D pitch with the camera lined up on the picture, flies to an analysis view, plays the moment
+        with its players and ball, then flies back and fades out to the footage. Its sound is silent.
+      </p>
+      <Field label="From">
+        <Seconds value={effect.from} max={effect.to - 1} onChange={(value) => replace("from", { ...effect, from: round3(value) })} onDone={seal} />
+      </Field>
+      <Field label="To">
+        <Seconds value={effect.to} min={effect.from + 1} max={duration} onChange={(value) => replace("to", { ...effect, to: round3(value) })} onDone={seal} />
+      </Field>
+      <h3 className="ce-subhead">Tracking</h3>
+      {running ? (
+        <p className="ce-stat" role="status" aria-live="polite">
+          <span className="ce-render-bar" aria-hidden>
+            <span style={{ width: `${percent}%` }} />
+          </span>{" "}
+          Tracking {percent}% · {status.stage}
+        </p>
+      ) : (
+        <p className="ce-help">
+          {covered
+            ? `Tracked${status?.state === "done" && status.stale ? " (the pitch calibration changed since)" : ""}: the players and ball of this moment are measured.`
+            : status?.state === "failed"
+              ? `The last tracking failed: ${status.message}`
+              : "Not tracked yet: the 3D picture shows the pitch only until this moment is tracked (about a second of work per frame)."}
+        </p>
+      )}
+      {error !== null ? (
+        <p className="ce-help is-error" role="alert">
+          {error}
+        </p>
+      ) : null}
+      <button type="button" className="ce-wide" disabled={running} onClick={() => void track()}>
+        {running ? "Tracking..." : covered ? "Track this moment again" : "Track this moment"}
+      </button>
+      <h3 className="ce-subhead">Scene</h3>
+      <p className="ce-help">
+        {entry === undefined
+          ? "No scene entry: drawn with defaults (every tracked player, the ball and a default camera). Callouts, events and measurements come from the clip's 3D scene (docs/clip-scene3d-format.md)."
+          : `Scene entry${entry.title !== undefined ? ` "${entry.title}"` : ""}: ${entry.callouts?.length ?? 0} callouts, ${entry.events?.length ?? 0} events, ${entry.measurements?.length ?? 0} measurements.`}
+      </p>
+      <a className="ce-wide" href={browsePath({ kind: "clip-3d", id: clipId })} target="_blank" rel="noreferrer">
+        Open the 3D viewer
+      </a>
+    </div>
+  );
+};
+
+const TimePanel = (props: Props & { index: number }) => {
+  const { doc, index, duration, change, seal, actions } = props;
+  const effect = doc.time[index]!;
+  if (effect.kind === "3d") return <Moment3dPanel {...props} />;
   const replace = (field: string, next: typeof effect) =>
     change({ ...doc, time: doc.time.map((candidate, effectIndex) => (effectIndex === index ? next : candidate)) }, { coalesce: `time-${index}-${field}` });
   if (effect.kind === "freeze")
@@ -731,6 +831,9 @@ const EditPanel = ({ doc, now, duration, outputDuration, tool, change, select, s
         </button>
         <button type="button" onClick={actions.addSlow}>
           Slow motion <kbd>W</kbd>
+        </button>
+        <button type="button" onClick={actions.add3d}>
+          3D moment <kbd>3</kbd>
         </button>
         <button type="button" onClick={actions.addNote}>
           Note <kbd>N</kbd>

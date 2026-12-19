@@ -3,6 +3,8 @@ import { clampCamera, pointsAt, round4, type ClipEdit, type EditItem, type Point
 import { calibrationProblem, pitchGuides, pitchMapping, pointLabels, type PitchCalibration, type Vec2 } from "../../shared/clip-pitch";
 import { renderScene, type Lens } from "../../shared/clip-scene";
 import { momentAtSource, type Timeline } from "../../shared/clip-timeline";
+import { Moments3d } from "../scene3d/runtime";
+import { ensureSceneFont, Scene3dView } from "../scene3d/view";
 import type { EditorClock, View } from "./clock";
 import { calibrationOf, createItem, setPointsAt, stampCalibration, updateItem, withCalibration, type Selection } from "./editState";
 import type { Tool } from "./tools";
@@ -15,6 +17,11 @@ import type { Tool } from "./tools";
  * and - while the pitch calibration is selected - its four draggable
  * points over the projected pitch markings and a faint 5 m grid, so the
  * fit can be checked against the real lines.
+ *
+ * Inside a 3D moment (preview only) the 3D picture (src/scene3d/view.ts,
+ * the same drawing the render uses) lies over all of that at the clip's
+ * own size, scaled to the stage, faded in and out by its cross-fade, with
+ * the playing <video> as its inset.
  *
  * The picture updates on every animation frame straight from the clock,
  * without React renders; React only re-renders for document, selection
@@ -53,6 +60,10 @@ type Props = {
   /** A tag or text callout was just placed: the panel focuses its words. */
   onPlacedText: (id: string) => void;
   videoRef: (video: HTMLVideoElement | null) => void;
+  /** The clip's 3D moments, drawn in the preview. */
+  moments3d: Moments3d;
+  /** The clip's own pixel size: the 3D picture is drawn at it. */
+  clipSize: Size;
 };
 
 const HANDLE_R = 6;
@@ -78,7 +89,10 @@ export const Stage = ({
   seal,
   onPlacedText,
   videoRef,
+  moments3d,
+  clipSize,
 }: Props) => {
+  const threeRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const pictureRef = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<HTMLDivElement>(null);
@@ -90,8 +104,8 @@ export const Stage = ({
   // Drag drafts are drawn through the shared renderer too, so they look final.
   const [draft, setDraft] = useState<Point[] | null>(null);
 
-  const live = useRef({ doc, timeline, view, selection, size });
-  live.current = { doc, timeline, view, selection, size };
+  const live = useRef({ doc, timeline, view, selection, size, moments3d, clipSize });
+  live.current = { doc, timeline, view, selection, size, moments3d, clipSize };
 
   // The picture, every frame.
   useEffect(() => {
@@ -99,6 +113,9 @@ export const Stage = ({
     let lastSvg = "";
     let lastTransform = "";
     const canvases = new Map<string, HTMLCanvasElement>();
+    let three: Scene3dView | null = null;
+    let threeShown = false;
+    void ensureSceneFont();
     const loop = (time: number) => {
       clock.tick(time);
       const { doc: current, timeline: currentTimeline, view: currentView, selection: currentSelection, size: currentSize } = live.current;
@@ -120,10 +137,32 @@ export const Stage = ({
         lastTransform = transform;
       }
       drawLenses(scene.lenses, canvases, lensesRef.current, video.current);
+      // The 3D picture, inside a 3D moment of the preview.
+      const state = currentView === "edit" ? null : live.current.moments3d.stateAt(moment);
+      const holder = threeRef.current;
+      if (state !== null && holder !== null) {
+        const { width, height } = live.current.clipSize;
+        if (three === null) {
+          three = new Scene3dView(width, height);
+          holder.replaceChildren(three.canvas);
+        } else three.resize(width, height);
+        three.render(state, video.current);
+        three.canvas.style.opacity = String(state.alpha);
+        if (!threeShown) {
+          holder.style.display = "block";
+          threeShown = true;
+        }
+      } else if (threeShown && holder !== null) {
+        holder.style.display = "none";
+        threeShown = false;
+      }
       frame = requestAnimationFrame(loop);
     };
     frame = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(frame);
+    return () => {
+      cancelAnimationFrame(frame);
+      three?.dispose();
+    };
   }, [clock]);
 
   const editing = view === "edit";
@@ -429,6 +468,7 @@ export const Stage = ({
       </div>
       <div ref={lensesRef} className="ce-lenses" aria-hidden />
       <div ref={sceneRef} className={`ce-scene${editing && tool.gesture === "none" ? " is-hittable" : ""}`} aria-hidden />
+      <div ref={threeRef} className="ce-three" aria-hidden />
       {draftSvg !== null ? <div className="ce-draft" aria-hidden dangerouslySetInnerHTML={{ __html: draftSvg }} /> : null}
       {showHandles ? (
         <svg className="ce-handles" width={size.width} height={size.height} viewBox={`0 0 ${size.width} ${size.height}`} aria-hidden>

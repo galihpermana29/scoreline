@@ -17,6 +17,9 @@
  * Coordinates out of here are source pixels of the frame.
  */
 
+import { readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import ort from "onnxruntime-node";
 
 export type Detection = {
@@ -130,11 +133,24 @@ const cutByTile = (box: readonly number[], tile: Tile, width: number, height: nu
 export type Detector = {
   detect: (rgb: Buffer, width: number, height: number) => Promise<{ people: Detection[]; balls: BallCandidate[] }>;
   tilesPerFrame: (width: number, height: number) => number;
+  /** Frees both sessions and the CoreML models they compiled into the temp folder. */
+  release: () => Promise<void>;
+};
+
+/**
+ * CoreML writes every session's model into the temp folder as
+ * `onnxruntime-*.mlmodelc` folders or `onnxruntime-*.model.mlmodel` files
+ * (up to ~49 MB each) and never removes them.
+ */
+const compiledModels = async (): Promise<Set<string>> => {
+  const names = await readdir(tmpdir()).catch(() => [] as string[]);
+  return new Set(names.filter((name) => name.startsWith("onnxruntime-") && (name.endsWith(".mlmodelc") || name.endsWith(".mlmodel"))));
 };
 
 export const createDetector = async (posePath: string, ballPath: string): Promise<Detector> => {
   // CoreML is 2-3x faster on Apple silicon; elsewhere (the home server's Linux) the CPU provider runs.
   const providers = process.platform === "darwin" ? ["coreml", "cpu"] : ["cpu"];
+  const before = await compiledModels();
   const options: ort.InferenceSession.SessionOptions = { executionProviders: providers, logSeverityLevel: 3 };
   const pose = await ort.InferenceSession.create(posePath, options);
   const ball = await ort.InferenceSession.create(ballPath, options);
@@ -212,5 +228,20 @@ export const createDetector = async (posePath: string, ballPath: string): Promis
     return { people, balls };
   };
 
-  return { detect, tilesPerFrame: (width, height) => { const layout = tileLayout(width, height); return layout.native.length * 2 + layout.far.length; } };
+  const release = async () => {
+    await pose.release().catch(() => undefined);
+    await ball.release().catch(() => undefined);
+    for (const name of await compiledModels()) {
+      if (!before.has(name)) await rm(join(tmpdir(), name), { recursive: true, force: true }).catch(() => undefined);
+    }
+  };
+
+  return {
+    detect,
+    release,
+    tilesPerFrame: (width, height) => {
+      const layout = tileLayout(width, height);
+      return layout.native.length * 2 + layout.far.length;
+    },
+  };
 };

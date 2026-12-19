@@ -100,5 +100,7 @@ export default defineConfig(({ mode }) => {
       endpointRegexPlugin("live-player", /^\/[a-z][a-z]\/player\.html$/, (req) => livePlayerEndpoint(requestFrom(req))),
     ],
     server: { port: 5188, strictPort: true },
+    // The app, plus the page the server's edited-video render drives headless to draw 3D moments.
+    build: { rollupOptions: { input: { main: "index.html", scene3d: "scene3d.html" } } },
   };
 });

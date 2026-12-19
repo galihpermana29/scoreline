@@ -23,6 +23,14 @@
  * silent; slow stretches play the sound slowed to the same rate with its
  * pitch kept (ffmpeg atempo), so the crowd swells instead of growling.
  *
+ * 3D moments (ticket scl-99s.2): inside a 3D moment the output frame comes
+ * from the 3D scene instead - drawn by the app's own three.js view in
+ * headless Chromium (server/scene3d-frames.ts), with the moment's footage
+ * pasted into its inset here - and, during the cross-fades in and out, it
+ * is blended over the footage frame at the moment's first or last frame.
+ * The sound of a 3D moment is silence. A render with no 3D moment never
+ * starts a browser and makes exactly the video it made before.
+ *
  * The frame route's `edit=1` (a still with the drawings and camera) uses
  * the same compositor on one decoded frame.
  *
@@ -32,13 +40,17 @@
 
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
-import { rename, stat, unlink } from "node:fs/promises";
+import { readFile, rename, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { Resvg } from "@resvg/resvg-js";
 import type { ClipEdit } from "../shared/clip-edit.js";
 import { CLIP_FONT_FAMILY, renderScene, type Lens, type Scene } from "../shared/clip-scene.js";
+import type { Scene3d } from "../shared/clip-scene3d.js";
+import { insetRect } from "../shared/clip-scene3d-state.js";
 import { buildTimeline, momentAtOutput, momentAtSource, type Moment, type Timeline } from "../shared/clip-timeline.js";
+import { sliceTracking, type ClipTracking } from "../shared/clip-tracking.js";
 import { runProcess } from "./recorder.js";
+import { openScenePage, type ScenePage } from "./scene3d-frames.js";
 
 export type RenderStatus =
   | { state: "idle" }
@@ -51,12 +63,25 @@ export type RenderStart = { kind: "started"; status: RenderStatus } | { kind: "b
 /** What the renderer needs from the Clip library. */
 export type RenderLibrary = {
   readEdit: (id: string) => Promise<{ edit: ClipEdit; saved: boolean } | null>;
+  readScene3d: (id: string) => Promise<{ scene: Scene3d; saved: boolean } | null>;
+  describe: (id: string) => Promise<{ channel: { label: string | null } } | null>;
   videoPath: (id: string) => string;
   editPath: (id: string) => string;
   editedPath: (id: string) => string;
+  trackingPath: (id: string) => string;
+  scene3dPath: (id: string) => string;
 };
 
-export type RendererConfig = { ffmpeg: string; ffprobe: string; fontFile: string; libraryDir: string };
+export type RendererConfig = {
+  ffmpeg: string;
+  ffprobe: string;
+  fontFile: string;
+  libraryDir: string;
+  /** This server's `/scene3d.html`, which draws 3D moments. */
+  scenePageUrl: string;
+  /** The Chromium executable (`SCORELINE_CHROMIUM`); null = the newest one playwright cached. */
+  chromium: string | null;
+};
 
 /** `matrix` is the YUV matrix the clip's pixels use, in ffmpeg's scale-filter spelling. */
 export type VideoInfo = { width: number; height: number; rate: string; fps: number; hasAudio: boolean; matrix: "bt709" | "bt601" };
@@ -320,7 +345,8 @@ export const audioGraph = (timeline: Timeline, hasAudio: boolean): string => {
   timeline.pieces.forEach((piece, index) => {
     const label = `[p${index}]`;
     labels.push(label);
-    if (piece.kind === "hold") {
+    if (piece.kind !== "play") {
+      // Freezes and 3D moments are silent.
       parts.push(`${silence(piece.outTo - piece.outFrom)}${label}`);
       return;
     }
@@ -330,6 +356,108 @@ export const audioGraph = (timeline: Timeline, hasAudio: boolean): string => {
   });
   parts.push(`${labels.join("")}concat=n=${labels.length}:v=0:a=1,apad,atrim=end=${seconds(timeline.duration)}[a]`);
   return parts.join(";");
+};
+
+// ---------- 3D moments ----------
+
+/** Everything a render or a still needs to draw the clip's 3D moments, loaded once. */
+type ThreeSetup = { page: ScenePage; insets: Map<number, { frames: Buffer[]; rect: ReturnType<typeof insetRect> }> };
+
+/** The 3D pieces of a timeline. */
+const threePieces = (timeline: Timeline) => timeline.pieces.flatMap((piece) => (piece.kind === "3d" ? [piece] : []));
+
+/** Decodes a stretch of the clip, scaled to the inset's size, into memory (one RGBA buffer per frame at the clip's rate). */
+const decodeInset = async (ffmpeg: string, input: string, info: VideoInfo, from: number, to: number, rect: { w: number; h: number }): Promise<Buffer[]> => {
+  const result = await runProcess(
+    ffmpeg,
+    [
+      "-hide_banner", "-loglevel", "error", "-ss", seconds(from), "-i", input, "-t", seconds(to - from + DECODE_TAIL_FRAMES / info.fps),
+      "-an", "-vf", `fps=${info.rate},scale=${rect.w}:${rect.h}:in_color_matrix=${info.matrix}:in_range=tv:flags=area`, "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1",
+    ],
+    120_000,
+  );
+  if (result.code !== 0) throw new Error(`ffmpeg could not read the inset footage: ${result.stderr.trim().slice(-300)}`);
+  const size = rect.w * rect.h * 4;
+  const frames: Buffer[] = [];
+  for (let offset = 0; offset + size <= result.stdout.byteLength; offset += size) frames.push(result.stdout.subarray(offset, offset + size));
+  return frames;
+};
+
+/**
+ * Opens the scene page for a clip's 3D moments and decodes each moment's
+ * inset footage; null when the timeline has no 3D moment (no browser then).
+ */
+const setupThree = async (
+  config: RendererConfig,
+  library: RenderLibrary,
+  id: string,
+  edit: ClipEdit,
+  scene: Scene3d | null,
+  timeline: Timeline,
+  info: VideoInfo,
+): Promise<ThreeSetup | null> => {
+  const pieces = threePieces(timeline);
+  if (pieces.length === 0) return null;
+  const tracking = await readFile(library.trackingPath(id), "utf8").then(
+    (text) => JSON.parse(text) as ClipTracking,
+    () => null,
+  );
+  const description = await library.describe(id);
+  const page = await openScenePage(config.scenePageUrl, config.chromium, {
+    look: { width: info.width, height: info.height, fps: info.fps, insetLabel: `Original · ${description?.channel.label ?? "clip"}` },
+    edit,
+    scene,
+    slices: pieces.map((piece) => ({ from: piece.from, to: piece.to, tracking: tracking === null ? null : sliceTracking(tracking, piece.from, piece.to) })),
+  });
+  try {
+    const rect = insetRect(info.width, info.height);
+    const insets = new Map<number, { frames: Buffer[]; rect: typeof rect }>();
+    for (const piece of pieces) insets.set(piece.index, { frames: await decodeInset(config.ffmpeg, library.videoPath(id), info, piece.from, piece.to, rect), rect });
+    return { page, insets };
+  } catch (error) {
+    await page.close();
+    throw error;
+  }
+};
+
+/**
+ * One 3D output frame into `out`: the scene page's picture, the moment's
+ * footage pasted into its inset, then - during a cross-fade - blended over
+ * the footage frame already in `out`.
+ */
+const composeThree = async (three: ThreeSetup, moment: Moment, output: number, width: number, height: number, fps: number, out: Buffer): Promise<boolean> => {
+  const frame = await three.page.frame(output);
+  if (frame === null || moment.three === undefined) return false;
+  const pixels = frame.pixels;
+  if (pixels.byteLength !== width * height * 4) throw new Error(`The 3D page drew ${pixels.byteLength} bytes for a ${width}x${height} frame.`);
+  const inset = three.insets.get(moment.three.index);
+  if (frame.inset && frame.hud > 0.001 && inset !== undefined && inset.frames.length > 0) {
+    const index = Math.min(inset.frames.length - 1, Math.max(0, Math.floor((frame.source - moment.three.from) * fps + 1e-3)));
+    const source = inset.frames[index]!;
+    const { x, y, w, h } = inset.rect;
+    const a = frame.hud;
+    for (let row = 0; row < h; row += 1) {
+      if (y + row < 0 || y + row >= height) continue;
+      for (let col = 0; col < w; col += 1) {
+        if (x + col < 0 || x + col >= width) continue;
+        const o = ((y + row) * width + x + col) * 4;
+        const i = (row * w + col) * 4;
+        for (let channel = 0; channel < 3; channel += 1) pixels[o + channel] = Math.round(pixels[o + channel]! + (source[i + channel]! - pixels[o + channel]!) * a);
+      }
+    }
+  }
+  const alpha = frame.alpha;
+  if (alpha >= 1) {
+    out.set(pixels);
+    return true;
+  }
+  for (let index = 0; index < out.length; index += 4) {
+    out[index] = Math.round(out[index]! + (pixels[index]! - out[index]!) * alpha);
+    out[index + 1] = Math.round(out[index + 1]! + (pixels[index + 1]! - out[index + 1]!) * alpha);
+    out[index + 2] = Math.round(out[index + 2]! + (pixels[index + 2]! - out[index + 2]!) * alpha);
+    out[index + 3] = 255;
+  }
+  return true;
 };
 
 // ---------- the renderer ----------
@@ -357,6 +485,7 @@ export const createRenderer = (config: RendererConfig, library: RenderLibrary) =
     }
     if (file !== null && file.isFile()) {
       const edit = await stat(library.editPath(id)).catch(() => null);
+      const scene = await stat(library.scene3dPath(id)).catch(() => null);
       const last = finished.get(id);
       return {
         state: "done",
@@ -364,26 +493,30 @@ export const createRenderer = (config: RendererConfig, library: RenderLibrary) =
         sizeBytes: file.size,
         durationSeconds: last?.durationSeconds ?? null,
         renderSeconds: last?.renderSeconds ?? null,
-        // The clip edit changed after this render: the video no longer shows it.
-        stale: edit !== null && edit.mtimeMs > file.mtimeMs,
+        // The clip edit or its 3D scene changed after this render: the video no longer shows it.
+        stale: (edit !== null && edit.mtimeMs > file.mtimeMs) || (scene !== null && scene.mtimeMs > file.mtimeMs),
       };
     }
     return { state: "idle" };
   };
 
-  const run = async (id: string, edit: ClipEdit, job: Job): Promise<void> => {
+  const run = async (id: string, edit: ClipEdit, scene: Scene3d | null, job: Job): Promise<void> => {
     const startedAt = Date.now();
     const input = library.videoPath(id);
     const part = join(config.libraryDir, `.${id}.edited.part.mp4`);
     const children: ChildProcessWithoutNullStreams[] = [];
+    let three: ThreeSetup | null = null;
     job.cancel = () => {
       job.cancelled = true;
       for (const child of children) child.kill("SIGKILL");
+      void three?.page.close();
     };
     try {
       const info = await probeVideo(config.ffprobe, input);
       const { width, height, fps } = info;
-      const timeline = buildTimeline(edit);
+      const timeline = buildTimeline(edit, scene);
+      three = await setupThree(config, library, id, edit, scene, timeline, info);
+      if (job.cancelled) throw new Error("cancelled");
       const totalFrames = Math.max(1, Math.round(timeline.duration * fps));
       const frameBytes = width * height * 4;
 
@@ -436,16 +569,24 @@ export const createRenderer = (config: RendererConfig, library: RenderLibrary) =
       let currentIndex = 0;
       for (let index = 0; index < totalFrames; index += 1) {
         if (job.cancelled) throw new Error("cancelled");
-        const moment = momentAtOutput(timeline, index / fps);
-        const wanted = sourceFrameIndex(moment, timeline, fps);
-        while (currentIndex < wanted) {
-          const frame = await next();
-          if (frame === null) break;
-          current = frame;
-          currentIndex += 1;
+        const output = index / fps;
+        const moment = momentAtOutput(timeline, output);
+        // Inside a 3D moment the footage is only seen during its cross-fades (held at its first or last frame).
+        const footage = moment.three === undefined || moment.three.at.alpha < 1;
+        if (footage) {
+          const wanted = sourceFrameIndex(moment, timeline, fps);
+          while (currentIndex < wanted) {
+            const frame = await next();
+            if (frame === null) break;
+            current = frame;
+            currentIndex += 1;
+          }
+          const drawn = renderScene(edit, timeline, moment, { width, height });
+          composeFrame(current, width, height, drawn, overlay(drawn, width, height), out);
         }
-        const scene = renderScene(edit, timeline, moment, { width, height });
-        composeFrame(current, width, height, scene, overlay(scene, width, height), out);
+        if (moment.three !== undefined) {
+          if (three === null || !(await composeThree(three, moment, output, width, height, fps, out))) throw new Error("A 3D moment's frame could not be drawn.");
+        }
         // The encoder copies the bytes before the callback; wait for the pipe when it is full.
         if (!encoder.stdin.write(Buffer.from(out))) await once(encoder.stdin, "drain");
         job.status = { state: "running", progress: Math.round(((index + 1) / totalFrames) * 1000) / 1000, startedAt: (job.status as { startedAt: string }).startedAt };
@@ -455,6 +596,8 @@ export const createRenderer = (config: RendererConfig, library: RenderLibrary) =
       const [code] = await encoderDone;
       if (job.cancelled) throw new Error("cancelled");
       if (code !== 0) throw new Error(`ffmpeg could not encode the edited video: ${encoderErr.trim().slice(-400) || `exit ${code}`}`);
+      await three?.page.close();
+      three = null;
       await rename(part, library.editedPath(id));
       const renderSeconds = Math.round((Date.now() - startedAt) / 100) / 10;
       finished.set(id, { durationSeconds: Math.round(timeline.duration * 1000) / 1000, renderSeconds });
@@ -462,6 +605,7 @@ export const createRenderer = (config: RendererConfig, library: RenderLibrary) =
       jobs.delete(id);
     } catch (error) {
       for (const child of children) child.kill("SIGKILL");
+      await three?.page.close();
       await unlink(part).catch(() => undefined);
       if (job.cancelled) {
         jobs.delete(id);
@@ -479,12 +623,13 @@ export const createRenderer = (config: RendererConfig, library: RenderLibrary) =
     if (running !== undefined && running.status.state === "running") return { kind: "busy", status: running.status };
     const found = await library.readEdit(id);
     if (found === null) return { kind: "no-clip" };
+    const scene = (await library.readScene3d(id))?.scene ?? null;
     // Checked again after the await: two quick POSTs must not start two renders.
     const raced = jobs.get(id);
     if (raced !== undefined && raced.status.state === "running") return { kind: "busy", status: raced.status };
     const job: Job = { status: { state: "running", progress: 0, startedAt: new Date().toISOString() }, cancel: () => undefined, cancelled: false };
     jobs.set(id, job);
-    void run(id, found.edit, job);
+    void run(id, found.edit, scene, job);
     return { kind: "started", status: job.status };
   };
 
@@ -504,10 +649,11 @@ export const createRenderer = (config: RendererConfig, library: RenderLibrary) =
   const frame = async (id: string, at: { source: number } | { output: number }, outWidth: number | null): Promise<Buffer | null> => {
     const found = await library.readEdit(id);
     if (found === null) return null;
+    const scene = (await library.readScene3d(id))?.scene ?? null;
     const input = library.videoPath(id);
     const info = await probeVideo(config.ffprobe, input);
     const { width, height, fps } = info;
-    const timeline = buildTimeline(found.edit);
+    const timeline = buildTimeline(found.edit, scene);
     const moment = "output" in at ? momentAtOutput(timeline, at.output) : momentAtSource(timeline, at.source);
     // The render's own frame choice: the source frame at the clip's rate, from the trim's start.
     const inside = moment.source >= timeline.trim.start && moment.source <= timeline.trim.end;
@@ -520,9 +666,18 @@ export const createRenderer = (config: RendererConfig, library: RenderLibrary) =
     if (decoded.code !== 0 || decoded.stdout.byteLength < width * height * 4) {
       throw new Error(`ffmpeg could not read the frame: ${decoded.stderr.trim().slice(-300) || `exit ${decoded.code}`}`);
     }
-    const scene = renderScene(found.edit, timeline, moment, { width, height });
+    const drawn = renderScene(found.edit, timeline, moment, { width, height });
     const out = Buffer.allocUnsafe(width * height * 4);
-    composeFrame(decoded.stdout, width, height, scene, rasterise()(scene, width, height), out);
+    composeFrame(decoded.stdout, width, height, drawn, rasterise()(drawn, width, height), out);
+    if (moment.three !== undefined) {
+      // A still inside a 3D moment: one short browser session draws it.
+      const three = await setupThree(config, library, id, found.edit, scene, { ...timeline, pieces: timeline.pieces.filter((piece) => piece.kind === "3d" && piece.index === moment.three!.index) }, info);
+      try {
+        if (three !== null) await composeThree(three, moment, moment.output, width, height, fps, out);
+      } finally {
+        await three?.page.close();
+      }
+    }
     const args = ["-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${width}x${height}`, "-i", "pipe:0"];
     if (outWidth !== null) args.push("-vf", `scale=${Math.round(Math.min(1920, Math.max(64, outWidth)) / 2) * 2}:-2`);
     args.push("-frames:v", "1", "-pix_fmt", "rgb24", "-f", "image2pipe", "-c:v", "png", "pipe:1");

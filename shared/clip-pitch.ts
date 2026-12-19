@@ -313,6 +313,32 @@ const arc = (cx: number, cy: number, r: number, from: number, to: number, segmen
 };
 
 /**
+ * The pitch's painted markings as polylines in pitch metres: touchlines and
+ * goal lines, the halfway line, the centre circle, both penalty boxes, goal
+ * areas and penalty arcs. Arcs come as many points, straight lines as their
+ * corners only.
+ */
+export const pitchMarkings = (): Vec2[][] => {
+  const L = PITCH_LENGTH;
+  const W = PITCH_WIDTH;
+  const lines: Vec2[][] = [
+    [[0, 0], [L, 0], [L, W], [0, W], [0, 0]],
+    [[L / 2, 0], [L / 2, W]],
+    arc(L / 2, MID_Y, 9.15, 0, Math.PI * 2, 64),
+  ];
+  for (const side of [0, 1]) {
+    const x = (depth: number) => (side === 0 ? depth : L - depth);
+    lines.push([[x(0), MID_Y - BOX_HALF], [x(BOX_DEPTH), MID_Y - BOX_HALF], [x(BOX_DEPTH), MID_Y + BOX_HALF], [x(0), MID_Y + BOX_HALF]]);
+    lines.push([[x(0), MID_Y - GOAL_AREA_HALF], [x(GOAL_AREA_DEPTH), MID_Y - GOAL_AREA_HALF], [x(GOAL_AREA_DEPTH), MID_Y + GOAL_AREA_HALF], [x(0), MID_Y + GOAL_AREA_HALF]]);
+    // The penalty arc: the part of the 9.15 m circle around the spot outside the box.
+    const spot = x(11);
+    const half = Math.acos((BOX_DEPTH - 11) / 9.15);
+    lines.push(side === 0 ? arc(spot, MID_Y, 9.15, -half, half, 24) : arc(spot, MID_Y, 9.15, Math.PI - half, Math.PI + half, 24));
+  }
+  return lines;
+};
+
+/**
  * The pitch's painted markings and a faint 5-metre grid, projected into the
  * picture (image polylines) - the editor draws them over the frame so the
  * analyst can see whether the calibration sits on the real lines.
@@ -322,18 +348,7 @@ export const pitchGuides = (mapping: PitchMapping): { markings: Vec2[][]; grid: 
   const W = PITCH_WIDTH;
   const markings: Vec2[][] = [];
   const add = (points: Vec2[], target: Vec2[][] = markings, perSegment = 12) => target.push(...groundPolyline(mapping, points, perSegment));
-  add([[0, 0], [L, 0], [L, W], [0, W], [0, 0]], markings, 24);
-  add([[L / 2, 0], [L / 2, W]], markings, 24);
-  add(arc(L / 2, MID_Y, 9.15, 0, Math.PI * 2, 64), markings, 1);
-  for (const side of [0, 1]) {
-    const x = (depth: number) => (side === 0 ? depth : L - depth);
-    add([[x(0), MID_Y - BOX_HALF], [x(BOX_DEPTH), MID_Y - BOX_HALF], [x(BOX_DEPTH), MID_Y + BOX_HALF], [x(0), MID_Y + BOX_HALF]]);
-    add([[x(0), MID_Y - GOAL_AREA_HALF], [x(GOAL_AREA_DEPTH), MID_Y - GOAL_AREA_HALF], [x(GOAL_AREA_DEPTH), MID_Y + GOAL_AREA_HALF], [x(0), MID_Y + GOAL_AREA_HALF]]);
-    // The penalty arc: the part of the 9.15 m circle around the spot outside the box.
-    const spot = x(11);
-    const half = Math.acos((BOX_DEPTH - 11) / 9.15);
-    add(side === 0 ? arc(spot, MID_Y, 9.15, -half, half, 24) : arc(spot, MID_Y, 9.15, Math.PI - half, Math.PI + half, 24), markings, 1);
-  }
+  for (const line of pitchMarkings()) add(line, markings, line.length > 6 ? 1 : 24);
   const grid: Vec2[][] = [];
   for (let gx = 5; gx < L; gx += 5) add([[gx, 0], [gx, W]], grid, 16);
   for (let gy = 4; gy < W; gy += 5) add([[0, gy], [L, gy]], grid, 24);

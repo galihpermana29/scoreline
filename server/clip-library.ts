@@ -19,6 +19,11 @@
  * The tracking (ticket scl-99s.1, server/clip-track.ts) is
  * `<id>.tracking.json`, deleted with the clip.
  *
+ * The 3D scene (ticket scl-99s.2, docs/clip-scene3d-format.md) is
+ * `<id>.scene3d.json`: the story of each 3D moment of the clip edit,
+ * validated by shared/clip-scene3d.ts and written atomically like the edit;
+ * a clip without one reads as an empty scene. Deleted with the clip.
+ *
  * No auth: the self-hosted deployment has one user on a private LAN.
  */
 
@@ -28,6 +33,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { starterEdit, validateClipEdit, type ClipEdit, type EditProblem } from "../shared/clip-edit.js";
+import { emptyScene3d, validateScene3d, type Scene3d, type SceneProblem } from "../shared/clip-scene3d.js";
 import { runProcess, type ClipDescription } from "./recorder.js";
 
 /** A package id as the recorder mints it: `20261219-013210-4425161-a1b2`. */
@@ -52,12 +58,15 @@ export type EditOutcome =
   | { kind: "invalid"; problems: EditProblem[] }
   | { kind: "no-clip" };
 
+export type Scene3dOutcome = { kind: "saved"; scene: Scene3d } | { kind: "invalid"; problems: SceneProblem[] } | { kind: "no-clip" };
+
 export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } = { ffmpeg: "ffmpeg" }) => {
   const videoPath = (id: string): string => join(libraryDir, `${id}.mp4`);
   const descriptionPath = (id: string): string => join(libraryDir, `${id}.json`);
   const editPath = (id: string): string => join(libraryDir, `${id}.edit.json`);
   const editedPath = (id: string): string => join(libraryDir, `${id}.edited.mp4`);
   const trackingPath = (id: string): string => join(libraryDir, `${id}.tracking.json`);
+  const scene3dPath = (id: string): string => join(libraryDir, `${id}.scene3d.json`);
 
   /** A package's description, or null when it is not a package of this library. */
   const describe = async (id: string): Promise<ClipDescription | null> => {
@@ -101,6 +110,38 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     await writeFile(temp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
     await rename(temp, editPath(id));
     return { kind: "saved", edit: value as ClipEdit };
+  };
+
+  /**
+   * The clip's 3D scene: the saved document, or an empty one (no stories:
+   * every 3D moment plays with defaults). `saved` is false for the empty one.
+   * Null when the clip does not exist.
+   */
+  const readScene3d = async (id: string): Promise<{ scene: Scene3d; saved: boolean } | null> => {
+    const description = await describe(id);
+    if (description === null) return null;
+    const text = await readFile(scene3dPath(id), "utf8").catch(() => null);
+    if (text !== null) {
+      try {
+        const parsed = JSON.parse(text) as unknown;
+        if (validateScene3d(parsed, { clipId: id }).length === 0) return { scene: parsed as Scene3d, saved: true };
+      } catch {
+        // Unreadable: the empty scene stands in until the next save replaces it.
+      }
+    }
+    return { scene: emptyScene3d(id), saved: false };
+  };
+
+  /** Validates against the clip and writes atomically (temp file + rename). */
+  const writeScene3d = async (id: string, value: unknown): Promise<Scene3dOutcome> => {
+    const description = await describe(id);
+    if (description === null) return { kind: "no-clip" };
+    const problems = validateScene3d(value, { clipId: id, durationSeconds: description.clip.durationSeconds });
+    if (problems.length > 0) return { kind: "invalid", problems };
+    const temp = `${scene3dPath(id)}.${process.pid}.${Date.now()}.tmp`;
+    await writeFile(temp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+    await rename(temp, scene3dPath(id));
+    return { kind: "saved", scene: value as Scene3d };
   };
 
   /**
@@ -157,7 +198,7 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
             : {
                 sizeBytes: sizes.get(editedName) ?? 0,
                 renderedAt: new Date(editedAt).toISOString(),
-                stale: (modified.get(`${id}.edit.json`) ?? 0) > editedAt,
+                stale: Math.max(modified.get(`${id}.edit.json`) ?? 0, modified.get(`${id}.scene3d.json`) ?? 0) > editedAt,
               };
         clips.push({ ...description, sizeBytes: sizes.get(`${id}.mp4`) ?? description.sizeBytes, edited });
       } catch {
@@ -168,10 +209,10 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     return { clips, totalBytes };
   };
 
-  /** Removes every file of a package (video, description, edit, edited video, tracking); false when none existed. */
+  /** Removes every file of a package (video, description, edit, edited video, tracking, 3D scene); false when none existed. */
   const remove = async (id: string): Promise<boolean> => {
     const gone = await Promise.all(
-      [videoPath(id), descriptionPath(id), editPath(id), editedPath(id), trackingPath(id)].map((file) =>
+      [videoPath(id), descriptionPath(id), editPath(id), editedPath(id), trackingPath(id), scene3dPath(id)].map((file) =>
         unlink(file).then(
           () => true,
           (error: NodeJS.ErrnoException) => {
@@ -249,7 +290,23 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     });
   };
 
-  return { list, remove, removeEdited, serveVideo, describe, readEdit, writeEdit, frame, videoPath, editPath, editedPath, trackingPath };
+  return {
+    list,
+    remove,
+    removeEdited,
+    serveVideo,
+    describe,
+    readEdit,
+    writeEdit,
+    readScene3d,
+    writeScene3d,
+    frame,
+    videoPath,
+    editPath,
+    editedPath,
+    trackingPath,
+    scene3dPath,
+  };
 };
 
 export type ClipLibrary = ReturnType<typeof createClipLibrary>;

@@ -43,6 +43,8 @@ const CUT_HISTOGRAM = 0.3;
 const CUT_HISTOGRAM_NO_MOTION = 0.05;
 /** Pitch margin (metres) outside which a person is a spectator, coach or ball kid, not a player or official. */
 const OFF_PITCH = 3;
+/** How far (seconds) a range tracking decodes beyond its stretch to reach a calibration to carry the camera from. */
+export const CARRY_SECONDS = 15;
 
 export type TrackOptions = {
   ffmpeg: string;
@@ -54,6 +56,13 @@ export type TrackOptions = {
   fps?: number;
   /** Analyse only the first this-many source seconds (a quick look while tuning); the whole clip when left out. */
   limitSeconds?: number;
+  /**
+   * Track only this stretch of source seconds (a 3D moment plus its margin). People and the ball are
+   * detected inside it only; the decode reaches out to the nearest calibration on each side (at most
+   * CARRY_SECONDS away) so the camera can be carried into the stretch. The document then holds this
+   * stretch alone, with frame indices of the whole clip (server/tracking/merge.ts merges it in).
+   */
+  range?: { from: number; to: number };
   /** 0..1, called often. */
   onProgress?: (progress: number, stage: string) => void;
   isCancelled?: () => boolean;
@@ -79,24 +88,62 @@ type Measured = {
 };
 
 /** The decode pass: camera motion, cut measure, people, ball candidates and torso colours of every analysed frame. */
-const measure = async (options: TrackOptions, fps: number, progress: (value: number, stage: string) => void): Promise<Measured> => {
+/** The frames one run decodes: [first, first + count) of the whole clip's analysis frames, people detected in [detectFirst, detectLast]. */
+export type Window = { first: number; count: number; detectFirst: number; detectLast: number };
+
+/** The decode window of a run: the whole clip, its first seconds, or a range reaching out to the nearest calibrations. */
+const decodeWindow = (options: TrackOptions, fps: number, fullDuration: number): Window => {
+  const total = Math.max(1, Math.floor(fullDuration * fps));
+  if (options.range === undefined) {
+    const count = options.limitSeconds !== undefined ? Math.max(1, Math.min(total, Math.floor(options.limitSeconds * fps))) : total;
+    return { first: 0, count, detectFirst: 0, detectLast: count - 1 };
+  }
+  const detectFirst = Math.max(0, Math.floor(options.range.from * fps));
+  const detectLast = Math.min(total - 1, Math.max(detectFirst, Math.ceil(options.range.to * fps)));
+  const ats = (options.edit === null ? [] : calibrationsOf(options.edit)).map((calibration) => calibration.at).filter((at): at is number => at !== undefined);
+  const before = ats.filter((at) => at * fps <= detectFirst && at * fps >= detectFirst - CARRY_SECONDS * fps).sort((a, b) => b - a)[0];
+  const after = ats.filter((at) => at * fps >= detectLast && at * fps <= detectLast + CARRY_SECONDS * fps).sort((a, b) => a - b)[0];
+  const first = before === undefined ? detectFirst : Math.max(0, Math.floor(before * fps));
+  const last = after === undefined ? detectLast : Math.min(total - 1, Math.ceil(after * fps));
+  return { first, count: last - first + 1, detectFirst, detectLast };
+};
+
+const measure = async (options: TrackOptions, fps: number, progress: (value: number, stage: string) => void, window: Window): Promise<Measured> => {
   const cancelled = options.isCancelled ?? (() => false);
   const log = options.log ?? (() => undefined);
   const [posePath, ballPath] = [await ensureModel(options.modelsDir, POSE_MODEL, log), await ensureModel(options.modelsDir, BALL_MODEL, log)];
   const detector = await createDetector(posePath, ballPath);
+  try {
+    return await measureWith(options, fps, progress, window, detector, cancelled);
+  } finally {
+    await detector.release();
+  }
+};
+
+const measureWith = async (
+  options: TrackOptions,
+  fps: number,
+  progress: (value: number, stage: string) => void,
+  window: Window,
+  detector: Awaited<ReturnType<typeof createDetector>>,
+  cancelled: () => boolean,
+): Promise<Measured> => {
   const cv = await loadOpenCv();
   const info = await probeVideo(options.ffprobe, options.video);
   const { width, height } = info;
-  const fullDuration = await clipDuration(options.ffprobe, options.video);
-  const durationSeconds = options.limitSeconds !== undefined ? Math.min(fullDuration, options.limitSeconds) : fullDuration;
-  const expected = Math.max(1, Math.floor(durationSeconds * fps));
+  const detected = window.detectLast - window.detectFirst + 1;
+  // Progress weighs detected frames (slow) far above camera-only frames (fast).
+  const expected = detected + (window.count - detected) * 0.05;
+  let done = 0;
   const factor = mapFactor(width);
 
   const decoder = spawn(
     options.ffmpeg,
     [
-      "-hide_banner", "-loglevel", "error", "-i", options.video,
-      ...(options.limitSeconds !== undefined ? ["-t", String(options.limitSeconds)] : []),
+      "-hide_banner", "-loglevel", "error",
+      ...(window.first > 0 ? ["-ss", (window.first / fps).toFixed(6)] : []),
+      "-i", options.video,
+      "-frames:v", String(window.count),
       "-an", "-vf", `fps=${fps},scale=in_color_matrix=${info.matrix}:in_range=tv`, "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
     ],
     { stdio: ["pipe", "pipe", "pipe"] },
@@ -116,7 +163,9 @@ const measure = async (options: TrackOptions, fps: number, progress: (value: num
       const rgb = await next();
       if (rgb === null) break;
       const map = toMapFrame(rgb, width, height);
-      const found = await detector.detect(rgb, width, height);
+      const global = window.first + f;
+      const inside = global >= window.detectFirst && global <= window.detectLast;
+      const found = inside ? await detector.detect(rgb, width, height) : { people: [], balls: [] };
       out.people.push(found.people);
       out.balls.push(found.balls);
       out.colours.push(found.people.map((detection) => torsoColour(rgb, width, height, detection)));
@@ -132,7 +181,8 @@ const measure = async (options: TrackOptions, fps: number, progress: (value: num
       // Only the line bits and histogram stay in memory for the camera solve; the grey picture was for motion.
       previous = map;
       out.maps.push({ ...map, gray: new Uint8Array(0) });
-      progress(Math.min(0.9, ((f + 1) / expected) * 0.9), "measuring");
+      done += inside ? 1 : 0.05;
+      progress(Math.min(0.9, (done / expected) * 0.9), "measuring");
     }
   } finally {
     decoder.kill("SIGKILL");
@@ -146,15 +196,15 @@ const measure = async (options: TrackOptions, fps: number, progress: (value: num
  * from that file when it exists and written to it otherwise, so the camera,
  * tracker and ball stages can be re-run in seconds instead of minutes.
  */
-const measureCached = async (options: TrackOptions, fps: number, progress: (value: number, stage: string) => void): Promise<Measured> => {
+const measureCached = async (options: TrackOptions, fps: number, progress: (value: number, stage: string) => void, window: Window): Promise<Measured> => {
   const cache = (process.env["SCORELINE_TRACK_CACHE"] ?? "").trim();
-  if (cache === "") return measure(options, fps, progress);
+  if (cache === "") return measure(options, fps, progress, window);
   const stored = await readFile(cache).catch(() => null);
   if (stored !== null) {
     (options.log ?? (() => undefined))(`measurements read from ${cache}`);
     return deserialize(stored) as Measured;
   }
-  const measured = await measure(options, fps, progress);
+  const measured = await measure(options, fps, progress, window);
   await writeFile(cache, serialize(measured));
   return measured;
 };
@@ -163,11 +213,12 @@ export const trackClip = async (options: TrackOptions): Promise<ClipTracking> =>
   const started = Date.now();
   const fps = options.fps ?? DEFAULT_ANALYSIS_FPS;
   const progress = options.onProgress ?? (() => undefined);
-  const measured = await measureCached(options, fps, progress);
+  const durationSeconds = await clipDuration(options.ffprobe, options.video);
+  const window = decodeWindow(options, fps, durationSeconds);
+  const measured = await measureCached(options, fps, progress, window);
   const { width, height, maps, people, balls, colours } = measured;
   const factor = mapFactor(width);
   const frames = maps.length;
-  const durationSeconds = await clipDuration(options.ffprobe, options.video);
   // A cut: the colour histogram jumps, or jumps less while no single camera motion explains the change.
   const cutScore = measured.jumps.map((jump, f) => (f > 0 && (jump > CUT_HISTOGRAM || (measured.motion[f] === null && jump > CUT_HISTOGRAM_NO_MOTION)) ? 1 : 0));
   const motion = measured.motion.map((m, f) => (cutScore[f] === 1 ? null : m));
@@ -197,7 +248,9 @@ export const trackClip = async (options: TrackOptions): Promise<ClipTracking> =>
   for (const calibration of calibrations) {
     const mapping = pitchMapping(calibration);
     if (mapping === null) continue;
-    const placed = placeCalibration(calibration, mapping.toImage, maps, masked, fps);
+    // A calibration outside this run's decode window cannot anchor anything here.
+    if (calibration.at !== undefined && (calibration.at * fps < window.first - 0.5 || calibration.at * fps > window.first + frames - 0.5)) continue;
+    const placed = placeCalibration(calibration, mapping.toImage, maps, masked, fps, window.first);
     if (!anchors.some((anchor) => anchor.frame === placed.frame)) anchors.push({ ...placed, toImage: mapping.toImage });
   }
   const camera = solveCamera({ frames: maps, motion, masked, shots, anchors });
@@ -279,7 +332,7 @@ export const trackClip = async (options: TrackOptions): Promise<ClipTracking> =>
 
   const seconds = (Date.now() - started) / 1000;
   progress(1, "done");
-  return {
+  const local: ClipTracking = {
     version: TRACKING_VERSION,
     clipId: options.clipId,
     createdAt: new Date().toISOString(),
@@ -317,6 +370,58 @@ export const trackClip = async (options: TrackOptions): Promise<ClipTracking> =>
         detectedBall === 0
           ? "No ball was found: the detector saw no consistent sports-ball candidates."
           : `Ball found in ${detectedBall} of ${frames} frames (${Math.round((detectedBall / frames) * 100)}%), ${ballSamples.length - detectedBall} more interpolated across gaps up to 12 frames. Pitch positions assume the ball is on the ground.`,
+    },
+  };
+  return toClipFrames(local, window, fps, options.range);
+};
+
+/**
+ * A run's document in the whole clip's frame numbers: every index and time
+ * shifted by the decode window's start. A range run keeps only its stretch
+ * (the frames decoded beyond it carried the camera in, nothing more) and
+ * lists it in `ranges`.
+ */
+const toClipFrames = (doc: ClipTracking, window: Window, fps: number, range: TrackOptions["range"]): ClipTracking => {
+  const shift = window.first;
+  if (shift === 0 && range === undefined) return doc;
+  const lo = window.detectFirst - shift;
+  const hi = window.detectLast - shift;
+  const keep = (f: number) => f >= lo && f <= hi;
+  const at = (f: number) => r2((f + shift) / fps);
+  const shotMap = new Map<number, number>();
+  const shots: ClipTracking["shots"] = [];
+  for (const shot of doc.shots) {
+    const firstFrame = Math.max(shot.firstFrame, lo);
+    const lastFrame = Math.min(shot.lastFrame, hi);
+    if (lastFrame < firstFrame) continue;
+    shotMap.set(shot.index, shots.length);
+    shots.push({ index: shots.length, from: at(firstFrame), to: at(lastFrame), firstFrame: firstFrame + shift, lastFrame: lastFrame + shift, anchors: shot.anchors });
+  }
+  const frames = doc.frames.filter((frame) => keep(frame.i)).map((frame) => ({ ...frame, i: frame.i + shift, t: at(frame.i), shot: shotMap.get(frame.shot) ?? 0 }));
+  const tracks = doc.tracks
+    .map((track) => ({ ...track, samples: track.samples.filter((sample) => keep(sample.f)).map((sample) => ({ ...sample, f: sample.f + shift })) }))
+    .filter((track) => track.samples.length > 0)
+    .map((track) => ({ ...track, shot: shotMap.get(track.shot) ?? 0, firstFrame: track.samples[0]!.f, lastFrame: track.samples.at(-1)!.f }));
+  const ballSamples = doc.ball.samples.filter((sample) => keep(sample.f)).map((sample) => ({ ...sample, f: sample.f + shift }));
+  const detected = ballSamples.filter((sample) => sample.source === "detected").length;
+  return {
+    ...doc,
+    analysis: {
+      ...doc.analysis,
+      frames: frames.length,
+      calibrations: doc.analysis.calibrations.map((calibration) => ({ ...calibration, frame: calibration.frame + shift })),
+    },
+    ranges: range === undefined ? undefined : [{ from: at(lo), to: at(hi) }],
+    cuts: doc.cuts.map((cut) => r2(cut + shift / fps)).filter((cut) => cut * fps >= window.detectFirst - 0.5 && cut * fps <= window.detectLast + 0.5),
+    shots,
+    frames,
+    tracks,
+    ball: {
+      samples: ballSamples,
+      note:
+        detected === 0
+          ? "No ball was found: the detector saw no consistent sports-ball candidates."
+          : `Ball found in ${detected} of ${frames.length} frames (${Math.round((detected / Math.max(1, frames.length)) * 100)}%), ${ballSamples.length - detected} more interpolated across gaps up to 12 frames. Pitch positions assume the ball is on the ground.`,
     },
   };
 };
@@ -385,9 +490,10 @@ const placeCalibration = (
   maps: MapFrame[],
   masked: MapBox[][],
   fps: number,
+  first: number,
 ): { frame: number; at: number; located: boolean } => {
   if (calibration.at !== undefined) {
-    const frame = Math.min(maps.length - 1, Math.max(0, Math.round(calibration.at * fps)));
+    const frame = Math.min(maps.length - 1, Math.max(0, Math.round(calibration.at * fps) - first));
     return { frame, at: calibration.at, located: false };
   }
   const scoreAt = (f: number): number => snapToLines(toImage, maps[f]!, masked[f] ?? [], ANCHOR_SNAP)?.score ?? -1;
@@ -408,7 +514,7 @@ const placeCalibration = (
       best = f;
     }
   }
-  return { frame: best, at: r2(best / fps), located: true };
+  return { frame: best, at: r2((best + first) / fps), located: true };
 };
 
 const clipDuration = async (ffprobe: string, file: string): Promise<number> => {

@@ -94,7 +94,21 @@ export type CameraKeyframe = { t: number; x: number; y: number; w: number; ease:
 
 export type Freeze = { kind: "freeze"; at: number; hold: number };
 export type Slow = { kind: "slow"; from: number; to: number; rate: SlowRate };
-export type TimeEffect = Freeze | Slow;
+/**
+ * A 3D moment: inside [from, to] the edited video turns into the 3D scene
+ * of that stretch (docs/clip-scene3d-format.md), with a camera move in and
+ * out. The 3D scene owns the pacing there, so no freeze or slow stretch may
+ * overlap it.
+ */
+export type Moment3d = { kind: "3d"; from: number; to: number };
+export type TimeEffect = Freeze | Slow | Moment3d;
+
+/** A 3D moment's length in source seconds: [min, max]. */
+export const MOMENT3D_SECONDS: [number, number] = [1, 30];
+
+/** The document's 3D moments, in time order. */
+export const moments3dOf = (doc: Pick<ClipEdit, "time">): Moment3d[] =>
+  doc.time.filter((effect): effect is Moment3d => effect.kind === "3d").sort((a, b) => a.from - b.from);
 export const SLOW_RATES = [0.5, 0.25] as const;
 export type SlowRate = (typeof SLOW_RATES)[number];
 
@@ -529,16 +543,19 @@ export const validateClipEdit = (
 
   const effects = list(ctx, value["time"], "time", 100);
   const slows: { from: number; to: number; index: number }[] = [];
+  const freezes: { at: number; index: number }[] = [];
+  const moments: { from: number; to: number; index: number }[] = [];
   effects?.forEach((effect, index) => {
     const path = `time[${index}]`;
     if (!isObject(effect)) {
       ctx.problems.push({ path, message: "must be an object" });
       return;
     }
-    const kind = oneOf(ctx, effect["kind"], `${path}.kind`, ["freeze", "slow"] as const);
+    const kind = oneOf(ctx, effect["kind"], `${path}.kind`, ["freeze", "slow", "3d"] as const);
     if (kind === "freeze") {
-      time(ctx, effect["at"], `${path}.at`);
+      const at = time(ctx, effect["at"], `${path}.at`);
       num(ctx, effect["hold"], `${path}.hold`, 0.1, MAX_FREEZE_HOLD);
+      if (at !== null) freezes.push({ at, index });
     } else if (kind === "slow") {
       const from = time(ctx, effect["from"], `${path}.from`);
       const to = time(ctx, effect["to"], `${path}.to`);
@@ -547,6 +564,19 @@ export const validateClipEdit = (
         if (to - from < 0.1) ctx.problems.push({ path: `${path}.to`, message: "must be at least 0.1s after from" });
         else slows.push({ from, to, index });
       }
+    } else if (kind === "3d") {
+      const from = time(ctx, effect["from"], `${path}.from`);
+      const to = time(ctx, effect["to"], `${path}.to`);
+      if (from !== null && to !== null) {
+        const [min, max] = MOMENT3D_SECONDS;
+        if (to - from < min - 1e-6) ctx.problems.push({ path: `${path}.to`, message: `must be at least ${min}s after from` });
+        else if (to - from > max + 1e-6) ctx.problems.push({ path: `${path}.to`, message: `must be at most ${max}s after from` });
+        else moments.push({ from, to, index });
+      }
+    }
+    if (kind !== null) {
+      const allowed = new Set(kind === "freeze" ? ["kind", "at", "hold"] : kind === "slow" ? ["kind", "from", "to", "rate"] : ["kind", "from", "to"]);
+      for (const key of Object.keys(effect)) if (!allowed.has(key)) ctx.problems.push({ path: `${path}.${key}`, message: `is not a ${kind === "3d" ? "3D moment" : kind} field` });
     }
   });
   slows.sort((a, b) => a.from - b.from);
@@ -555,6 +585,25 @@ export const validateClipEdit = (
     const current = slows[index]!;
     if (current.from < previous.to) {
       ctx.problems.push({ path: `time[${current.index}].from`, message: `overlaps the slow stretch time[${previous.index}]` });
+    }
+  }
+  // Inside a 3D moment the 3D scene owns the pacing: no freeze, slow stretch or other 3D moment there.
+  moments.sort((a, b) => a.from - b.from);
+  for (let index = 0; index < moments.length; index += 1) {
+    const moment = moments[index]!;
+    const previous = moments[index - 1];
+    if (previous !== undefined && moment.from < previous.to) {
+      ctx.problems.push({ path: `time[${moment.index}].from`, message: `overlaps the 3D moment time[${previous.index}]` });
+    }
+    for (const slow of slows) {
+      if (slow.from < moment.to && moment.from < slow.to) {
+        ctx.problems.push({ path: `time[${slow.index}]`, message: `overlaps the 3D moment time[${moment.index}]; inside a 3D moment its 3D scene sets the pace` });
+      }
+    }
+    for (const freeze of freezes) {
+      if (freeze.at >= moment.from - 1e-6 && freeze.at <= moment.to + 1e-6) {
+        ctx.problems.push({ path: `time[${freeze.index}].at`, message: `is inside the 3D moment time[${moment.index}]; inside a 3D moment its 3D scene sets the pace` });
+      }
     }
   }
 

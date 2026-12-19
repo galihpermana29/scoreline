@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { cameraAt, round3, round4, SLOW_RATES, type CameraKeyframe, type ClipEdit, type Style } from "../../shared/clip-edit";
+import type { Scene3d } from "../../shared/clip-scene3d";
 import { buildTimeline } from "../../shared/clip-timeline";
 import { saveClipEdit } from "../api/clipEdit";
+import { fetchScene3d, fetchTrackingSlice } from "../api/scene3d";
+import { Moments3d } from "../scene3d/runtime";
 import { clipTitle, clipVideoUrl, type LibraryClip } from "../api/clips";
 import { Icon } from "../components/icons";
 import { browsePath, navigate } from "../lib/router";
@@ -19,7 +22,9 @@ import { TOOLS, ToolGlyph, toolById, type ToolId } from "./tools";
  * notes - saved as the clip's clip edit (docs/clip-edit-format.md). One
  * state model (document + selection + undo history, editState.ts), one
  * playback clock (clock.ts), one scene renderer shared with the server
- * render (shared/clip-scene.ts). Desktop only.
+ * render (shared/clip-scene.ts). 3D moments (ticket scl-99s.2) preview
+ * through the same 3D drawing as the render (src/scene3d/), from the
+ * clip's 3D scene and each moment's tracking. Desktop only.
  */
 
 type SaveState = { status: "saved" | "pending" | "saving" | "error"; message?: string };
@@ -35,7 +40,49 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
   const edit = useEditState(initial);
   const { doc, selection, change, select, seal, undo, redo } = edit;
   const duration = clip.clip.durationSeconds;
-  const timeline = useMemo(() => buildTimeline(doc), [doc.trim, doc.time]);
+  // The clip's 3D scene (written by the analysis agent, docs/clip-scene3d-format.md): read on open and whenever the window regains focus.
+  const [scene3d, setScene3d] = useState<Scene3d | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    const load = () =>
+      fetchScene3d(clip.id).then(
+        (scene) => {
+          if (!cancelled) setScene3d((current) => (current !== null && JSON.stringify(current) === JSON.stringify(scene) ? current : scene));
+        },
+        () => undefined,
+      );
+    void load();
+    window.addEventListener("focus", load);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", load);
+    };
+  }, [clip.id]);
+  const timeline = useMemo(() => buildTimeline(doc, scene3d), [doc.trim, doc.time, scene3d]);
+  const clipSize = useMemo(() => ({ width: clip.quality.width ?? 1280, height: clip.quality.height ?? 720 }), [clip.quality.width, clip.quality.height]);
+  const [moments3d] = useState(
+    () => new Moments3d({ width: clipSize.width, height: clipSize.height, fps: clip.quality.fps ?? 30, insetLabel: `Original · ${clip.channel.label ?? "clip"}` }),
+  );
+  moments3d.setDocs(doc, scene3d);
+  // Each 3D moment's tracking stretch, loaded when the moment appears or moves and after every tracking run.
+  const [trackedTick, setTrackedTick] = useState(0);
+  const onTracked = useCallback(() => setTrackedTick((value) => value + 1), []);
+  const pieces3d = timeline.pieces.flatMap((piece) => (piece.kind === "3d" ? [`${piece.from}|${piece.to}`] : [])).join(",");
+  useEffect(() => {
+    let cancelled = false;
+    for (const piece of timeline.pieces) {
+      if (piece.kind !== "3d") continue;
+      fetchTrackingSlice(clip.id, piece.from, piece.to).then(
+        (tracking) => {
+          if (!cancelled) moments3d.setTracking(piece.from, piece.to, tracking);
+        },
+        () => undefined,
+      );
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [clip.id, pieces3d, trackedTick, moments3d]);
   const [clock] = useState(() => new EditorClock(timeline, clip.quality.fps));
   const [view, setView] = useState<View>("edit");
   const [toolId, setToolId] = useState<ToolId>("select");
@@ -171,6 +218,18 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
     const time = [...doc.time, { kind: "slow" as const, from: at, to, rate: SLOW_RATES[0] }];
     change({ ...doc, time }, { selection: { kind: "time", index: time.length - 1 } });
   };
+  const add3d = () => {
+    const to = round3(Math.min(duration, at + 3));
+    const blocked = doc.time.some((effect) =>
+      effect.kind === "freeze" ? effect.at > at && effect.at < to : effect.from < to && at < effect.to,
+    );
+    if (blocked || to - at < 1) {
+      flash("A 3D moment needs 1 to 30 seconds clear of freezes, slow stretches and other 3D moments - move the playhead.");
+      return;
+    }
+    const time = [...doc.time, { kind: "3d" as const, from: at, to }];
+    change({ ...doc, time }, { selection: { kind: "time", index: time.length - 1 } });
+  };
   const addNote = () => {
     const notes = [...doc.notes, { t: at, text: "", tags: [] }];
     change({ ...doc, notes }, { selection: { kind: "note", index: notes.length - 1 } });
@@ -275,6 +334,7 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
         else if (key === "c") addCamera();
         else if (key === "f") addFreeze();
         else if (key === "w") addSlow();
+        else if (key === "3") add3d();
         else if (key === "n") addNote();
         else if (key === "i") setTrim("start");
         else if (key === "o") setTrim("end");
@@ -363,6 +423,8 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
             seal={seal}
             onPlacedText={() => setFocusText((value) => value + 1)}
             videoRef={attachVideo}
+            moments3d={moments3d}
+            clipSize={clipSize}
           />
           {view === "preview" ? <span className="ce-preview-flag">Preview · plays like the edited video</span> : null}
           {notice !== null ? (
@@ -423,7 +485,10 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
           select={select}
           seal={seal}
           seek={seek}
-          actions={{ addCamera, addFreeze, addSlow, addNote, remove }}
+          actions={{ addCamera, addFreeze, addSlow, add3d, addNote, remove }}
+          clipId={clip.id}
+          scene={scene3d}
+          onTracked={onTracked}
         />
       </aside>
 
