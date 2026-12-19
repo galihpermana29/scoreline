@@ -13,6 +13,10 @@ node_modules
 dist
 server-dist
 docs
+# ...except the director agent's prompt and the formats it reads at runtime.
+!docs/clip-3d-director.md
+!docs/clip-scene3d-format.md
+!docs/clip-tracking-format.md
 agent-tools
 *.md
 .env

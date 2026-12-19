@@ -20,7 +20,7 @@ ARG VITE_CONVEX_URL=""
 COPY package.json package-lock.json ./
 RUN npm ci
 
-COPY tsconfig.json tsconfig.server.json vite.config.ts index.html ./
+COPY tsconfig.json tsconfig.server.json vite.config.ts index.html scene3d.html ./
 COPY src ./src
 COPY server ./server
 COPY shared ./shared
@@ -49,6 +49,9 @@ COPY --from=build /app/package.json /app/package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/server-dist ./server-dist
+# The director agent reads its committed prompt and copies the two format
+# docs into each workspace (server/clip-direct.ts, paths under <repo>/docs).
+COPY docs/clip-3d-director.md docs/clip-scene3d-format.md docs/clip-tracking-format.md ./docs/
 
 # The clip recorder (server/recorder.ts) remuxes buffered MPEG-TS segments
 # into .mp4 with ffmpeg stream copy (no re-encode) and reads the result's
@@ -60,9 +63,36 @@ COPY --from=build /app/server-dist ./server-dist
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ffmpeg \
   && rm -rf /var/lib/apt/lists/* \
-  && mkdir -p /clips \
-  && chown node:node /clips
+  && mkdir -p /clips /models \
+  && chown node:node /clips /models
 ENV SCORELINE_CLIP_LIBRARY=/clips
+
+# Tracking (server/clip-track.ts) downloads its ONNX models on first use
+# into SCORELINE_MODELS_DIR, pinned by SHA-256 (server/tracking/models.ts).
+# /models is a bind-mounted host folder (docker-compose.yml) so the ~100 MB
+# download happens once, not on every redeploy.
+ENV SCORELINE_MODELS_DIR=/models
+
+# The 3D frames of an edited video (server/scene3d-frames.ts) are drawn by
+# headless Chromium through SwiftShader. playwright-core installs the
+# headless shell build that matches its own version (from the lockfile), plus
+# the system libraries it needs (--with-deps, apt - so as root, before USER),
+# into a fixed folder findChromium() reads via PLAYWRIGHT_BROWSERS_PATH.
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+RUN npx --no-install playwright-core install --with-deps chromium-headless-shell \
+  && rm -rf /var/lib/apt/lists/* \
+  && chmod -R a+rX /ms-playwright
+
+# "Ask the agent" (server/clip-direct.ts) runs Claude Code headless. Pinned
+# so a redeploy never changes the agent under the prompt; the auto-updater is
+# off (the image is the update channel). It signs in with the long-lived
+# CLAUDE_CODE_OAUTH_TOKEN from the service environment (`claude setup-token`)
+# - never baked into the image. Its config and the director's workspaces go
+# to the node user's home and /tmp, both writable by node.
+ARG CLAUDE_CODE_VERSION=2.1.353
+RUN npm install -g --no-audit --no-fund @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} \
+  && npm cache clean --force
+ENV DISABLE_AUTOUPDATER=1
 
 USER node
 EXPOSE 5188

@@ -23,8 +23,9 @@
  *   4. succeeds only when the agent actually saved an entry for the moment.
  *
  * The command is `SCORELINE_CLAUDE` (default `claude`). When it cannot be
- * run, directing is reported unavailable (status `available: false`, POST
- * 503) instead of starting anything.
+ * run or is not signed in (no login and no `CLAUDE_CODE_OAUTH_TOKEN`),
+ * directing is reported unavailable (status `available: false`, POST 503)
+ * with the reason, instead of starting anything.
  */
 
 import { spawn } from "node:child_process";
@@ -132,11 +133,13 @@ const round = (value: number, digits = 2): number => Math.round(value * 10 ** di
 
 // ---------- availability ----------
 
-/** Runs `<claude> --version`; null when it answers, else why it cannot be used. */
-export const checkClaude = (command: string): Promise<string | null> =>
+type Answer = { code: number | null; output: string } | { failed: string };
+
+/** Runs `<claude> <args>` with the agent's environment and a 15 s limit. */
+const runClaude = (command: string, args: string[]): Promise<Answer> =>
   new Promise((resolve) => {
     let settled = false;
-    const done = (value: string | null) => {
+    const done = (value: Answer) => {
       if (!settled) {
         settled = true;
         resolve(value);
@@ -144,31 +147,69 @@ export const checkClaude = (command: string): Promise<string | null> =>
     };
     let child;
     try {
-      child = spawn(command, ["--version"], { stdio: ["ignore", "pipe", "pipe"], env: agentEnv() });
+      child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"], env: agentEnv() });
     } catch (error) {
-      done(`The agent command "${command}" cannot be run: ${error instanceof Error ? error.message : String(error)}.`);
+      done({ failed: `The agent command "${command}" cannot be run: ${error instanceof Error ? error.message : String(error)}.` });
       return;
     }
     let output = "";
     child.stdout?.on("data", (chunk: Buffer) => (output += chunk.toString()));
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
-      done(`The agent command "${command}" did not answer --version within 15 s.`);
+      done({ failed: `The agent command "${command}" did not answer ${args.join(" ")} within 15 s.` });
     }, 15_000);
     child.on("error", (error: NodeJS.ErrnoException) => {
       clearTimeout(timer);
-      done(error.code === "ENOENT" ? `The agent command "${command}" was not found on this server (SCORELINE_CLAUDE).` : `The agent command "${command}" cannot be run: ${error.message}.`);
+      done({
+        failed:
+          error.code === "ENOENT" ? `The agent command "${command}" was not found on this server (SCORELINE_CLAUDE).` : `The agent command "${command}" cannot be run: ${error.message}.`,
+      });
     });
     child.on("close", (code) => {
       clearTimeout(timer);
-      done(code === 0 && /\d+\.\d+/.test(output) ? null : `The agent command "${command}" exited ${code ?? "abnormally"} on --version.`);
+      done({ code, output });
     });
   });
 
-/** The agent's environment: this server's, minus the markers of an enclosing Claude Code session (a nested run refuses to start under them). */
+/**
+ * Checks that `<claude>` runs (`--version`) and is signed in
+ * (`auth status`, which exits non-zero and reports `loggedIn: false` when
+ * there is no login and no `CLAUDE_CODE_OAUTH_TOKEN`/API key); null when
+ * the agent can run, else why it cannot.
+ */
+export const checkClaude = async (command: string): Promise<string | null> => {
+  const version = await runClaude(command, ["--version"]);
+  if ("failed" in version) return version.failed;
+  if (version.code !== 0 || !/\d+\.\d+/.test(version.output)) return `The agent command "${command}" exited ${version.code ?? "abnormally"} on --version.`;
+  const auth = await runClaude(command, ["auth", "status", "--json"]);
+  if ("failed" in auth) return auth.failed;
+  let loggedIn: boolean | null = null;
+  try {
+    const parsed = JSON.parse(auth.output) as { loggedIn?: unknown };
+    if (typeof parsed.loggedIn === "boolean") loggedIn = parsed.loggedIn;
+  } catch {
+    // Not JSON: the exit code decides.
+  }
+  if (loggedIn === false || (loggedIn === null && auth.code !== 0)) {
+    return "Claude Code is installed on this server but not signed in: create a token with `claude setup-token` and set it as CLAUDE_CODE_OAUTH_TOKEN in the service environment.";
+  }
+  return null;
+};
+
+/**
+ * The `CLAUDE_CODE_*` variables that carry sign-in or provider settings
+ * rather than an enclosing session: `CLAUDE_CODE_OAUTH_TOKEN` (the
+ * long-lived token from `claude setup-token`, how the home server signs in),
+ * `CLAUDE_CODE_USE_BEDROCK`/`_VERTEX`/`_FOUNDRY` and the `SKIP_*_AUTH`
+ * switches. They pass through to the agent; every other `CLAUDE_CODE_*` is
+ * a session marker.
+ */
+const AUTH_VARIABLE = /^CLAUDE_CODE_(OAUTH_|USE_|SKIP_[A-Z_]*AUTH$|API_KEY)/;
+
+/** The agent's environment: this server's, minus the markers of an enclosing Claude Code session (a nested run refuses to start under them); sign-in variables are kept. */
 const agentEnv = (): NodeJS.ProcessEnv => {
   const env = { ...process.env };
-  for (const key of Object.keys(env)) if (key === "CLAUDECODE" || key.startsWith("CLAUDE_CODE_")) delete env[key];
+  for (const key of Object.keys(env)) if (key === "CLAUDECODE" || (key.startsWith("CLAUDE_CODE_") && !AUTH_VARIABLE.test(key))) delete env[key];
   return env;
 };
 

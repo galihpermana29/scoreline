@@ -24,6 +24,24 @@
 #                            the container's user (uid 1000, "node"):
 #                              sudo mkdir -p /var/lib/scoreline/clips
 #                              sudo chown 1000:1000 /var/lib/scoreline/clips
+#   SCORELINE_MODELS_HOST    (optional) the HOST folder that keeps the
+#                            tracking's ONNX models (~100 MB, downloaded on
+#                            the first Track and pinned by SHA-256), so a
+#                            redeploy does not download them again. Default
+#                            /var/lib/scoreline/models, same ownership rule:
+#                              sudo mkdir -p /var/lib/scoreline/models
+#                              sudo chown 1000:1000 /var/lib/scoreline/models
+#   CLAUDE_CODE_OAUTH_TOKEN  (optional, secret) signs in the Claude Code CLI
+#                            inside the image for "Ask the agent" (the
+#                            director agent). Create it once with
+#                            `claude setup-token` on any machine signed in to
+#                            the owner's Claude account (valid for a year).
+#                            Without it the editor says the agent is not
+#                            signed in; everything else works.
+#   SCORELINE_DIRECTOR_MODEL (optional) the agent's model, default "opus".
+#   SCORELINE_DIRECTOR_MINUTES / SCORELINE_DIRECTOR_BUDGET_USD (optional)
+#                            one agent run's time limit (default 20) and
+#                            spending cap in US dollars (default 5).
 #   SCORELINE_CLIP_MIN_FREE_MB  (optional) Record refuses with "storage full"
 #                            when the library disk has less free space than
 #                            this (default 2048).
@@ -32,6 +50,12 @@
 #                            media worker, so player mode arms on the LAN
 #                            origin by default. Set it explicitly to
 #                            http://192.168.1.32:5188 for belt-and-braces.
+#
+# Measured on the home server (i7-6500U, 2 cores / 4 threads, 8 GB;
+# 2026-12-19, the 3.4 s 3D moment of a 42 s 720p clip): Track 24 min
+# (CPU inference, ~750 MB), the edited-video render 2.7 min (Chromium on
+# SwiftShader, ~1.4 GB). Both fit next to the live service without a
+# memory limit or a thread cap.
 #
 # The SCORELINE_* lists are secrets of the source network: they live in
 # Dokploy's environment settings, never in this file or the repo.
@@ -55,6 +79,7 @@ services:
       - 8.8.8.8
     volumes:
       - ${SCORELINE_CLIP_LIBRARY_HOST:-/var/lib/scoreline/clips}:/clips
+      - ${SCORELINE_MODELS_HOST:-/var/lib/scoreline/models}:/models
     environment:
       PORT: "5188"
       SCORELINE_CLIP_MIN_FREE_MB: ${SCORELINE_CLIP_MIN_FREE_MB:-2048}
@@ -66,3 +91,7 @@ services:
       # Unset/empty = self-derived from the request origin (the default and
       # recommended setting for this deployment).
       SCORELINE_MEDIA_WORKER_URL: ${SCORELINE_MEDIA_WORKER_URL:-}
+      CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
+      SCORELINE_DIRECTOR_MODEL: ${SCORELINE_DIRECTOR_MODEL:-}
+      SCORELINE_DIRECTOR_MINUTES: ${SCORELINE_DIRECTOR_MINUTES:-}
+      SCORELINE_DIRECTOR_BUDGET_USD: ${SCORELINE_DIRECTOR_BUDGET_USD:-}
