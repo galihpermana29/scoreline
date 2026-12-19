@@ -50,6 +50,7 @@ import { insetRect } from "../shared/clip-scene3d-state.js";
 import { buildTimeline, momentAtOutput, momentAtSource, type Moment, type Timeline } from "../shared/clip-timeline.js";
 import { sliceTracking, type ClipTracking } from "../shared/clip-tracking.js";
 import { runProcess } from "./recorder.js";
+import { startJobProcess, type JobProcess } from "./job-process.js";
 import { openScenePage, type ScenePage } from "./scene3d-frames.js";
 
 export type RenderStatus =
@@ -462,12 +463,152 @@ const composeThree = async (three: ThreeSetup, moment: Moment, output: number, w
 
 // ---------- the renderer ----------
 
-type Job = { status: RenderStatus; cancel: () => void; cancelled: boolean };
+/** A running render's cancel switch: `cancel` is installed by the render, flips `cancelled` and stops its ffmpeg and browser. */
+export type RenderControl = { cancelled: boolean; cancel: () => void };
+
+export type RenderResult = { totalFrames: number; durationSeconds: number; renderSeconds: number };
 
 /** Which source frame (0 = the first frame of the trim, at the clip's rate) an output moment shows. */
 const sourceFrameIndex = (moment: Moment, timeline: Timeline, fps: number): number =>
   Math.max(0, Math.floor((moment.source - timeline.trim.start) * fps + 1e-3));
 
+/** The hidden part file a render writes before it is renamed into place. */
+export const renderPartPath = (libraryDir: string, id: string): string => join(libraryDir, `.${id}.edited.part.mp4`);
+
+/**
+ * Renders the clip's saved edit (or the starter: the trimmed clip as is)
+ * into `<id>.edited.mp4`. Runs inside the job process (server/job-worker.ts),
+ * never in the web server: composing every frame holds the thread it runs on.
+ * Throws "cancelled" when `control.cancel()` stopped it; the part file is gone
+ * either way when it throws.
+ */
+export const renderEditedVideo = async (
+  config: RendererConfig,
+  library: RenderLibrary,
+  id: string,
+  control: RenderControl,
+  onProgress: (progress: number) => void,
+): Promise<RenderResult> => {
+  const found = await library.readEdit(id);
+  if (found === null) throw new Error("No such clip.");
+  const edit = found.edit;
+  const scene = (await library.readScene3d(id))?.scene ?? null;
+  const rasterise = () => createOverlayRasteriser(config.fontFile);
+  const startedAt = Date.now();
+  const input = library.videoPath(id);
+  const part = renderPartPath(config.libraryDir, id);
+  const children: ChildProcessWithoutNullStreams[] = [];
+  let three: ThreeSetup | null = null;
+  control.cancel = () => {
+    control.cancelled = true;
+    for (const child of children) child.kill("SIGKILL");
+    void three?.page.close();
+  };
+  if (control.cancelled) throw new Error("cancelled");
+  try {
+    const info = await probeVideo(config.ffprobe, input);
+    const { width, height, fps } = info;
+    const timeline = buildTimeline(edit, scene);
+    three = await setupThree(config, library, id, edit, scene, timeline, info);
+    if (control.cancelled) throw new Error("cancelled");
+    const totalFrames = Math.max(1, Math.round(timeline.duration * fps));
+    const frameBytes = width * height * 4;
+
+    const decoder = spawn(
+      config.ffmpeg,
+      [
+        "-hide_banner", "-loglevel", "error",
+        "-ss", seconds(timeline.trim.start), "-i", input,
+        "-t", seconds(timeline.trim.end - timeline.trim.start + DECODE_TAIL_FRAMES / fps),
+        "-an", "-vf", `fps=${info.rate},scale=in_color_matrix=${info.matrix}:in_range=tv`, "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1",
+      ],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    children.push(decoder);
+    let decoderErr = "";
+    decoder.stderr.on("data", (chunk: Buffer) => {
+      decoderErr += chunk.toString();
+    });
+    decoder.stdin.end();
+
+    const audioArgs = info.hasAudio ? ["-i", input] : [];
+    const encoder = spawn(
+      config.ffmpeg,
+      [
+        "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${width}x${height}`, "-framerate", info.rate, "-i", "pipe:0",
+        ...audioArgs,
+        "-filter_complex", `[0:v]scale=out_color_matrix=${info.matrix}:out_range=tv,format=yuv420p[v];${audioGraph(timeline, info.hasAudio)}`,
+        "-map", "[v]", "-map", "[a]",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", ...colourTags(info.matrix), "-r", info.rate,
+        "-c:a", "aac", "-b:a", "160k", "-ar", "48000",
+        "-movflags", "+faststart", "-t", seconds(timeline.duration), "-f", "mp4", part,
+      ],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    children.push(encoder);
+    let encoderErr = "";
+    encoder.stderr.on("data", (chunk: Buffer) => {
+      encoderErr += chunk.toString();
+    });
+    encoder.stdout.resume();
+    encoder.stdin.on("error", () => undefined);
+    const encoderDone = once(encoder, "close") as Promise<[number | null]>;
+
+    const next = frameReader(decoder, frameBytes);
+    const overlay = rasterise();
+    const out = Buffer.allocUnsafe(frameBytes);
+    let current: Buffer | null = await next();
+    if (current === null) throw new Error(`ffmpeg decoded no frames: ${decoderErr.trim().slice(-300) || "empty clip"}`);
+    let currentIndex = 0;
+    for (let index = 0; index < totalFrames; index += 1) {
+      if (control.cancelled) throw new Error("cancelled");
+      const output = index / fps;
+      const moment = momentAtOutput(timeline, output);
+      // Inside a 3D moment the footage is only seen during its cross-fades (held at its first or last frame).
+      const footage = moment.three === undefined || moment.three.at.alpha < 1;
+      if (footage) {
+        const wanted = sourceFrameIndex(moment, timeline, fps);
+        while (currentIndex < wanted) {
+          const frame = await next();
+          if (frame === null) break;
+          current = frame;
+          currentIndex += 1;
+        }
+        const drawn = renderScene(edit, timeline, moment, { width, height });
+        composeFrame(current, width, height, drawn, overlay(drawn, width, height), out);
+      }
+      if (moment.three !== undefined) {
+        if (three === null || !(await composeThree(three, moment, output, width, height, fps, out))) throw new Error("A 3D moment's frame could not be drawn.");
+      }
+      // The encoder copies the bytes before the callback; wait for the pipe when it is full.
+      if (!encoder.stdin.write(Buffer.from(out))) await once(encoder.stdin, "drain");
+      onProgress((index + 1) / totalFrames);
+    }
+    encoder.stdin.end();
+    decoder.kill("SIGKILL");
+    const [code] = await encoderDone;
+    if (control.cancelled) throw new Error("cancelled");
+    if (code !== 0) throw new Error(`ffmpeg could not encode the edited video: ${encoderErr.trim().slice(-400) || `exit ${code}`}`);
+    await three?.page.close();
+    three = null;
+    await rename(part, library.editedPath(id));
+    return { totalFrames, durationSeconds: Math.round(timeline.duration * 1000) / 1000, renderSeconds: Math.round((Date.now() - startedAt) / 100) / 10 };
+  } catch (error) {
+    for (const child of children) child.kill("SIGKILL");
+    await three?.page.close();
+    await unlink(part).catch(() => undefined);
+    throw error;
+  }
+};
+
+type Job = { status: RenderStatus; process: JobProcess<RenderResult> | null };
+
+/**
+ * The edited-video jobs of the web server: each render runs in its own
+ * low-priority job process (server/job-process.ts), so the web server only
+ * starts it, relays its progress and kills it when asked.
+ */
 export const createRenderer = (config: RendererConfig, library: RenderLibrary) => {
   const jobs = new Map<string, Job>();
   /** The last finished render per clip, for its output length and render time. */
@@ -500,143 +641,50 @@ export const createRenderer = (config: RendererConfig, library: RenderLibrary) =
     return { state: "idle" };
   };
 
-  const run = async (id: string, edit: ClipEdit, scene: Scene3d | null, job: Job): Promise<void> => {
-    const startedAt = Date.now();
-    const input = library.videoPath(id);
-    const part = join(config.libraryDir, `.${id}.edited.part.mp4`);
-    const children: ChildProcessWithoutNullStreams[] = [];
-    let three: ThreeSetup | null = null;
-    job.cancel = () => {
-      job.cancelled = true;
-      for (const child of children) child.kill("SIGKILL");
-      void three?.page.close();
-    };
-    try {
-      const info = await probeVideo(config.ffprobe, input);
-      const { width, height, fps } = info;
-      const timeline = buildTimeline(edit, scene);
-      three = await setupThree(config, library, id, edit, scene, timeline, info);
-      if (job.cancelled) throw new Error("cancelled");
-      const totalFrames = Math.max(1, Math.round(timeline.duration * fps));
-      const frameBytes = width * height * 4;
-
-      const decoder = spawn(
-        config.ffmpeg,
-        [
-          "-hide_banner", "-loglevel", "error",
-          "-ss", seconds(timeline.trim.start), "-i", input,
-          "-t", seconds(timeline.trim.end - timeline.trim.start + DECODE_TAIL_FRAMES / fps),
-          "-an", "-vf", `fps=${info.rate},scale=in_color_matrix=${info.matrix}:in_range=tv`, "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1",
-        ],
-        { stdio: ["pipe", "pipe", "pipe"] },
-      );
-      children.push(decoder);
-      let decoderErr = "";
-      decoder.stderr.on("data", (chunk: Buffer) => {
-        decoderErr += chunk.toString();
-      });
-      decoder.stdin.end();
-
-      const audioArgs = info.hasAudio ? ["-i", input] : [];
-      const encoder = spawn(
-        config.ffmpeg,
-        [
-          "-hide_banner", "-loglevel", "error", "-y",
-          "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${width}x${height}`, "-framerate", info.rate, "-i", "pipe:0",
-          ...audioArgs,
-          "-filter_complex", `[0:v]scale=out_color_matrix=${info.matrix}:out_range=tv,format=yuv420p[v];${audioGraph(timeline, info.hasAudio)}`,
-          "-map", "[v]", "-map", "[a]",
-          "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", ...colourTags(info.matrix), "-r", info.rate,
-          "-c:a", "aac", "-b:a", "160k", "-ar", "48000",
-          "-movflags", "+faststart", "-t", seconds(timeline.duration), "-f", "mp4", part,
-        ],
-        { stdio: ["pipe", "pipe", "pipe"] },
-      );
-      children.push(encoder);
-      let encoderErr = "";
-      encoder.stderr.on("data", (chunk: Buffer) => {
-        encoderErr += chunk.toString();
-      });
-      encoder.stdout.resume();
-      encoder.stdin.on("error", () => undefined);
-      const encoderDone = once(encoder, "close") as Promise<[number | null]>;
-
-      const next = frameReader(decoder, frameBytes);
-      const overlay = rasterise();
-      const out = Buffer.allocUnsafe(frameBytes);
-      let current: Buffer | null = await next();
-      if (current === null) throw new Error(`ffmpeg decoded no frames: ${decoderErr.trim().slice(-300) || "empty clip"}`);
-      let currentIndex = 0;
-      for (let index = 0; index < totalFrames; index += 1) {
-        if (job.cancelled) throw new Error("cancelled");
-        const output = index / fps;
-        const moment = momentAtOutput(timeline, output);
-        // Inside a 3D moment the footage is only seen during its cross-fades (held at its first or last frame).
-        const footage = moment.three === undefined || moment.three.at.alpha < 1;
-        if (footage) {
-          const wanted = sourceFrameIndex(moment, timeline, fps);
-          while (currentIndex < wanted) {
-            const frame = await next();
-            if (frame === null) break;
-            current = frame;
-            currentIndex += 1;
-          }
-          const drawn = renderScene(edit, timeline, moment, { width, height });
-          composeFrame(current, width, height, drawn, overlay(drawn, width, height), out);
-        }
-        if (moment.three !== undefined) {
-          if (three === null || !(await composeThree(three, moment, output, width, height, fps, out))) throw new Error("A 3D moment's frame could not be drawn.");
-        }
-        // The encoder copies the bytes before the callback; wait for the pipe when it is full.
-        if (!encoder.stdin.write(Buffer.from(out))) await once(encoder.stdin, "drain");
-        job.status = { state: "running", progress: Math.round(((index + 1) / totalFrames) * 1000) / 1000, startedAt: (job.status as { startedAt: string }).startedAt };
-      }
-      encoder.stdin.end();
-      decoder.kill("SIGKILL");
-      const [code] = await encoderDone;
-      if (job.cancelled) throw new Error("cancelled");
-      if (code !== 0) throw new Error(`ffmpeg could not encode the edited video: ${encoderErr.trim().slice(-400) || `exit ${code}`}`);
-      await three?.page.close();
-      three = null;
-      await rename(part, library.editedPath(id));
-      const renderSeconds = Math.round((Date.now() - startedAt) / 100) / 10;
-      finished.set(id, { durationSeconds: Math.round(timeline.duration * 1000) / 1000, renderSeconds });
-      console.log(`${new Date().toISOString()} rendered ${id}: ${totalFrames} frames, ${timeline.duration.toFixed(2)}s of video in ${renderSeconds}s`);
-      jobs.delete(id);
-    } catch (error) {
-      for (const child of children) child.kill("SIGKILL");
-      await three?.page.close();
-      await unlink(part).catch(() => undefined);
-      if (job.cancelled) {
-        jobs.delete(id);
-        return;
-      }
-      const message = error instanceof Error ? error.message : String(error);
-      console.error(`${new Date().toISOString()} render failed for ${id}: ${message}`);
-      job.status = { state: "failed", message, finishedAt: new Date().toISOString() };
-    }
-  };
-
   /** Starts a render of the clip's saved edit (or the starter: the trimmed clip as is). */
   const start = async (id: string): Promise<RenderStart> => {
     const running = jobs.get(id);
     if (running !== undefined && running.status.state === "running") return { kind: "busy", status: running.status };
     const found = await library.readEdit(id);
     if (found === null) return { kind: "no-clip" };
-    const scene = (await library.readScene3d(id))?.scene ?? null;
     // Checked again after the await: two quick POSTs must not start two renders.
     const raced = jobs.get(id);
     if (raced !== undefined && raced.status.state === "running") return { kind: "busy", status: raced.status };
-    const job: Job = { status: { state: "running", progress: 0, startedAt: new Date().toISOString() }, cancel: () => undefined, cancelled: false };
+    const startedAt = new Date().toISOString();
+    const job: Job = { status: { state: "running", progress: 0, startedAt }, process: null };
     jobs.set(id, job);
-    void run(id, found.edit, scene, job);
+    const child = startJobProcess<RenderResult>({ kind: "render", config, id }, (message) => {
+      if (message.type === "progress" && job.status.state === "running") {
+        job.status = { state: "running", progress: Math.round(message.progress * 1000) / 1000, startedAt };
+      }
+    });
+    job.process = child;
+    child.result.then(
+      (result) => {
+        if (jobs.get(id) !== job) return;
+        finished.set(id, { durationSeconds: result.durationSeconds, renderSeconds: result.renderSeconds });
+        console.log(`${new Date().toISOString()} rendered ${id}: ${result.totalFrames} frames, ${result.durationSeconds.toFixed(2)}s of video in ${result.renderSeconds}s`);
+        jobs.delete(id);
+      },
+      async (error: unknown) => {
+        // A killed process cannot clean up after itself: its part file goes here.
+        await unlink(renderPartPath(config.libraryDir, id)).catch(() => undefined);
+        if (child.killed || jobs.get(id) !== job) {
+          if (jobs.get(id) === job) jobs.delete(id);
+          return;
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        console.error(`${new Date().toISOString()} render failed for ${id}: ${message}`);
+        job.status = { state: "failed", message, finishedAt: new Date().toISOString() };
+      },
+    );
     return { kind: "started", status: job.status };
   };
 
-  /** Stops a running render (the clip is being deleted); its part file is removed. */
+  /** Stops a running render (the clip is being deleted): its job process is killed and its part file removed. */
   const cancel = (id: string): void => {
     const job = jobs.get(id);
-    if (job !== undefined) job.cancel();
+    job?.process?.kill();
     jobs.delete(id);
     finished.delete(id);
   };

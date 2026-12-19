@@ -6,14 +6,23 @@
  * `--seconds N` analyses only the first N seconds (a quick look while tuning).
  */
 
+import { setPriority } from "node:os";
 import { fileURLToPath } from "node:url";
 import { createClipLibrary, isPackageId } from "./clip-library.js";
 import { modelsDirFrom, runTracking } from "./clip-track.js";
+import { jobNiceFrom } from "./job-process.js";
 import { recorderConfigFrom } from "./recorder.js";
 
 const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 
 const main = async (): Promise<number> => {
+  // The CLI is its own process already; it runs at the same low priority as the server's job processes
+  // (set before onnxruntime makes its threads, which inherit it).
+  try {
+    setPriority(0, jobNiceFrom(process.env));
+  } catch {
+    // Best effort.
+  }
   const args = process.argv.slice(2);
   const limitAt = args.indexOf("--seconds");
   const limitSeconds = limitAt >= 0 ? Number.parseFloat(args[limitAt + 1] ?? "") : undefined;

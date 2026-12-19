@@ -17,8 +17,9 @@
  * Coordinates out of here are source pixels of the frame.
  */
 
+import { readFileSync } from "node:fs";
 import { readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import ort from "onnxruntime-node";
 
@@ -147,11 +148,48 @@ const compiledModels = async (): Promise<Set<string>> => {
   return new Set(names.filter((name) => name.startsWith("onnxruntime-") && (name.endsWith(".mlmodelc") || name.endsWith(".mlmodel"))));
 };
 
+/** Physical cores from Linux's /proc/cpuinfo (distinct physical id + core id pairs); null elsewhere. */
+const physicalCores = (): number | null => {
+  try {
+    const cores = new Set<string>();
+    let socket = "0";
+    for (const line of readFileSync("/proc/cpuinfo", "utf8").split("\n")) {
+      const [key, value] = line.split(":").map((part) => part.trim());
+      if (key === "physical id") socket = value ?? "0";
+      else if (key === "core id") cores.add(`${socket}:${value ?? ""}`);
+    }
+    return cores.size > 0 ? cores.size : null;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * How many threads one inference may use (ticket scl-eyt.1):
+ * `SCORELINE_ONNX_THREADS`, else one per physical core and never every
+ * hardware thread, so a Track always leaves one free for the web server and
+ * live streams. Physical, not hardware threads: on the home server (2 cores,
+ * 4 threads) a third thread shares a core with another and made Track ~16%
+ * slower (1606 s against 1378 s with 2, the same output).
+ */
+export const onnxThreadsFrom = (env: Record<string, string | undefined>): number => {
+  const set = Number.parseInt((env["SCORELINE_ONNX_THREADS"] ?? "").trim(), 10);
+  if (Number.isFinite(set) && set > 0) return set;
+  const threads = availableParallelism();
+  return Math.max(1, Math.min(physicalCores() ?? threads, threads - 1));
+};
+
 export const createDetector = async (posePath: string, ballPath: string): Promise<Detector> => {
   // CoreML is 2-3x faster on Apple silicon; elsewhere (the home server's Linux) the CPU provider runs.
   const providers = process.platform === "darwin" ? ["coreml", "cpu"] : ["cpu"];
   const before = await compiledModels();
-  const options: ort.InferenceSession.SessionOptions = { executionProviders: providers, logSeverityLevel: 3 };
+  const options: ort.InferenceSession.SessionOptions = {
+    executionProviders: providers,
+    logSeverityLevel: 3,
+    intraOpNumThreads: onnxThreadsFrom(process.env),
+    // The sessions run their graphs sequentially (the default), so one inter-op thread is all they use.
+    interOpNumThreads: 1,
+  };
   const pose = await ort.InferenceSession.create(posePath, options);
   const ball = await ort.InferenceSession.create(ballPath, options);
   const poseInput = pose.inputNames[0]!;

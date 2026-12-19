@@ -45,6 +45,16 @@
 #   SCORELINE_CLIP_MIN_FREE_MB  (optional) Record refuses with "storage full"
 #                            when the library disk has less free space than
 #                            this (default 2048).
+#   SCORELINE_ONNX_THREADS   (optional) threads one tracking inference may
+#                            use. Default: one per physical core, never every
+#                            hardware thread (2 on the home server), so a
+#                            Track never takes the whole CPU from the web
+#                            server and live streams. 3 made Track ~16%
+#                            slower there (hyperthread siblings).
+#   SCORELINE_JOB_NICE       (optional) the CPU niceness (0-19) of the
+#                            processes Track and the edited-video render run
+#                            in, default 10: they yield to the web server and
+#                            the live streams whenever the CPU is full.
 #   SCORELINE_MEDIA_WORKER_URL  (optional) when unset, /api/config serves the
 #                            request's own origin - this service IS the
 #                            media worker, so player mode arms on the LAN
@@ -52,10 +62,12 @@
 #                            http://192.168.1.32:5188 for belt-and-braces.
 #
 # Measured on the home server (i7-6500U, 2 cores / 4 threads, 8 GB;
-# 2026-12-19, the 3.4 s 3D moment of a 42 s 720p clip): Track 24 min
+# 2026-12-19, the 3.4 s 3D moment of a 42 s 720p clip): Track 23 min
 # (CPU inference, ~750 MB), the edited-video render 2.7 min (Chromium on
-# SwiftShader, ~1.4 GB). Both fit next to the live service without a
-# memory limit or a thread cap.
+# SwiftShader, ~1.4 GB). Both run in their own processes at nice 10
+# (ticket scl-eyt.1): /api/config answers in ~10 ms (p95 ~17 ms) while
+# they run, against ~0.6 s (p95 ~1.2 s) when Track ran inside the web
+# server. Both fit next to the live service without a memory limit.
 #
 # The SCORELINE_* lists are secrets of the source network: they live in
 # Dokploy's environment settings, never in this file or the repo.
@@ -95,3 +107,5 @@ services:
       SCORELINE_DIRECTOR_MODEL: ${SCORELINE_DIRECTOR_MODEL:-}
       SCORELINE_DIRECTOR_MINUTES: ${SCORELINE_DIRECTOR_MINUTES:-}
       SCORELINE_DIRECTOR_BUDGET_USD: ${SCORELINE_DIRECTOR_BUDGET_USD:-}
+      SCORELINE_ONNX_THREADS: ${SCORELINE_ONNX_THREADS:-}
+      SCORELINE_JOB_NICE: ${SCORELINE_JOB_NICE:-}

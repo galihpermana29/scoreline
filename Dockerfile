@@ -46,7 +46,11 @@ WORKDIR /app
 # the lockfile next to the other production dependencies (client-only ones
 # like react ride along unused; the lock stays the single source of truth).
 COPY --from=build /app/package.json /app/package-lock.json ./
-RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
+# onnxruntime-node (tracking) ships its prebuilt binaries for every platform
+# in the one package; this image only ever loads linux's, so the darwin and
+# win32 ones (~220 MB) go. The lockfile and the Mac dev install are untouched.
+RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force \
+  && rm -rf node_modules/onnxruntime-node/bin/napi-v*/darwin node_modules/onnxruntime-node/bin/napi-v*/win32
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/server-dist ./server-dist
 # The director agent reads its committed prompt and copies the two format

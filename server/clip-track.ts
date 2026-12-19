@@ -11,8 +11,10 @@
  *
  * One tracking at a time across the whole library: it keeps every CPU core
  * (or the Apple Neural Engine) busy for minutes, and two at once would
- * only both be slower. The job state lives in memory; the finished
- * document on disk (written as a hidden part file, renamed when done).
+ * only both be slower. The web server runs each one in its own
+ * low-priority job process (server/job-process.ts, ticket scl-eyt.1) and
+ * keeps only the job state, in memory; the finished document lands on disk
+ * (written as a hidden part file, renamed when done).
  */
 
 import { readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
@@ -20,6 +22,7 @@ import { join } from "node:path";
 import type { ClipEdit } from "../shared/clip-edit.js";
 import type { ClipTracking } from "../shared/clip-tracking.js";
 import { mergeTracking } from "./tracking/merge.js";
+import { startJobProcess, type JobProcess } from "./job-process.js";
 import { trackClip } from "./tracking/pipeline.js";
 
 /** A stretch of source seconds to track; the whole clip when absent. */
@@ -56,12 +59,17 @@ export type TrackLibrary = {
 
 export type TrackerConfig = { ffmpeg: string; ffprobe: string; modelsDir: string; libraryDir: string };
 
-type Job = { status: TrackStatus; cancelled: boolean };
+type Job = { status: TrackStatus; process: JobProcess<TrackResult> | null };
 
 /**
  * Tracks one clip to its tracking document: the shared body of the job and
  * the CLI. Returns the run's seconds and frames per second.
  */
+export type TrackResult = { seconds: number; framesPerSecond: number; frames: number; tracks: number; ballFrames: number; cuts: number[] };
+
+/** The hidden part file a tracking run in process `pid` writes before it is renamed into place. */
+export const trackingPartPath = (libraryDir: string, id: string, pid: number): string => join(libraryDir, `.${id}.tracking.${pid}.part`);
+
 export const runTracking = async (
   config: TrackerConfig,
   library: TrackLibrary,
@@ -74,10 +82,10 @@ export const runTracking = async (
     /** Track this stretch only and merge it into the clip's tracking. */
     range?: TrackRange;
   } = {},
-): Promise<{ seconds: number; framesPerSecond: number; frames: number; tracks: number; ballFrames: number; cuts: number[] }> => {
+): Promise<TrackResult> => {
   const found = await library.readEdit(id);
   if (found === null) throw new Error("No such clip.");
-  const part = join(config.libraryDir, `.${id}.tracking.${process.pid}.part`);
+  const part = trackingPartPath(config.libraryDir, id, process.pid);
   try {
     const measured = await trackClip({
       ffmpeg: config.ffmpeg,
@@ -152,27 +160,29 @@ export const createTrackingJobs = (config: TrackerConfig, library: TrackLibrary)
     if ((await library.readEdit(id)) === null) return { kind: "no-clip" };
     const raced = running();
     if (raced !== null) return { kind: "busy", status: raced[1].status, clipId: raced[0] };
-    const job: Job = { status: { state: "running", progress: 0, stage: "starting", startedAt: new Date().toISOString(), range: range ?? null }, cancelled: false };
+    const startedAt = new Date().toISOString();
+    const job: Job = { status: { state: "running", progress: 0, stage: "starting", startedAt, range: range ?? null }, process: null };
     jobs.set(id, job);
-    const startedAt = (job.status as { startedAt: string }).startedAt;
-    void runTracking(config, library, id, {
-      onProgress: (progress, stage) => {
-        if (job.status.state === "running") job.status = { state: "running", progress: Math.round(progress * 1000) / 1000, stage, startedAt, range: range ?? null };
-      },
-      isCancelled: () => job.cancelled,
-      log: (line) => console.log(`${new Date().toISOString()} track ${id}: ${line}`),
-      ...(range !== undefined ? { range } : {}),
-    }).then(
+    const child = startJobProcess<TrackResult>({ kind: "track", config, id, range: range ?? null }, (message) => {
+      if (message.type === "progress" && job.status.state === "running") {
+        job.status = { state: "running", progress: Math.round(message.progress * 1000) / 1000, stage: message.stage, startedAt, range: range ?? null };
+      }
+    });
+    job.process = child;
+    child.result.then(
       (result) => {
+        if (jobs.get(id) !== job) return;
         finished.set(id, { seconds: result.seconds, framesPerSecond: result.framesPerSecond });
         console.log(
           `${new Date().toISOString()} tracked ${id}: ${result.frames} frames in ${result.seconds}s (${result.framesPerSecond} fps), ${result.tracks} tracks, ball in ${result.ballFrames} frames, cuts ${result.cuts.join(", ") || "none"}`,
         );
         jobs.delete(id);
       },
-      (error: unknown) => {
-        if (job.cancelled) {
-          jobs.delete(id);
+      async (error: unknown) => {
+        // A killed process cannot clean up after itself: its part file goes here.
+        if (child.pid !== undefined) await unlink(trackingPartPath(config.libraryDir, id, child.pid)).catch(() => undefined);
+        if (child.killed || jobs.get(id) !== job) {
+          if (jobs.get(id) === job) jobs.delete(id);
           return;
         }
         const message = error instanceof Error ? error.message : String(error);
@@ -183,13 +193,13 @@ export const createTrackingJobs = (config: TrackerConfig, library: TrackLibrary)
     return { kind: "started", status: job.status };
   };
 
-  /** Stops a running tracking of the clip (it is being deleted). */
+  /** Stops a running tracking of the clip (it is being deleted, or the director gave up): its job process is killed. */
   const cancel = (id: string): void => {
     const job = jobs.get(id);
-    if (job !== undefined) job.cancelled = true;
+    // The job stays listed (and blocks another tracking) until its process has exited.
+    job?.process?.kill();
     finished.delete(id);
   };
-
   return { start, status, cancel };
 };
 
