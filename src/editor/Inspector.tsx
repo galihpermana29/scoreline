@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { sceneFor, type Scene3d } from "../../shared/clip-scene3d";
-import { fetchTrackStatus, startTrack, tracksCover, type TrackStatus } from "../api/scene3d";
+import { fetchDirectStatus, fetchTrackStatus, startDirect, startTrack, tracksCover, type DirectStatus, type TrackStatus } from "../api/scene3d";
 import { browsePath } from "../lib/router";
 import {
   clampCamera,
@@ -70,6 +70,8 @@ type Props = {
   scene: Scene3d | null;
   /** A tracking run finished: the 3D moments reload their tracking. */
   onTracked: () => void;
+  /** The director agent saved a moment's scene entry: the scene (and tracking) reload. */
+  onDirected: () => void;
 };
 
 const FILLABLE = new Set(["ellipse", "rect", "zone", "chain", "spotlight"]);
@@ -556,7 +558,114 @@ const CameraPanel = ({ doc, index, duration, change, seal, actions }: Props & { 
 
 const TRACK_POLL_MS = 1000;
 
-const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, scene, onTracked }: Props & { index: number }) => {
+const DIRECT_POLL_MS = 1500;
+
+const elapsed = (since: string, now: number): string => {
+  const seconds = Math.max(0, Math.round((now - Date.parse(since)) / 1000));
+  return seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)} min ${String(seconds % 60).padStart(2, "0")} s`;
+};
+
+/**
+ * "Ask the agent" (ticket scl-99s.3): the director agent writes this 3D
+ * moment's scene entry from the notes inside it, tracking the moment first
+ * when it has no fresh tracking. One run at a time; the panel follows it.
+ */
+const DirectorSection = ({ clipId, from, to, notes, onDirected }: { clipId: string; from: number; to: number; notes: number; onDirected: () => void }) => {
+  const [status, setStatus] = useState<DirectStatus | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+  const job = status?.job;
+  useEffect(() => {
+    let cancelled = false;
+    let wasRunning = false;
+    const poll = () =>
+      fetchDirectStatus(clipId).then(
+        (next) => {
+          if (cancelled) return;
+          setStatus(next);
+          setNow(Date.now());
+          if (wasRunning && next.job.state !== "running") onDirected();
+          wasRunning = next.job.state === "running";
+        },
+        () => undefined,
+      );
+    void poll();
+    const timer = window.setInterval(() => void poll(), DIRECT_POLL_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [clipId, onDirected]);
+  const mine = job !== undefined && job.state !== "idle" && Math.abs(job.range.from - from) < 1e-3 && Math.abs(job.range.to - to) < 1e-3;
+  const ask = async () => {
+    setError(null);
+    const started = await startDirect(clipId, { from, to });
+    if (started.ok) setStatus(started.status);
+    else setError(started.message);
+  };
+  const unavailable = status !== null && !status.available;
+  let progress: ReactNode = null;
+  if (job?.state === "running" && mine) {
+    progress = (
+      <p className="ce-stat" role="status" aria-live="polite">
+        <span className={`ce-render-bar${job.progress === null ? " is-busy" : ""}`} aria-hidden>
+          <span style={{ width: job.progress === null ? "100%" : `${Math.round(job.progress * 100)}%` }} />
+        </span>{" "}
+        {job.stage}
+        {job.phase === "directing" && job.steps > 0 ? ` · ${job.steps} steps` : ""} · {elapsed(job.startedAt, now)}
+      </p>
+    );
+  } else if (job?.state === "running") {
+    progress = (
+      <p className="ce-help" role="status">
+        The agent is directing another moment ({job.range.from}-{job.range.to} s); one run at a time.
+      </p>
+    );
+  } else if (job?.state === "done" && mine) {
+    progress = (
+      <div className="ce-agent-summary" role="status">
+        <p className="ce-stat">
+          Directed in {Math.round(job.seconds)} s{job.costUsd !== null ? ` · $${job.costUsd.toFixed(2)}` : ""}
+          {job.turns !== null ? ` · ${job.turns} turns` : ""}
+        </p>
+        <p className="ce-help">{job.summary}</p>
+      </div>
+    );
+  } else if (job?.state === "failed" && mine) {
+    progress = (
+      <p className="ce-help is-error" role="alert">
+        The agent did not finish: {job.message}
+      </p>
+    );
+  }
+  const running = job?.state === "running";
+  return (
+    <>
+      <h3 className="ce-subhead">Director agent</h3>
+      <p className="ce-help">
+        A Claude agent writes this moment's story: who is who, the passes and runs, the callouts, the measurements, where the camera goes and what to slow down or freeze.
+        {notes > 0 ? ` Its brief is the ${notes === 1 ? "note" : `${notes} notes`} inside this moment.` : " Add a note inside this moment to tell it what to explain."}
+        {" "}It tracks the moment first when needed.
+      </p>
+      {unavailable ? (
+        <p className="ce-help is-error" role="status">
+          The agent is unavailable on this server: {status.unavailable ?? "its command cannot be run."}
+        </p>
+      ) : null}
+      {progress}
+      {error !== null ? (
+        <p className="ce-help is-error" role="alert">
+          {error}
+        </p>
+      ) : null}
+      <button type="button" className="ce-wide" disabled={running || unavailable || status === null} onClick={() => void ask()}>
+        {running && mine ? "The agent is working..." : mine && job?.state === "done" ? "Ask the agent again" : "Ask the agent"}
+      </button>
+    </>
+  );
+};
+
+const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, scene, onTracked, onDirected }: Props & { index: number }) => {
   const effect = doc.time[index]!;
   const [status, setStatus] = useState<TrackStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -637,6 +746,13 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
           ? "No scene entry: drawn with defaults (every tracked player, the ball and a default camera). Callouts, events and measurements come from the clip's 3D scene (docs/clip-scene3d-format.md)."
           : `Scene entry${entry.title !== undefined ? ` "${entry.title}"` : ""}: ${entry.callouts?.length ?? 0} callouts, ${entry.events?.length ?? 0} events, ${entry.measurements?.length ?? 0} measurements.`}
       </p>
+      <DirectorSection
+        clipId={clipId}
+        from={effect.from}
+        to={effect.to}
+        notes={doc.notes.filter((note) => note.t >= effect.from && note.t <= effect.to).length}
+        onDirected={onDirected}
+      />
       <a className="ce-wide" href={browsePath({ kind: "clip-3d", id: clipId })} target="_blank" rel="noreferrer">
         Open the 3D viewer
       </a>

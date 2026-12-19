@@ -42,6 +42,8 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
   const duration = clip.clip.durationSeconds;
   // The clip's 3D scene (written by the analysis agent, docs/clip-scene3d-format.md): read on open and whenever the window regains focus.
   const [scene3d, setScene3d] = useState<Scene3d | null>(null);
+  // Bumped when the director agent saved a moment's entry: the scene reloads at once.
+  const [sceneTick, setSceneTick] = useState(0);
   useEffect(() => {
     let cancelled = false;
     const load = () =>
@@ -57,7 +59,7 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
       cancelled = true;
       window.removeEventListener("focus", load);
     };
-  }, [clip.id]);
+  }, [clip.id, sceneTick]);
   const timeline = useMemo(() => buildTimeline(doc, scene3d), [doc.trim, doc.time, scene3d]);
   const clipSize = useMemo(() => ({ width: clip.quality.width ?? 1280, height: clip.quality.height ?? 720 }), [clip.quality.width, clip.quality.height]);
   const [moments3d] = useState(
@@ -67,6 +69,11 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
   // Each 3D moment's tracking stretch, loaded when the moment appears or moves and after every tracking run.
   const [trackedTick, setTrackedTick] = useState(0);
   const onTracked = useCallback(() => setTrackedTick((value) => value + 1), []);
+  // The director agent finished: its scene entry, and the tracking it may have measured first.
+  const onDirected = useCallback(() => {
+    setSceneTick((value) => value + 1);
+    setTrackedTick((value) => value + 1);
+  }, []);
   const pieces3d = timeline.pieces.flatMap((piece) => (piece.kind === "3d" ? [`${piece.from}|${piece.to}`] : [])).join(",");
   useEffect(() => {
     let cancelled = false;
@@ -489,6 +496,7 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
           clipId={clip.id}
           scene={scene3d}
           onTracked={onTracked}
+          onDirected={onDirected}
         />
       </aside>
 

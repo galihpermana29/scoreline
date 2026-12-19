@@ -1,0 +1,645 @@
+/**
+ * The director agent (ticket scl-99s.3, docs/clip-3d-director.md):
+ * Claude Code run headless (`claude -p`) writes the 3D scene entry of one
+ * 3D moment of a clip - who is who, the events, callouts, rings,
+ * measurements, headline metric, camera path and pacing - using the notes
+ * inside that moment as its brief. It only writes the story, through
+ * `PUT /api/clips/<id>/scene3d/moment`; the render still assembles the
+ * video.
+ *
+ * A run (one per moment, one at a time across the library):
+ *   1. makes sure the moment has fresh tracking (tracks it first when the
+ *      tracking does not cover it or was measured against other pitch
+ *      calibrations);
+ *   2. prepares a workspace outside the Clip library
+ *      (`SCORELINE_DIRECTOR_DIR`, default `<tmp>/scoreline-director/<clip
+ *      id>/<from>-<to>-<time>/`): `brief.md` (the clip, the moment, the
+ *      notes, the API to use) and `tracking-summary.json` (every person and
+ *      the ball every 0.2 s, condensed from the tracking);
+ *   3. runs `claude -p` there with the committed prompt, only Bash(curl),
+ *      Read and Write, no MCP servers or user customisations (`--safe-mode`),
+ *      a time limit and a spending cap; its stream-json transcript is kept
+ *      in the workspace (`transcript.jsonl`) and feeds the progress line;
+ *   4. succeeds only when the agent actually saved an entry for the moment.
+ *
+ * The command is `SCORELINE_CLAUDE` (default `claude`). When it cannot be
+ * run, directing is reported unavailable (status `available: false`, POST
+ * 503) instead of starting anything.
+ */
+
+import { spawn } from "node:child_process";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { calibrationsOf, type ClipEdit } from "../shared/clip-edit.js";
+import { momentBeats, sceneFor, type MomentScene, type Scene3d } from "../shared/clip-scene3d.js";
+import { sliceTracking, type ClipTracking } from "../shared/clip-tracking.js";
+import { buildTimeline } from "../shared/clip-timeline.js";
+import type { ClipDescription } from "./recorder.js";
+
+export type DirectRange = { from: number; to: number };
+
+export type DirectStatus = {
+  /** Whether the agent command can be run on this server (checked at most every 30 s). */
+  available: boolean;
+  /** Why not, when it cannot. */
+  unavailable: string | null;
+  job:
+    | { state: "idle" }
+    | {
+        state: "running";
+        range: DirectRange;
+        startedAt: string;
+        /** "tracking" while the moment is tracked first, then "directing". */
+        phase: "tracking" | "directing";
+        /** What the agent (or the tracking) is doing now, in plain words. */
+        stage: string;
+        /** Tracking progress 0..1 while tracking; null while directing. */
+        progress: number | null;
+        /** Tool calls the agent made so far. */
+        steps: number;
+      }
+    | {
+        state: "done";
+        range: DirectRange;
+        finishedAt: string;
+        seconds: number;
+        costUsd: number | null;
+        turns: number | null;
+        /** The agent's closing words: what it decided. */
+        summary: string;
+        workspace: string;
+      }
+    | { state: "failed"; range: DirectRange; finishedAt: string; message: string; workspace: string | null };
+};
+
+export type DirectStart = { kind: "started"; status: DirectStatus } | { kind: "busy"; clipId: string; status: DirectStatus } | { kind: "unavailable"; message: string } | { kind: "no-moment" } | { kind: "no-clip" };
+
+export type DirectLibrary = {
+  describe: (id: string) => Promise<ClipDescription | null>;
+  readEdit: (id: string) => Promise<{ edit: ClipEdit; saved: boolean } | null>;
+  readScene3d: (id: string) => Promise<{ scene: Scene3d; saved: boolean } | null>;
+  trackingPath: (id: string) => string;
+  scene3dPath: (id: string) => string;
+};
+
+export type DirectorConfig = {
+  /** The Claude Code executable (`SCORELINE_CLAUDE`). */
+  claude: string;
+  /** The model alias or name the agent runs on (`SCORELINE_DIRECTOR_MODEL`, default "opus"). */
+  model: string;
+  /** Where workspaces and transcripts live (`SCORELINE_DIRECTOR_DIR`). */
+  workDir: string;
+  /** The committed prompt (docs/clip-3d-director.md). */
+  promptFile: string;
+  /** The formats the agent reads, copied into each workspace (docs/clip-scene3d-format.md, docs/clip-tracking-format.md). */
+  formatFiles: string[];
+  /** Wall-clock limit of one agent run (`SCORELINE_DIRECTOR_MINUTES`, default 20). */
+  timeoutMs: number;
+  /** Spending cap of one agent run in US dollars (`SCORELINE_DIRECTOR_BUDGET_USD`, default 5). */
+  budgetUsd: number;
+  /** This server's own origin, the one the agent talks to. */
+  apiOrigin: string;
+};
+
+/** Tracks a stretch (already widened by the margin) and resolves when it is done; reports progress. */
+export type EnsureTracking = (id: string, range: DirectRange, onProgress: (progress: number, stage: string) => void, isCancelled: () => boolean) => Promise<void>;
+
+export const directorConfigFrom = (env: Record<string, string | undefined>, repoRoot: string, apiOrigin: string): DirectorConfig => {
+  const minutes = Number.parseFloat((env["SCORELINE_DIRECTOR_MINUTES"] ?? "").trim());
+  const budget = Number.parseFloat((env["SCORELINE_DIRECTOR_BUDGET_USD"] ?? "").trim());
+  return {
+    claude: (env["SCORELINE_CLAUDE"] ?? "").trim() || "claude",
+    model: (env["SCORELINE_DIRECTOR_MODEL"] ?? "").trim() || "opus",
+    workDir: (env["SCORELINE_DIRECTOR_DIR"] ?? "").trim() || join(tmpdir(), "scoreline-director"),
+    promptFile: join(repoRoot, "docs", "clip-3d-director.md"),
+    formatFiles: [join(repoRoot, "docs", "clip-scene3d-format.md"), join(repoRoot, "docs", "clip-tracking-format.md")],
+    timeoutMs: (Number.isFinite(minutes) && minutes > 0 ? minutes : 20) * 60_000,
+    budgetUsd: Number.isFinite(budget) && budget > 0 ? budget : 5,
+    apiOrigin,
+  };
+};
+
+/** Seconds tracked beyond each side of a moment (the same margin the Track button uses). */
+const MARGIN = 1;
+/** The summary's sampling step in seconds. */
+const SUMMARY_STEP = 0.2;
+/** Notes this close outside a moment are given as context, not as the brief. */
+const NOTE_CONTEXT_SECONDS = 3;
+const AVAILABILITY_TTL_MS = 30_000;
+
+const round = (value: number, digits = 2): number => Math.round(value * 10 ** digits) / 10 ** digits;
+
+// ---------- availability ----------
+
+/** Runs `<claude> --version`; null when it answers, else why it cannot be used. */
+export const checkClaude = (command: string): Promise<string | null> =>
+  new Promise((resolve) => {
+    let settled = false;
+    const done = (value: string | null) => {
+      if (!settled) {
+        settled = true;
+        resolve(value);
+      }
+    };
+    let child;
+    try {
+      child = spawn(command, ["--version"], { stdio: ["ignore", "pipe", "pipe"], env: agentEnv() });
+    } catch (error) {
+      done(`The agent command "${command}" cannot be run: ${error instanceof Error ? error.message : String(error)}.`);
+      return;
+    }
+    let output = "";
+    child.stdout?.on("data", (chunk: Buffer) => (output += chunk.toString()));
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      done(`The agent command "${command}" did not answer --version within 15 s.`);
+    }, 15_000);
+    child.on("error", (error: NodeJS.ErrnoException) => {
+      clearTimeout(timer);
+      done(error.code === "ENOENT" ? `The agent command "${command}" was not found on this server (SCORELINE_CLAUDE).` : `The agent command "${command}" cannot be run: ${error.message}.`);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      done(code === 0 && /\d+\.\d+/.test(output) ? null : `The agent command "${command}" exited ${code ?? "abnormally"} on --version.`);
+    });
+  });
+
+/** The agent's environment: this server's, minus the markers of an enclosing Claude Code session (a nested run refuses to start under them). */
+const agentEnv = (): NodeJS.ProcessEnv => {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) if (key === "CLAUDECODE" || key.startsWith("CLAUDE_CODE_")) delete env[key];
+  return env;
+};
+
+// ---------- freshness ----------
+
+/**
+ * Whether the clip's tracking can direct this moment: it covers the moment
+ * and was measured with the clip edit's current calibrations (their times).
+ */
+export const trackingIsFresh = (tracking: ClipTracking | null, edit: ClipEdit, range: DirectRange): boolean => {
+  if (tracking === null) return false;
+  const ranges = tracking.ranges ?? [{ from: 0, to: tracking.source.durationSeconds }];
+  let reached = range.from;
+  for (const stretch of [...ranges].sort((a, b) => a.from - b.from)) {
+    if (stretch.from > reached + 0.05) break;
+    reached = Math.max(reached, stretch.to);
+  }
+  if (reached < range.to - 0.05) return false;
+  const wanted = calibrationsOf(edit)
+    .map((calibration) => calibration.at ?? 0)
+    .sort((a, b) => a - b);
+  const used = tracking.analysis.calibrations.map((calibration) => calibration.at).sort((a, b) => a - b);
+  return wanted.length === used.length && wanted.every((at, index) => Math.abs(at - used[index]!) < 1e-3);
+};
+
+// ---------- the workspace ----------
+
+type Summary = {
+  about: string;
+  moment: DirectRange;
+  analysisFps: number;
+  step: number;
+  teams: ClipTracking["teams"];
+  calibrated: { from: number; to: number } | null;
+  cuts: number[];
+  people: {
+    track: number;
+    role: string;
+    roleConfidence: number;
+    colour: string;
+    seen: [number, number];
+    /** Every `step` seconds: [t, pitch x, pitch y, speed km/h, picture x, picture foot y]; pitch null when uncalibrated. */
+    path: [number, number | null, number | null, number | null, number, number][];
+  }[];
+  ball: {
+    /** Every `step` seconds while known: [t, pitch x, pitch y, picture x, picture y, "detected" | "interpolated"]. */
+    path: [number, number | null, number | null, number, number, string][];
+    /** Every `step` seconds while known: the nearest person to the ball in the picture and how far their feet are, in metres on the pitch. */
+    nearest: [number, number, number | null][];
+  };
+};
+
+/** The tracking of a moment condensed for an agent reader (the raw slice is megabytes). */
+export const summariseTracking = (tracking: ClipTracking, range: DirectRange): Summary => {
+  const slice = sliceTracking(tracking, range.from, range.to, MARGIN);
+  const fps = slice.analysis.fps;
+  const every = Math.max(1, Math.round(SUMMARY_STEP * fps));
+  const keep = (f: number) => f % every === 0;
+  const people: Summary["people"] = [];
+  for (const track of slice.tracks) {
+    const byFrame = new Map(track.samples.map((sample) => [sample.f, sample]));
+    const path: Summary["people"][number]["path"] = [];
+    for (const sample of track.samples) {
+      if (!keep(sample.f)) continue;
+      const back = byFrame.get(sample.f - Math.round(0.6 * fps)) ?? byFrame.get(sample.f - Math.round(0.4 * fps));
+      let speed: number | null = null;
+      if (sample.pitch !== null && back !== undefined && back.pitch !== null) {
+        const dt = (sample.f - back.f) / fps;
+        speed = round((Math.hypot(sample.pitch[0] - back.pitch[0], sample.pitch[1] - back.pitch[1]) / dt) * 3.6, 1);
+      }
+      path.push([round(sample.f / fps), sample.pitch === null ? null : round(sample.pitch[0], 1), sample.pitch === null ? null : round(sample.pitch[1], 1), speed, round(sample.foot[0], 3), round(sample.foot[1], 3)]);
+    }
+    if (path.length === 0) continue;
+    people.push({
+      track: track.id,
+      role: track.role,
+      roleConfidence: round(track.roleConfidence),
+      colour: track.colour,
+      seen: [round(track.samples[0]!.f / fps), round(track.samples[track.samples.length - 1]!.f / fps)],
+      path,
+    });
+  }
+  const ballPath: Summary["ball"]["path"] = [];
+  const nearest: Summary["ball"]["nearest"] = [];
+  for (const sample of slice.ball.samples) {
+    if (!keep(sample.f)) continue;
+    const t = round(sample.f / fps);
+    ballPath.push([t, sample.pitch === null ? null : round(sample.pitch[0], 1), sample.pitch === null ? null : round(sample.pitch[1], 1), round(sample.image[0], 3), round(sample.image[1], 3), sample.source]);
+    let best: { track: number; picture: number; pitch: number | null } | null = null;
+    for (const track of slice.tracks) {
+      const at = track.samples.find((candidate) => candidate.f === sample.f);
+      if (at === undefined) continue;
+      const picture = Math.hypot(at.foot[0] - sample.image[0], (at.foot[1] - sample.image[1]) * (9 / 16));
+      if (best === null || picture < best.picture) {
+        best = { track: track.id, picture, pitch: at.pitch !== null && sample.pitch !== null ? Math.hypot(at.pitch[0] - sample.pitch[0], at.pitch[1] - sample.pitch[1]) : null };
+      }
+    }
+    if (best !== null) nearest.push([t, best.track, best.pitch === null ? null : round(best.pitch, 1)]);
+  }
+  const calibratedFrames = slice.frames.filter((frame) => frame.toPitch !== null);
+  return {
+    about:
+      "The tracking of one 3D moment, condensed (docs/clip-tracking-format.md has the full format). Times are source seconds; pitch metres on 105 x 68 (x from the left goal line, y from the far touchline); picture coordinates 0..1. team-a/team-b are colour clusters, not names: look at the frames to see which club each is.",
+    moment: range,
+    analysisFps: fps,
+    step: every / fps,
+    teams: slice.teams,
+    calibrated: calibratedFrames.length === 0 ? null : { from: round(calibratedFrames[0]!.t), to: round(calibratedFrames[calibratedFrames.length - 1]!.t) },
+    cuts: slice.cuts.filter((cut) => cut >= range.from - MARGIN && cut <= range.to + MARGIN),
+    people,
+    ball: { path: ballPath, nearest },
+  };
+};
+
+const describeNote = (note: ClipEdit["notes"][number]): string => `- at ${note.t} s: "${note.text}"${note.tags.length > 0 ? ` (tags: ${note.tags.join(", ")})` : ""}`;
+
+/** The brief the agent starts from: the clip, the moment, the person's notes, the API. */
+export const writeBrief = (args: {
+  clip: ClipDescription;
+  edit: ClipEdit;
+  scene: Scene3d;
+  range: DirectRange;
+  apiOrigin: string;
+  summary: Summary;
+}): string => {
+  const { clip, edit, scene, range, apiOrigin, summary } = args;
+  const id = clip.id;
+  const inside = edit.notes.filter((note) => note.t >= range.from - 1e-6 && note.t <= range.to + 1e-6);
+  const near = edit.notes.filter(
+    (note) => !inside.includes(note) && note.t >= range.from - NOTE_CONTEXT_SECONDS && note.t <= range.to + NOTE_CONTEXT_SECONDS,
+  );
+  const drawings = edit.items.filter((item) => item.from < range.to && item.to > range.from);
+  const existing = sceneFor(scene, range);
+  const timeline = buildTimeline(edit, scene);
+  const piece = timeline.pieces.find((candidate) => candidate.kind === "3d" && Math.abs(candidate.from - range.from) < 1e-6);
+  const beats = momentBeats(range, existing);
+  const api = (path: string) => `${apiOrigin}/api/clips/${id}${path}`;
+  const lines = [
+    `# Brief: 3D moment ${range.from}-${range.to} s of clip ${id}`,
+    "",
+    "## The clip",
+    "",
+    `- Match: ${clip.match.home ?? "?"} v ${clip.match.away ?? "?"}${clip.match.competition?.name ? `, ${clip.match.competition.name}` : ""}${clip.match.minute && clip.match.minute !== "LIVE" ? `, minute ${clip.match.minute}` : ""}.`,
+    `- Recorded ${clip.clip.endAt} from the channel "${clip.channel.label ?? "?"}", ${clip.quality.width ?? "?"}x${clip.quality.height ?? "?"} at ${clip.quality.fps ?? "?"} fps, ${clip.clip.durationSeconds} s long.`,
+    "- The home team is listed first. Which shirt colour belongs to which club is not given anywhere: read it from the frames (the broadcast's score bug helps).",
+    "",
+    "## The moment",
+    "",
+    `- Source seconds ${range.from} to ${range.to} (${round(range.to - range.from)} s). Every time you write lies inside this range.`,
+    piece !== undefined
+      ? `- In the edited video it starts at ${round(piece.outFrom)} s and currently lasts ${round(piece.outTo - piece.outFrom)} s (fade ${beats.fade} s + fly ${beats.fly} s in, the play, fly + fade out).`
+      : "- It is not inside the clip edit's trim: it does not show in the edited video.",
+    `- The tracking covers it${summary.calibrated !== null ? `, calibrated on the pitch from ${summary.calibrated.from} to ${summary.calibrated.to} s` : " but no frame is calibrated: pitch positions are missing"}${summary.cuts.length > 0 ? `; the picture cuts at ${summary.cuts.join(", ")} s` : ""}.`,
+    "",
+    "## The brief: the notes inside this moment",
+    "",
+    ...(inside.length > 0 ? inside.map(describeNote) : ["- (none: tell the moment's story as you read it from the footage, and say so in your closing summary)"]),
+    "",
+    ...(near.length > 0 ? ["Notes just outside the moment (context only):", "", ...near.map(describeNote), ""] : []),
+    ...(edit.notes.filter((note) => !inside.includes(note) && !near.includes(note)).length > 0
+      ? ["Other notes of the clip (background):", "", ...edit.notes.filter((note) => !inside.includes(note) && !near.includes(note)).map(describeNote), ""]
+      : []),
+    ...(drawings.length > 0
+      ? [
+          "Drawings the person put on the clip during this stretch (they show what they meant to point at):",
+          "",
+          ...drawings.map((item) => `- ${item.kind} from ${item.from} to ${item.to} s${item.text ? `: "${item.text}"` : ""}${item.plane === "pitch" ? " (on the pitch)" : ""}`),
+          "",
+        ]
+      : []),
+    "## What exists already",
+    "",
+    existing === undefined
+      ? "- No scene entry for this moment yet: it plays with defaults (every tracked person, the ball, a default camera)."
+      : `- A scene entry already exists for this moment (below). Replace it with a better one; keep what is right in it.\n\n\`\`\`json\n${JSON.stringify(existing, null, 1)}\n\`\`\``,
+    "",
+    "## Files here",
+    "",
+    "- `tracking-summary.json`: every tracked person and the ball every 0.2 s (its `about` explains the fields).",
+    "- Save the frames you fetch in this folder (for example `frames/`), then Read them to look at them.",
+    "",
+    "## The API (this server, use curl)",
+    "",
+    `- A frame with the tracking drawn on it (box, track id, team letter, ball): \`curl -s -o frames/t19.4.png '${api("/frame?t=19.4&w=1280&tracks=1")}'\``,
+    `- The same frame clean, bigger, to read shirt numbers: \`curl -s -o frames/c19.4.png '${api("/frame?t=19.4&w=1920")}'\``,
+    `- The full tracking slice if the summary is not enough (large): \`curl -s -o tracking.json '${api(`/tracking?from=${range.from}&to=${range.to}`)}'\``,
+    "- The format of what you write is `clip-scene3d-format.md` here (read it before writing); the tracking's is `clip-tracking-format.md`.",
+    `- Save your entry (replaces any entry overlapping it, keeps the others): \`curl -s -X PUT -H 'content-type: application/json' --data-binary @entry.json '${api("/scene3d/moment")}'\` - 200 answers the whole saved document, 422 answers \`{problems: [{path, message}]}\`.`,
+    `- A still of the edited video as it will render (3D included), at a SOURCE time inside the moment: \`curl -s -o check/t20.png '${api("/frame?edit=1&t=20&w=1280")}'\` - takes about 10 s each.`,
+    `- The same still at an OUTPUT time of the edited video (to see a freeze or a replay): \`curl -s -o check/o30.png '${api("/frame?edit=1&out=30&w=1280")}'\`.`,
+  ];
+  return `${lines.join("\n")}\n`;
+};
+
+// ---------- the agent run ----------
+
+type Progress = { stage: string; steps: number };
+
+/** A plain-words line for one tool call of the agent's stream. */
+const describeTool = (name: string, input: Record<string, unknown>): string => {
+  if (name === "Bash") {
+    const command = typeof input["command"] === "string" ? input["command"] : "";
+    if (command.includes("/scene3d/moment")) return "Saving the scene";
+    if (command.includes("edit=1")) return "Checking a rendered still";
+    if (command.includes("tracks=1")) return "Looking at the tracked players";
+    if (command.includes("/frame")) return "Looking at the footage";
+    if (command.includes("/tracking")) return "Reading the tracking";
+    return "Working";
+  }
+  if (name === "Read") {
+    const file = typeof input["file_path"] === "string" ? input["file_path"] : "";
+    if (/\.png$|\.jpe?g$/i.test(file)) return file.includes("check") ? "Checking a rendered still" : "Looking at a frame";
+    if (file.includes("tracking")) return "Reading the tracking";
+    return "Reading the brief";
+  }
+  if (name === "Write") return "Writing the scene";
+  return "Working";
+};
+
+/** The agent's closing words as the editor shows them: plain text, Markdown emphasis and headings dropped. */
+const plainText = (text: string): string =>
+  text
+    .replace(/\*\*(.+?)\*\*/g, "$1")
+    .replace(/__(.+?)__/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/^#{1,6}\s+/gm, "")
+    .trim();
+
+type AgentOutcome = { ok: true; costUsd: number | null; turns: number | null; summary: string } | { ok: false; message: string };
+
+/** Runs `claude -p` in the workspace; the transcript goes to `transcript.jsonl` there. */
+const runAgent = async (
+  config: DirectorConfig,
+  workspace: string,
+  task: string,
+  systemPrompt: string,
+  onProgress: (progress: Progress) => void,
+  isCancelled: () => boolean,
+): Promise<AgentOutcome> => {
+  const { createWriteStream } = await import("node:fs");
+  const transcript = createWriteStream(join(workspace, "transcript.jsonl"));
+  const stderrLog = createWriteStream(join(workspace, "stderr.log"));
+  const args = [
+    "-p",
+    task,
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--model",
+    config.model,
+    "--append-system-prompt",
+    systemPrompt,
+    // Only what the job needs: curl against this server, reading the frames it saved, writing its entry.
+    "--tools",
+    "Bash,Read,Write",
+    "--allowedTools",
+    "Bash(curl:*)",
+    "Read",
+    "Write",
+    "--permission-mode",
+    "dontAsk",
+    "--strict-mcp-config",
+    "--safe-mode",
+    "--no-session-persistence",
+    "--max-budget-usd",
+    String(config.budgetUsd),
+  ];
+  return new Promise<AgentOutcome>((resolve) => {
+    let settled = false;
+    const finish = (outcome: AgentOutcome) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearInterval(cancelPoll);
+      transcript.end();
+      stderrLog.end();
+      resolve(outcome);
+    };
+    const child = spawn(config.claude, args, { cwd: workspace, stdio: ["ignore", "pipe", "pipe"], env: agentEnv(), detached: true });
+    const kill = () => {
+      try {
+        if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
+      } catch {
+        child.kill("SIGKILL");
+      }
+    };
+    const timer = setTimeout(() => {
+      kill();
+      finish({ ok: false, message: `The agent ran past its time limit of ${Math.round(config.timeoutMs / 60_000)} minutes and was stopped.` });
+    }, config.timeoutMs);
+    const cancelPoll = setInterval(() => {
+      if (isCancelled()) {
+        kill();
+        finish({ ok: false, message: "Cancelled." });
+      }
+    }, 1000);
+    let steps = 0;
+    let buffer = "";
+    let result: { is_error?: boolean; result?: string; total_cost_usd?: number; num_turns?: number; subtype?: string } | null = null;
+    let lastText = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      transcript.write(chunk);
+      buffer += chunk.toString("utf8");
+      let newline = buffer.indexOf("\n");
+      while (newline >= 0) {
+        const line = buffer.slice(0, newline).trim();
+        buffer = buffer.slice(newline + 1);
+        newline = buffer.indexOf("\n");
+        if (line === "") continue;
+        let event: { type?: string; message?: { content?: unknown }; [key: string]: unknown };
+        try {
+          event = JSON.parse(line) as typeof event;
+        } catch {
+          continue;
+        }
+        if (event.type === "assistant" && Array.isArray(event.message?.content)) {
+          for (const block of event.message.content as { type?: string; name?: string; input?: Record<string, unknown>; text?: string }[]) {
+            if (block.type === "tool_use") {
+              steps += 1;
+              onProgress({ stage: describeTool(block.name ?? "", block.input ?? {}), steps });
+            } else if (block.type === "text" && typeof block.text === "string" && block.text.trim() !== "") lastText = block.text.trim();
+          }
+        } else if (event.type === "result") result = event as typeof result;
+      }
+    });
+    child.stderr.on("data", (chunk: Buffer) => stderrLog.write(chunk));
+    child.on("error", (error: NodeJS.ErrnoException) =>
+      finish({ ok: false, message: error.code === "ENOENT" ? `The agent command "${config.claude}" was not found on this server (SCORELINE_CLAUDE).` : error.message }),
+    );
+    child.on("close", (code) => {
+      if (result !== null && result.is_error !== true && result.subtype === "success") {
+        finish({ ok: true, costUsd: result.total_cost_usd ?? null, turns: result.num_turns ?? null, summary: plainText(result.result ?? lastText) });
+      } else if (result !== null) {
+        const why = result.subtype === "error_max_budget_usd" ? `it reached its spending cap of $${config.budgetUsd}` : (result.result ?? result.subtype ?? "an error");
+        finish({ ok: false, message: `The agent stopped: ${why}.` });
+      } else finish({ ok: false, message: `The agent exited ${code ?? "abnormally"} without a result (see stderr.log in its workspace).` });
+    });
+  });
+};
+
+// ---------- the jobs ----------
+
+type Job = { status: DirectStatus["job"]; cancelled: boolean };
+
+export const createDirectorJobs = (config: DirectorConfig, library: DirectLibrary, ensureTracking: EnsureTracking) => {
+  const jobs = new Map<string, Job>();
+  let availability: { at: number; why: string | null } | null = null;
+
+  const available = async (fresh = false): Promise<string | null> => {
+    if (fresh || availability === null || Date.now() - availability.at > AVAILABILITY_TTL_MS) {
+      availability = { at: Date.now(), why: await checkClaude(config.claude) };
+    }
+    return availability.why;
+  };
+
+  const running = (): [string, Job] | null => {
+    for (const entry of jobs) if (entry[1].status.state === "running") return entry;
+    return null;
+  };
+
+  const status = async (id: string): Promise<DirectStatus> => {
+    const why = await available();
+    return { available: why === null, unavailable: why, job: jobs.get(id)?.status ?? { state: "idle" } };
+  };
+
+  const readTracking = (id: string): Promise<ClipTracking | null> =>
+    readFile(library.trackingPath(id), "utf8").then(
+      (text) => JSON.parse(text) as ClipTracking,
+      () => null,
+    );
+
+  const run = async (id: string, range: DirectRange, job: Job): Promise<void> => {
+    const startedAt = new Date();
+    const set = (patch: Partial<Extract<DirectStatus["job"], { state: "running" }>>) => {
+      if (job.status.state === "running") job.status = { ...job.status, ...patch };
+    };
+    let workspace: string | null = null;
+    try {
+      const found = await library.readEdit(id);
+      const clip = await library.describe(id);
+      if (found === null || clip === null) throw new Error("No such clip.");
+      // 1. Fresh tracking for the moment, measured first when missing.
+      if (!trackingIsFresh(await readTracking(id), found.edit, range)) {
+        set({ phase: "tracking", stage: "Tracking the moment first", progress: 0 });
+        await ensureTracking(id, { from: Math.max(0, range.from - MARGIN), to: range.to + MARGIN }, (progress, stage) => set({ progress, stage: `Tracking: ${stage}` }), () => job.cancelled);
+        if (job.cancelled) throw new Error("Cancelled.");
+      }
+      const tracking = await readTracking(id);
+      if (tracking === null) throw new Error("The moment has no tracking.");
+      set({ phase: "directing", stage: "Preparing the brief", progress: null });
+      // 2. The workspace.
+      const stamp = startedAt.toISOString().replace(/[:.]/g, "-");
+      workspace = join(config.workDir, id, `${range.from}-${range.to}-${stamp}`);
+      await mkdir(join(workspace, "frames"), { recursive: true });
+      await mkdir(join(workspace, "check"), { recursive: true });
+      const scene = (await library.readScene3d(id))?.scene ?? { version: 1 as const, clipId: id, moments: [] };
+      const summary = summariseTracking(tracking, range);
+      await writeFile(join(workspace, "tracking-summary.json"), `${JSON.stringify(summary)}\n`);
+      await writeFile(join(workspace, "brief.md"), writeBrief({ clip, edit: found.edit, scene, range, apiOrigin: config.apiOrigin, summary }));
+      for (const file of config.formatFiles) await writeFile(join(workspace, basename(file)), await readFile(file, "utf8"));
+      const prompt = await readFile(config.promptFile, "utf8");
+      // 3. The agent.
+      set({ stage: "Starting the agent" });
+      const before = await stat(library.scene3dPath(id)).catch(() => null);
+      const outcome = await runAgent(
+        config,
+        workspace,
+        `Direct the 3D moment ${range.from}-${range.to} s of clip ${id}. Your brief is brief.md in the current folder; start there.`,
+        prompt,
+        (progress) => set({ stage: progress.stage, steps: progress.steps }),
+        () => job.cancelled,
+      );
+      if (!outcome.ok) throw new Error(outcome.message);
+      // 4. It must actually have saved this moment's entry.
+      const after = await stat(library.scene3dPath(id)).catch(() => null);
+      const saved = (await library.readScene3d(id))?.scene;
+      const entry: MomentScene | undefined = saved === undefined ? undefined : sceneFor(saved, range);
+      if (after === null || (before !== null && after.mtimeMs <= before.mtimeMs) || entry === undefined) {
+        throw new Error("The agent finished without saving a scene entry for this moment.");
+      }
+      const result: Extract<DirectStatus["job"], { state: "done" }> = {
+        state: "done",
+        range,
+        finishedAt: new Date().toISOString(),
+        seconds: Math.round((Date.now() - startedAt.getTime()) / 100) / 10,
+        costUsd: outcome.costUsd,
+        turns: outcome.turns,
+        summary: outcome.summary,
+        workspace,
+      };
+      await writeFile(join(workspace, "result.json"), `${JSON.stringify(result, null, 2)}\n`);
+      job.status = result;
+      console.log(`${result.finishedAt} directed ${id} ${range.from}-${range.to}: ${result.seconds}s, $${result.costUsd ?? "?"}, ${result.turns ?? "?"} turns (${workspace})`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      job.status = { state: "failed", range, finishedAt: new Date().toISOString(), message, workspace };
+      if (workspace !== null) await writeFile(join(workspace, "result.json"), `${JSON.stringify(job.status, null, 2)}\n`).catch(() => undefined);
+      console.error(`${new Date().toISOString()} directing failed for ${id} ${range.from}-${range.to}: ${message}`);
+    }
+  };
+
+  /** Starts directing one 3D moment of the clip edit (`range` must be one). */
+  const start = async (id: string, range: DirectRange): Promise<DirectStart> => {
+    const found = await library.readEdit(id);
+    if (found === null) return { kind: "no-clip" };
+    const moment = found.edit.time.find((effect) => effect.kind === "3d" && Math.abs(effect.from - range.from) < 1e-3 && Math.abs(effect.to - range.to) < 1e-3);
+    if (moment === undefined) return { kind: "no-moment" };
+    const busy = running();
+    if (busy !== null) return { kind: "busy", clipId: busy[0], status: await status(busy[0]) };
+    const why = await available(true);
+    if (why !== null) return { kind: "unavailable", message: why };
+    const raced = running();
+    if (raced !== null) return { kind: "busy", clipId: raced[0], status: await status(raced[0]) };
+    const job: Job = {
+      status: { state: "running", range, startedAt: new Date().toISOString(), phase: "directing", stage: "Starting", progress: null, steps: 0 },
+      cancelled: false,
+    };
+    jobs.set(id, job);
+    void run(id, range, job);
+    return { kind: "started", status: { available: true, unavailable: null, job: job.status } };
+  };
+
+  /** Stops the clip's run (it is being deleted) and removes its workspaces. */
+  const cancel = async (id: string): Promise<void> => {
+    const job = jobs.get(id);
+    if (job !== undefined) job.cancelled = true;
+    jobs.delete(id);
+    await rm(join(config.workDir, id), { recursive: true, force: true }).catch(() => undefined);
+  };
+
+  return { start, status, cancel };
+};
+
+export type DirectorJobs = ReturnType<typeof createDirectorJobs>;

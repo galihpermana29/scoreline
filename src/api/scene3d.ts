@@ -87,3 +87,34 @@ export const tracksCover = (ranges: TrackRange[] | null, from: number, to: numbe
   }
   return reached >= to - 0.05;
 };
+
+/** The director agent's run for one 3D moment (server/clip-direct.ts, docs/clip-3d-director.md). */
+export type DirectJob =
+  | { state: "idle" }
+  | { state: "running"; range: TrackRange; startedAt: string; phase: "tracking" | "directing"; stage: string; progress: number | null; steps: number }
+  | { state: "done"; range: TrackRange; finishedAt: string; seconds: number; costUsd: number | null; turns: number | null; summary: string; workspace: string }
+  | { state: "failed"; range: TrackRange; finishedAt: string; message: string; workspace: string | null };
+
+export type DirectStatus = { available: boolean; unavailable: string | null; job: DirectJob };
+
+export const fetchDirectStatus = async (id: string): Promise<DirectStatus> => {
+  const response = await fetch(clipUrl(id, "direct"), { cache: "no-store" });
+  if (!response.ok) throw new Error(`The clip library answered ${response.status}.`);
+  return (await response.json()) as DirectStatus;
+};
+
+/** Asks the director agent to write one 3D moment's scene entry (it tracks the moment first when needed). */
+export const startDirect = async (
+  id: string,
+  range: TrackRange,
+): Promise<{ ok: true; status: DirectStatus } | { ok: false; message: string; unavailable: boolean }> => {
+  const response = await fetch(clipUrl(id, "direct"), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(range),
+    cache: "no-store",
+  });
+  const body = (await response.json().catch(() => ({}))) as DirectStatus & { message?: string };
+  if (response.status === 202) return { ok: true, status: body };
+  return { ok: false, message: body.message ?? `The clip library answered ${response.status}.`, unavailable: response.status === 503 };
+};

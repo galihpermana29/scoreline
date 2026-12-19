@@ -145,6 +145,35 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
   };
 
   /**
+   * Saves one moment entry into the clip's 3D scene (ticket scl-99s.3, the
+   * director agent's write): every saved entry overlapping it is replaced,
+   * the rest are kept, and the whole document is validated as one. A
+   * problem's path names the entry itself (`callouts[2].track`), not its
+   * place in the document.
+   */
+  const writeScene3dMoment = async (id: string, entry: unknown): Promise<Scene3dOutcome> => {
+    const found = await readScene3d(id);
+    if (found === null) return { kind: "no-clip" };
+    const span =
+      typeof entry === "object" && entry !== null && typeof (entry as { from?: unknown }).from === "number" && typeof (entry as { to?: unknown }).to === "number"
+        ? { from: (entry as { from: number }).from, to: (entry as { to: number }).to }
+        : null;
+    if (span === null) return { kind: "invalid", problems: [{ path: "", message: "must be one moment entry, an object with from and to in source seconds" }] };
+    const kept = found.scene.moments.filter((moment) => moment.to <= span.from + 1e-6 || moment.from >= span.to - 1e-6);
+    const moments = [...kept, entry as Scene3d["moments"][number]].sort((a, b) => a.from - b.from);
+    const at = moments.indexOf(entry as Scene3d["moments"][number]);
+    const outcome = await writeScene3d(id, { ...found.scene, moments });
+    if (outcome.kind !== "invalid") return outcome;
+    const prefix = `moments[${at}]`;
+    return {
+      kind: "invalid",
+      problems: outcome.problems.map((problem) =>
+        problem.path === prefix ? { ...problem, path: "" } : problem.path.startsWith(`${prefix}.`) ? { ...problem, path: problem.path.slice(prefix.length + 1) } : problem,
+      ),
+    };
+  };
+
+  /**
    * A still PNG of the clip's source frame at `t` seconds, `width` pixels
    * wide (height follows the aspect ratio). Null when the clip does not
    * exist; throws with ffmpeg's message when the frame cannot be read.
@@ -300,6 +329,7 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     writeEdit,
     readScene3d,
     writeScene3d,
+    writeScene3dMoment,
     frame,
     videoPath,
     editPath,

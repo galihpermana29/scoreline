@@ -49,7 +49,12 @@
  *     GET/PUT /api/clips/<id>/scene3d read and write `<id>.scene3d.json`
  *     (PUT validates and answers 422 with `{problems: [{path, message}]}`);
  *     the edited-video render draws the clip edit's 3D moments from it
- *     through `/scene3d.html` in headless Chromium.
+ *     through `/scene3d.html` in headless Chromium; PUT
+ *     /api/clips/<id>/scene3d/moment saves one moment's entry alone;
+ *   - the director agent (ticket scl-99s.3, server/clip-direct.ts):
+ *     POST /api/clips/<id>/direct {from, to} runs `claude -p` to write that
+ *     3D moment's scene entry, GET reports availability and progress;
+ *     `frame?tracks=1` draws the tracking's ids on a source frame.
  *
  * The whole point of this shape is EGRESS: the source's media CDN only
  * serves video segments to clean residential IPs (measured 2026-12-13 -
@@ -86,6 +91,8 @@ import { createClipLibrary, isPackageId, safeDownloadName } from "./clip-library
 import { createRenderer } from "./clip-render.js";
 import { createTrackingJobs, modelsDirFrom, MOMENT_MARGIN } from "./clip-track.js";
 import { sliceTracking, type ClipTracking } from "../shared/clip-tracking.js";
+import { createDirectorJobs, directorConfigFrom, type EnsureTracking } from "./clip-direct.js";
+import { drawTrackingOverlay } from "./tracking-overlay.js";
 import { CLIP_FONT_FILE } from "../shared/clip-scene.js";
 import { forwardTimAsset, isTimRoute, timAssetOrigin, timRouter } from "./tim-proxy.js";
 
@@ -125,6 +132,37 @@ const tracking = createTrackingJobs(
   library,
 );
 
+/**
+ * Tracks a stretch for the director (ticket scl-99s.3) through the same
+ * one-at-a-time tracking jobs the Track button uses: waits for another
+ * clip's tracking to finish first, then for this one.
+ */
+const ensureTracking: EnsureTracking = async (id, range, onProgress, isCancelled) => {
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  for (;;) {
+    if (isCancelled()) return;
+    const started = await tracking.start(id, range);
+    if (started.kind === "no-clip") throw new Error("No such clip.");
+    if (started.kind === "started") break;
+    onProgress(0, `waiting for clip ${started.clipId}'s tracking`);
+    await sleep(2000);
+  }
+  for (;;) {
+    await sleep(1000);
+    const status = await tracking.status(id);
+    if (status.state === "running") onProgress(status.progress, status.stage);
+    else if (status.state === "failed") throw new Error(`Tracking failed: ${status.message}`);
+    else return;
+    if (isCancelled()) {
+      tracking.cancel(id);
+      return;
+    }
+  }
+};
+
+/** The director agent (ticket scl-99s.3, server/clip-direct.ts): `claude -p` writes a 3D moment's scene entry through this server's API. */
+const director = createDirectorJobs(directorConfigFrom(process.env, REPO_ROOT, `http://127.0.0.1:${PORT}`), library, ensureTracking);
+
 /** `/api/clips/<id>/video` and `/api/clips/<id>`: one package of the Clip library. */
 const CLIP_VIDEO_ROUTE = /^\/api\/clips\/([^/]+)\/video$/;
 const CLIP_ROUTE = /^\/api\/clips\/([^/]+)$/;
@@ -135,6 +173,8 @@ const CLIP_EDITED_ROUTE = /^\/api\/clips\/([^/]+)\/edited$/;
 const CLIP_TRACK_ROUTE = /^\/api\/clips\/([^/]+)\/track$/;
 const CLIP_TRACKING_ROUTE = /^\/api\/clips\/([^/]+)\/tracking$/;
 const CLIP_SCENE3D_ROUTE = /^\/api\/clips\/([^/]+)\/scene3d$/;
+const CLIP_SCENE3D_MOMENT_ROUTE = /^\/api\/clips\/([^/]+)\/scene3d\/moment$/;
+const CLIP_DIRECT_ROUTE = /^\/api\/clips\/([^/]+)\/direct$/;
 
 /** Extension -> content-type for the static build's outputs and public/. */
 const MIME_TYPES: Record<string, string> = {
@@ -564,6 +604,63 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
       res.end(body);
       return;
     }
+    const momentRoute = CLIP_SCENE3D_MOMENT_ROUTE.exec(pathname);
+    if (momentRoute !== null) {
+      const id = momentRoute[1] ?? "";
+      if (req.method !== "PUT") {
+        res.setHeader("allow", "PUT");
+        json(res, 405, { message: "PUT only." });
+        return;
+      }
+      if (!isPackageId(id)) {
+        json(res, 404, { message: "No such clip." });
+        return;
+      }
+      const body = await readJsonBody(req, MAX_EDIT_BYTES);
+      if (!body.ok) {
+        if (body.reason === "too-large") json(res, 413, { message: `A 3D scene may be at most ${MAX_EDIT_BYTES / 1024 / 1024} MB.` });
+        else json(res, 400, { message: "The body is not JSON.", problems: [{ path: "", message: "must be one moment entry (a JSON object)" }] });
+        return;
+      }
+      const outcome = await library.writeScene3dMoment(id, body.value);
+      if (outcome.kind === "no-clip") json(res, 404, { message: "No such clip." });
+      else if (outcome.kind === "invalid") json(res, 422, { message: "The moment entry is not valid.", problems: outcome.problems });
+      else json(res, 200, outcome.scene);
+      return;
+    }
+    const directRoute = CLIP_DIRECT_ROUTE.exec(pathname);
+    if (directRoute !== null) {
+      const id = directRoute[1] ?? "";
+      if (req.method !== "GET" && req.method !== "POST") {
+        res.setHeader("allow", "GET, POST");
+        json(res, 405, { message: "GET or POST only." });
+        return;
+      }
+      if (!isPackageId(id) || (await library.describe(id)) === null) {
+        json(res, 404, { message: "No such clip." });
+        return;
+      }
+      if (req.method === "GET") {
+        json(res, 200, await director.status(id));
+        return;
+      }
+      // The body names the 3D moment of the clip edit: {from, to}.
+      const body = await readJsonBody(req, 4096);
+      const value = body.ok && typeof body.value === "object" && body.value !== null ? (body.value as { from?: unknown; to?: unknown }) : {};
+      if (typeof value.from !== "number" || typeof value.to !== "number" || !Number.isFinite(value.from) || !Number.isFinite(value.to) || value.to <= value.from) {
+        json(res, 422, { message: "Name the 3D moment: {from, to} in source seconds.", problems: [{ path: "from", message: "must be the 3D moment's from, in source seconds" }] });
+        return;
+      }
+      const started = await director.start(id, { from: value.from, to: value.to });
+      if (started.kind === "no-clip") json(res, 404, { message: "No such clip." });
+      else if (started.kind === "no-moment") json(res, 422, { message: "The clip edit has no 3D moment with that from and to; save the edit first.", problems: [{ path: "from", message: "must match a 3D moment of the saved clip edit" }] });
+      else if (started.kind === "unavailable") json(res, 503, { message: started.message, available: false, unavailable: started.message });
+      else if (started.kind === "busy") {
+        const message = started.clipId === id ? "The agent is already directing a moment of this clip." : `The agent is directing clip ${started.clipId}; one run at a time.`;
+        json(res, 409, { message, clipId: started.clipId, ...started.status });
+      } else json(res, 202, started.status);
+      return;
+    }
     const scene3dRoute = CLIP_SCENE3D_ROUTE.exec(pathname);
     if (scene3dRoute !== null) {
       const id = scene3dRoute[1] ?? "";
@@ -643,6 +740,7 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
       const out = params.has("out") ? Number.parseFloat(params.get("out") ?? "") : null;
       const w = params.has("w") ? Number.parseInt(params.get("w") ?? "", 10) : null;
       const withEdit = params.get("edit") === "1";
+      const withTracks = params.get("tracks") === "1";
       if (!Number.isFinite(t) || t < 0 || (w !== null && !Number.isFinite(w)) || (out !== null && !(Number.isFinite(out) && out >= 0))) {
         json(res, 400, { message: "t and out must be seconds >= 0 and w a width in pixels." });
         return;
@@ -656,10 +754,19 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
         return;
       }
       try {
-        const png = withEdit ? await renderer.frame(id, out !== null ? { output: out } : { source: t }, w) : await library.frame(id, t, w);
+        let png = withEdit ? await renderer.frame(id, out !== null ? { output: out } : { source: t }, w) : await library.frame(id, t, w);
         if (png === null) {
           json(res, 404, { message: "No such clip." });
           return;
+        }
+        // tracks=1: the clip's tracking drawn on the source frame (who is which track id).
+        if (withTracks && !withEdit) {
+          const tracked = await readFile(library.trackingPath(id), "utf8").catch(() => null);
+          if (tracked === null) {
+            json(res, 404, { message: "This clip has no tracking yet: POST /api/clips/<id>/track." });
+            return;
+          }
+          png = drawTrackingOverlay(png, JSON.parse(tracked) as ClipTracking, t, CLIP_FONT_PATH);
         }
         res.statusCode = 200;
         res.setHeader("content-type", "image/png");
@@ -684,6 +791,7 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
       if (isPackageId(id)) {
         renderer.cancel(id);
         tracking.cancel(id);
+        await director.cancel(id);
       }
       if (!isPackageId(id) || !(await library.remove(id))) {
         json(res, 404, { message: "No such clip." });

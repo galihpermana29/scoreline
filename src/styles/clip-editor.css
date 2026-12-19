@@ -1145,6 +1145,46 @@ kbd {
   vertical-align: middle;
 }
 
+/* A run with no measurable progress (the director agent): a sliding third of the bar. */
+.ce-render-bar.is-busy span {
+  width: 33% !important;
+  animation: ce-busy 1.4s ease-in-out infinite;
+}
+
+@keyframes ce-busy {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ce-render-bar.is-busy span {
+    width: 100% !important;
+    animation: none;
+    opacity: 0.5;
+  }
+}
+
+/* The director agent's closing summary under its 3D moment. */
+.ce-agent-summary {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--fill);
+}
+
+.ce-agent-summary .ce-stat {
+  margin: 0 0 4px;
+}
+
+.ce-agent-summary .ce-help {
+  margin: 0;
+  white-space: pre-line;
+}
+
 /* The 3D viewer (/clips/<id>/3d): one 3D moment, scrubbed or played, with a free orbit camera. */
 .c3d {
   display: grid;

@@ -22,9 +22,23 @@ A 3D moment without an entry here still plays: every tracked person as a stick f
 |---|---|
 | `GET /api/clips/<id>/scene3d` | The document. A clip without one answers an empty document (`moments: []`) with the header `x-scene3d: empty`; a saved one carries `x-scene3d: saved`. 404 when the clip does not exist. |
 | `PUT /api/clips/<id>/scene3d` | Saves the document. 200 with the saved document, or 422 with `{message, problems: [{path, message}]}` naming every problem (`moments[0].callouts[2].track`: "must be a track id"). Nothing is saved while any problem remains. |
+| `PUT /api/clips/<id>/scene3d/moment` | Saves ONE moment entry (the body is the entry itself): every saved entry overlapping it is replaced, the others are kept. 200 with the whole saved document; 422 with problems whose paths name fields of the entry (`callouts[2].track`). The director agent writes through this. |
+| `POST /api/clips/<id>/direct` | Asks the director agent to write the entry of one 3D moment: the body `{from, to}` must match a 3D moment of the saved clip edit (422 otherwise). It tracks the moment first when the tracking does not cover it or used other calibrations. 202 with the status; 409 while a run is going (one at a time); 503 with `{message}` when the agent command cannot be run on this server. |
+| `GET /api/clips/<id>/direct` | `{available, unavailable, job}`: whether the agent command runs here (and why not), and the clip's last run: `idle`, `running` (`phase` tracking or directing, `stage` in plain words, `progress` 0..1 while tracking, `steps`), `done` (`seconds`, `costUsd`, `turns`, `summary` - the agent's closing words, `workspace`) or `failed` (`message`). |
+| `GET /api/clips/<id>/frame?t=<s>&w=<px>&tracks=1` | The source frame with the tracking drawn on it: every person's box in the team colour with their track id and role, the ball as a red circle. How the agent (or a person) ties a figure to a track id. |
 
 Saving makes a finished edited video stale (its render status says so), exactly like saving the clip edit.
 Deleting the clip deletes this document too.
+
+## The director agent
+
+"Ask the agent" on a 3D moment in the editor (or `npm run clip:direct -- <id> <moment from>` against the running adapter) runs Claude Code headless (`claude -p`) with the committed prompt `docs/clip-3d-director.md`.
+The notes inside the moment are its brief; notes within 3 s of it are context.
+It works in its own folder outside the Clip library (`SCORELINE_DIRECTOR_DIR`, default `<tmp>/scoreline-director/<clip id>/<from>-<to>-<time>/`): `brief.md`, `tracking-summary.json` (every person and the ball every 0.2 s), copies of this format and the tracking format, the frames and stills it fetched, and its full transcript `transcript.jsonl` (stream-json) with `stderr.log` and `result.json`.
+It has only `curl` (against this server), Read and Write; no MCP servers, plugins or user settings (`--safe-mode`); a time limit (`SCORELINE_DIRECTOR_MINUTES`, default 20) and a spending cap (`SCORELINE_DIRECTOR_BUDGET_USD`, default 5).
+The command is `SCORELINE_CLAUDE` (default `claude`) and the model `SCORELINE_DIRECTOR_MODEL` (default `opus`); when the command cannot be run the editor shows the agent as unavailable and the scene can still be written by hand.
+A run fails unless the agent actually saved an entry for its moment.
+Deleting the clip stops its run and deletes its workspaces.
 
 ## Units
 

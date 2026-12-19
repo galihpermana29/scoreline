@@ -10,7 +10,8 @@
     "preview": "vite preview",
     "build:server": "tsc -p tsconfig.server.json",
     "start:selfhost": "node server-dist/server/selfhost.js",
-    "clip:track": "tsc -p tsconfig.server.json && node server-dist/server/clip-track-cli.js"
+    "clip:track": "tsc -p tsconfig.server.json && node server-dist/server/clip-track-cli.js",
+    "clip:direct": "tsc -p tsconfig.server.json && node server-dist/server/clip-direct-cli.js"
   },
   "dependencies": {
     "@auth/core": "^0.41.3",
