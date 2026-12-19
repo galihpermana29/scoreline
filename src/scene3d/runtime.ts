@@ -19,10 +19,10 @@ export type ClipLook = { width: number; height: number; fps: number; insetLabel:
 export const sliceKey = (from: number, to: number): string => `${from.toFixed(3)}-${to.toFixed(3)}`;
 
 export class Moments3d {
-  private edit: Pick<ClipEdit, "camera" | "pitch" | "pitches"> | null = null;
+  private edit: Pick<ClipEdit, "camera" | "pitch" | "pitches" | "items" | "time"> | null = null;
   private scene: Scene3d | null = null;
   private readonly slices = new Map<string, ClipTracking | null>();
-  private readonly prepared = new Map<string, { key: string; prepared: Prepared }>();
+  private readonly prepared = new Map<string, { key: string; items: ClipEdit["items"]; time: ClipEdit["time"]; prepared: Prepared }>();
   private look: ClipLook;
 
   constructor(look: ClipLook) {
@@ -34,7 +34,7 @@ export class Moments3d {
     this.prepared.clear();
   }
 
-  setDocs(edit: Pick<ClipEdit, "camera" | "pitch" | "pitches">, scene: Scene3d | null): void {
+  setDocs(edit: Pick<ClipEdit, "camera" | "pitch" | "pitches" | "items" | "time">, scene: Scene3d | null): void {
     if (edit === this.edit && scene === this.scene) return;
     this.edit = edit;
     this.scene = scene;
@@ -57,7 +57,8 @@ export class Moments3d {
     // Re-prepared whenever anything it reads changed.
     const version = JSON.stringify([entry ?? null, this.edit.camera, this.edit.pitch ?? null, this.edit.pitches ?? null, this.slices.has(key)]);
     const cached = this.prepared.get(key);
-    if (cached !== undefined && cached.key === version) return cached.prepared;
+    // The drawings are compared by reference: the editor replaces the arrays on every change, and stringifying them every frame would cost more than re-preparing.
+    if (cached !== undefined && cached.key === version && cached.items === this.edit.items && cached.time === this.edit.time) return cached.prepared;
     const prepared = prepareMoment({
       range: { from, to },
       entry,
@@ -67,7 +68,7 @@ export class Moments3d {
       fps: this.look.fps,
       insetLabel: this.look.insetLabel,
     });
-    this.prepared.set(key, { key: version, prepared });
+    this.prepared.set(key, { key: version, items: this.edit.items, time: this.edit.time, prepared });
     return prepared;
   }
 

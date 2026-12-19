@@ -44,8 +44,12 @@ export type RingTone = (typeof RING_TONES)[number];
 
 export const TEAM_ROLES = ["team-a", "team-b", "referee", "keeper", "unknown"] as const satisfies readonly TrackRole[];
 
-/** A place in the scene: a tracked person (where they are at that moment) or a fixed pitch point in metres. */
-export type Ref = { track: number } | { point: Vec2 };
+/**
+ * A place in the scene: a tracked person or a fixed pitch point in metres.
+ * A track without `at` is wherever that person is at the current scene
+ * time (it follows them); with `at` it is where they were at that time.
+ */
+export type Ref = { track: number; at?: number } | { point: Vec2 };
 
 export type Identity = {
   /** A track id of the clip's tracking. */
@@ -81,6 +85,37 @@ export type Measurement =
   | { kind: "speed"; from: number; to: number; track: number; label?: string; tone?: Tone }
   | { kind: "run"; from: number; to: number; track: number; label?: string; tone?: Tone };
 export const MEASUREMENT_KINDS = ["distance", "speed", "run"] as const;
+
+export const MARK_KINDS = ["arrow", "line", "zone", "circle", "label"] as const;
+export type MarkKind = (typeof MARK_KINDS)[number];
+export const MARK_TONES = ["normal", "mistake", "focus"] as const;
+export type MarkTone = (typeof MARK_TONES)[number];
+
+/**
+ * A shape on the grass (ticket scl-45d.2): the 3D form of the arrows, lines,
+ * zones and rings a person draws in the editor, for the director to refine
+ * or add. `drawing` names the clip-edit drawing a mark replaces: that
+ * drawing is then not drawn on its own inside this moment.
+ */
+export type Mark = {
+  kind: MarkKind;
+  from: number;
+  to: number;
+  /** arrow: tail, [a bend point the curve passes through,] tip; line: 2+ points; zone: 3+ points (the outline). */
+  points?: Ref[];
+  /** circle and label: where. */
+  at?: Ref;
+  /** circle: radius in metres. */
+  radius?: number;
+  /** The words: a label's text, or a caption at an arrow's tip, a line's end, a zone's top or a circle. */
+  text?: string;
+  dashed?: boolean;
+  tone?: MarkTone;
+  /** Overrides the tone's colour: `#rrggbb`. */
+  colour?: string;
+  /** The clip-edit drawing (its item id) this mark replaces. */
+  drawing?: string;
+};
 
 export type Metric = { from: number; to: number; value: string; unit?: string; label: string; tone?: Tone };
 
@@ -123,6 +158,10 @@ export type MomentScene = {
   metrics?: Metric[];
   camera?: CameraKey[];
   pacing?: Pace[];
+  /** Shapes on the grass: arrows, lines, zones, circles, labels. */
+  marks?: Mark[];
+  /** Clip-edit drawings (item ids) not to draw inside this moment (the footage disagrees, or a mark replaces them). */
+  hideDrawings?: string[];
   /** The original footage as a small inset; default true. */
   inset?: boolean;
   /** Seconds of the cross-fade and of each camera flight; defaults 0.5 and 1.6. */
@@ -422,15 +461,25 @@ const span = (ctx: Ctx, value: Record<string, unknown>, path: string, range: { f
   if (from !== null && to !== null && to < from) ctx.problems.push({ path: `${path}.to`, message: "must not be before from" });
 };
 
-const ref = (ctx: Ctx, value: unknown, path: string): void => {
+const REF_SHAPE = 'must be {"track": id}, {"track": id, "at": seconds} or {"point": [x, y]}';
+
+const ref = (ctx: Ctx, value: unknown, path: string, range: { from: number; to: number }): void => {
   if (!isObject(value)) {
-    ctx.problems.push({ path, message: 'must be {"track": id} or {"point": [x, y]}' });
+    ctx.problems.push({ path, message: REF_SHAPE });
     return;
   }
-  if (value["track"] !== undefined && value["point"] === undefined) trackId(ctx, value["track"], `${path}.track`);
-  else if (value["point"] !== undefined && value["track"] === undefined) pitchPoint(ctx, value["point"], `${path}.point`);
-  else ctx.problems.push({ path, message: 'must be {"track": id} or {"point": [x, y]}' });
+  if (value["track"] !== undefined && value["point"] === undefined) {
+    only(ctx, value, path, ["track", "at"], "a place");
+    trackId(ctx, value["track"], `${path}.track`);
+    if (value["at"] !== undefined) time(ctx, value["at"], `${path}.at`, range);
+  } else if (value["point"] !== undefined && value["track"] === undefined) {
+    only(ctx, value, path, ["point"], "a place");
+    pitchPoint(ctx, value["point"], `${path}.point`);
+  } else ctx.problems.push({ path, message: REF_SHAPE });
 };
+
+/** How many points each mark kind takes: [min, max]; circle and label take `at` instead. */
+const MARK_POINTS: Record<"arrow" | "line" | "zone", [number, number]> = { arrow: [2, 3], line: [2, 64], zone: [3, 64] };
 
 const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
   if (!isObject(value)) {
@@ -441,7 +490,7 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
     ctx,
     value,
     path,
-    ["from", "to", "title", "header", "teams", "identities", "corrections", "events", "callouts", "rings", "measurements", "metrics", "camera", "pacing", "inset", "transition"],
+    ["from", "to", "title", "header", "teams", "identities", "corrections", "events", "callouts", "rings", "measurements", "metrics", "camera", "pacing", "marks", "hideDrawings", "inset", "transition"],
     "a 3D moment",
   );
   const from = time(ctx, value["from"], `${path}.from`);
@@ -565,8 +614,8 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
     tone(ctx, measurement["tone"], `${itemPath}.tone`);
     if (kind === "distance") {
       only(ctx, measurement, itemPath, ["kind", "from", "to", "a", "b", "label", "tone"], "a distance measurement");
-      ref(ctx, measurement["a"], `${itemPath}.a`);
-      ref(ctx, measurement["b"], `${itemPath}.b`);
+      ref(ctx, measurement["a"], `${itemPath}.a`, range);
+      ref(ctx, measurement["b"], `${itemPath}.b`, range);
     } else if (kind !== null) {
       only(ctx, measurement, itemPath, ["kind", "from", "to", "track", "label", "tone"], `a ${kind} measurement`);
       trackId(ctx, measurement["track"], `${itemPath}.track`);
@@ -628,6 +677,38 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
       ctx.problems.push({ path: `${path}.pacing[${slows[index]!.index}].from`, message: `overlaps the slow stretch pacing[${slows[index - 1]!.index}]` });
     }
   }
+
+  list(ctx, value["marks"] ?? [], `${path}.marks`, 100)?.forEach((mark, index) => {
+    const itemPath = `${path}.marks[${index}]`;
+    if (!isObject(mark)) return void ctx.problems.push({ path: itemPath, message: "must be an object" });
+    const kind = oneOf(ctx, mark["kind"], `${itemPath}.kind`, MARK_KINDS);
+    span(ctx, mark, itemPath, range);
+    text(ctx, mark["text"], `${itemPath}.text`, kind === "label");
+    tone(ctx, mark["tone"], `${itemPath}.tone`, MARK_TONES);
+    if (mark["colour"] !== undefined && (typeof mark["colour"] !== "string" || !COLOR.test(mark["colour"]))) {
+      ctx.problems.push({ path: `${itemPath}.colour`, message: 'must be a colour like "#ffd60a"' });
+    }
+    if (mark["dashed"] !== undefined && typeof mark["dashed"] !== "boolean") ctx.problems.push({ path: `${itemPath}.dashed`, message: "must be true or false" });
+    if (mark["drawing"] !== undefined && (typeof mark["drawing"] !== "string" || mark["drawing"].trim() === "")) {
+      ctx.problems.push({ path: `${itemPath}.drawing`, message: "must be the id of a clip-edit drawing" });
+    }
+    const common = ["kind", "from", "to", "text", "tone", "colour", "dashed", "drawing"];
+    if (kind === "circle" || kind === "label") {
+      only(ctx, mark, itemPath, [...common, "at", ...(kind === "circle" ? ["radius"] : [])], `a ${kind} mark`);
+      ref(ctx, mark["at"], `${itemPath}.at`, range);
+      if (kind === "circle") num(ctx, mark["radius"], `${itemPath}.radius`, 0.3, 30);
+    } else if (kind !== null) {
+      only(ctx, mark, itemPath, [...common, "points"], `a ${kind} mark`);
+      const [min, max] = MARK_POINTS[kind];
+      const points = list(ctx, mark["points"], `${itemPath}.points`, max);
+      if (points !== null && points.length < min) ctx.problems.push({ path: `${itemPath}.points`, message: `must have at least ${min} places` });
+      points?.forEach((point, pointIndex) => ref(ctx, point, `${itemPath}.points[${pointIndex}]`, range));
+    }
+  });
+
+  list(ctx, value["hideDrawings"] ?? [], `${path}.hideDrawings`, 400)?.forEach((id, index) => {
+    if (typeof id !== "string" || id.trim() === "") ctx.problems.push({ path: `${path}.hideDrawings[${index}]`, message: "must be the id of a clip-edit drawing" });
+  });
 
   const transition = value["transition"];
   if (transition !== undefined) {

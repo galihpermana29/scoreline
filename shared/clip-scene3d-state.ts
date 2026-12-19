@@ -27,7 +27,8 @@ import {
   type CameraPose,
   type Vec3,
 } from "./clip-camera3d.js";
-import { cameraKeyAt, type BeatMoment, type CameraKey, type MomentScene, type Ref, type RingTone, type SceneEvent, type Tone } from "./clip-scene3d.js";
+import { arrowPath, groundDrawings, groundPointsAt, toPitchFor, type GroundDrawing, type GroundShape } from "./clip-drawings3d.js";
+import { cameraKeyAt, type BeatMoment, type CameraKey, type Mark, type MomentScene, type Ref, type RingTone, type SceneEvent, type Tone } from "./clip-scene3d.js";
 import type { ClipTracking, Track, TrackRole, TrackSample } from "./clip-tracking.js";
 
 // ---------- the house style (the reference video's colours) ----------
@@ -58,7 +59,7 @@ export type MomentInput = {
   entry?: MomentScene;
   /** The clip's tracking (a slice around the moment is enough), or null when it was never tracked. */
   tracking: ClipTracking | null;
-  edit: Pick<ClipEdit, "camera" | "pitch" | "pitches">;
+  edit: Pick<ClipEdit, "camera" | "pitch" | "pitches" | "items" | "time">;
   /** The picture's width / height. */
   aspect: number;
   /** The clip's own frame rate, for the header. */
@@ -91,6 +92,10 @@ export type Prepared = {
   header: string[];
   ballKeys: { t: number; at: Vec2 }[];
   ballByFrame: Map<number, Vec2>;
+  /** The clip edit's drawings inside the moment, on the pitch, minus those the entry hides or a mark replaces. */
+  drawings: GroundDrawing[];
+  /** Source times of the entry's 3D freezes. */
+  freezes: number[];
 };
 
 // ---------- outputs ----------
@@ -110,6 +115,27 @@ export type DrawnRing = { centre: Vec3; radius: number; colour: string };
 export type DrawnCallout = { anchor: Vec3; number: string | null; name: string; action: string | null; tone: Tone };
 export type DrawnMeasure = { points: Vec3[]; dashed: boolean; colour: string; label: string | null; sub: string | null; labelAt: Vec3 | null; dot: boolean };
 export type DrawnTrail = { points: Vec3[]; dashed: boolean };
+/**
+ * A shape on the grass: a clip-edit drawing carried into the 3D, or a mark
+ * of the scene entry. `points` are world points on the ground: an arrow's
+ * path (tail to tip), a line, an area's or a circle's outline, a label's
+ * anchor.
+ */
+export type DrawnMark = {
+  shape: GroundShape;
+  points: Vec3[];
+  colour: string;
+  /** Stroke width in pixels of a 720-high picture. */
+  width: number;
+  dashed: boolean;
+  fill: string | null;
+  fillOpacity: number;
+  opacity: number;
+  /** Chain markers, on the ground. */
+  markers: Vec3[];
+  label: string | null;
+  labelAt: Vec3 | null;
+};
 
 export type SceneState = {
   pose: CameraPose;
@@ -122,6 +148,7 @@ export type SceneState = {
   rings: DrawnRing[];
   callouts: DrawnCallout[];
   measures: DrawnMeasure[];
+  marks: DrawnMark[];
   metric: { value: string; unit: string; label: string; tone: Tone } | null;
   timeline: { from: number; to: number; now: number; ticks: { t: number; tone: Tone }[]; speed: string };
   log: { rows: { label: string; who: string; t: number; tone: Tone }[]; current: number; total: number };
@@ -219,6 +246,9 @@ export const prepareMoment = (input: MomentInput): Prepared => {
 
   const ballByFrame = new Map<number, Vec2>();
   for (const sample of tracking?.ball.samples ?? []) if (sample.pitch !== null && sample.f >= first && sample.f <= last) ballByFrame.set(sample.f, sample.pitch);
+  // The person's drawings inside the moment, unless the entry hides them or one of its marks replaces them.
+  const hiddenDrawings = new Set([...(entry?.hideDrawings ?? []), ...(entry?.marks ?? []).flatMap((mark) => (mark.drawing === undefined ? [] : [mark.drawing]))]);
+  const drawings = groundDrawings(input.edit, range, toPitchFor(input.edit, tracking)).drawings.filter((drawing) => !hiddenDrawings.has(drawing.id));
   const prepared: Prepared = {
     input,
     people,
@@ -232,6 +262,8 @@ export const prepareMoment = (input: MomentInput): Prepared => {
     header: entry?.header ?? [],
     ballKeys: [...(entry?.corrections?.ball ?? [])].sort((a, b) => a.t - b.t),
     ballByFrame,
+    drawings,
+    freezes: (entry?.pacing ?? []).flatMap((pace) => (pace.kind === "freeze" ? [pace.at] : [])),
   };
   prepared.cameraKeys = entry?.camera !== undefined && entry.camera.length > 0 ? entry.camera : defaultCamera(prepared);
   if (prepared.header.length === 0) {
@@ -339,7 +371,7 @@ const passingAt = (prepared: Prepared, t: number): boolean | null => {
 const refAt = (prepared: Prepared, ref: Ref, t: number): Vec2 | null => {
   if ("point" in ref) return ref.point;
   const person = prepared.personOf.get(ref.track);
-  return person === undefined ? null : positionAt(prepared, person, t);
+  return person === undefined ? null : positionAt(prepared, person, ref.at ?? t);
 };
 
 const speedAt = (prepared: Prepared, person: Person, t: number): number | null => {
@@ -492,6 +524,27 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
     }
   }
 
+  const marks: DrawnMark[] = [];
+  for (const drawing of prepared.drawings) {
+    const opacity = drawingOpacity(prepared, drawing, t);
+    if (opacity <= 0) continue;
+    const mark = drawnShape(drawing.shape, groundPointsAt(drawing, t), drawing.radius, {
+      colour: drawing.colour,
+      width: drawing.width,
+      dashed: drawing.dashed,
+      fill: drawing.fill,
+      fillOpacity: drawing.fillOpacity,
+      opacity: drawing.opacity * opacity,
+      markers: drawing.markers,
+      text: drawing.text,
+    });
+    if (mark !== null) marks.push(mark);
+  }
+  for (const mark of active(entry?.marks)) {
+    const drawn = markAt(prepared, mark, t);
+    if (drawn !== null) marks.push(drawn);
+  }
+
   const metricEntry = active(entry?.metrics).at(-1);
   const metric = metricEntry === undefined ? null : { value: metricEntry.value, unit: metricEntry.unit ?? "", label: metricEntry.label, tone: metricEntry.tone ?? "normal" };
 
@@ -518,12 +571,114 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
     rings,
     callouts,
     measures,
+    marks,
     metric,
     timeline: { from: range.from, to: range.to, now: t, ticks: rows.map((row) => ({ t: row.t, tone: row.tone })), speed: at.speed },
     log: { rows, current, total: rows.length },
     header: { stats: prepared.header, title: entry?.title ?? "3D REPLAY · SAME MOMENT" },
     inset: { show: entry?.inset !== false, label: input.insetLabel },
   };
+};
+
+// ---------- shapes on the grass ----------
+
+/** A drawing that is a single moment (attached to a freeze, or zero-length) shows this long in the 3D play when no 3D freeze sits at its moment. */
+export const MOMENT_DRAWING_SECONDS = 1;
+const SLACK = 0.0015;
+const DRAWING_FADE = 0.3;
+
+/**
+ * How visible a carried drawing is at scene time t, 0..1. A drawing is on
+ * screen for the same source times as in 2D. A drawing of a single moment
+ * shows while a 3D freeze holds that moment, or - with no 3D freeze there -
+ * for MOMENT_DRAWING_SECONDS of the play from it. It fades in and out over
+ * DRAWING_FADE seconds of the scene clock, except where it begins or ends
+ * on a 3D freeze or at the moment's own edges (the whole 3D fades there).
+ */
+const drawingOpacity = (prepared: Prepared, drawing: GroundDrawing, t: number): number => {
+  const { from: momentFrom, to: momentTo } = prepared.input.range;
+  const frozenAt = (at: number) => prepared.freezes.some((freeze) => Math.abs(freeze - at) <= SLACK);
+  const from = drawing.from;
+  let to = drawing.to;
+  if (to - from <= SLACK && !frozenAt(from)) to = Math.min(momentTo, from + MOMENT_DRAWING_SECONDS);
+  if (t < from - SLACK || t > to + SLACK) return 0;
+  const fadeIn = from <= momentFrom + SLACK || frozenAt(from) || to - from < DRAWING_FADE * 2 ? 1 : (t - from) / DRAWING_FADE;
+  const fadeOut = to >= momentTo - SLACK || frozenAt(to) || to - from < DRAWING_FADE * 2 ? 1 : (to - t) / DRAWING_FADE;
+  return Math.max(0, Math.min(1, fadeIn, fadeOut));
+};
+
+type ShapeLook = { colour: string; width: number; dashed: boolean; fill: string | null; fillOpacity: number; opacity: number; markers: boolean; text: string | null };
+
+const circleOutline = (centre: Vec2, radius: number, segments = 48): Vec2[] => {
+  const out: Vec2[] = [];
+  for (let index = 0; index <= segments; index += 1) {
+    const angle = (index / segments) * Math.PI * 2;
+    out.push([centre[0] + Math.cos(angle) * radius, centre[1] + Math.sin(angle) * radius]);
+  }
+  return out;
+};
+
+/** A shape's ground points (pitch metres) -> what the view draws; null when it has too few points. */
+const drawnShape = (shape: GroundShape, points: Vec2[], radius: number | null, look: ShapeLook): DrawnMark | null => {
+  const world = (list: Vec2[], lift = 0.03) => list.map((point) => pitchToWorld(point, lift));
+  const base = { shape, colour: look.colour, width: look.width, dashed: look.dashed, opacity: look.opacity, label: look.text };
+  switch (shape) {
+    case "arrow": {
+      const path = arrowPath(points);
+      if (path.length < 2) return null;
+      return { ...base, points: world(path), fill: null, fillOpacity: 0, markers: [], labelAt: pitchToWorld(path[path.length - 1]!, 0.03) };
+    }
+    case "line": {
+      if (points.length < 2) return null;
+      return { ...base, points: world(points), fill: null, fillOpacity: 0, markers: look.markers ? world(points) : [], labelAt: pitchToWorld(points[points.length - 1]!, 0.03) };
+    }
+    case "area": {
+      if (points.length < 3) return null;
+      const centre: Vec2 = [points.reduce((sum, p) => sum + p[0], 0) / points.length, points.reduce((sum, p) => sum + p[1], 0) / points.length];
+      return {
+        ...base,
+        points: world([...points, points[0]!], 0.02),
+        fill: look.fill,
+        fillOpacity: look.fillOpacity,
+        markers: look.markers ? world(points) : [],
+        labelAt: pitchToWorld(centre, 0.02),
+      };
+    }
+    case "circle": {
+      const centre = points[0];
+      if (centre === undefined || radius === null) return null;
+      return { ...base, points: world(circleOutline(centre, radius), 0.02), fill: look.fill, fillOpacity: look.fillOpacity, markers: [], labelAt: pitchToWorld(centre, 0.02) };
+    }
+    case "label": {
+      const at = points[0];
+      if (at === undefined || look.text === null) return null;
+      return { ...base, points: [pitchToWorld(at, 0.03)], fill: null, fillOpacity: 0, markers: [], labelAt: pitchToWorld(at, 0.03) };
+    }
+  }
+};
+
+const markColour = (mark: Mark): string => mark.colour ?? (mark.tone === "mistake" ? STYLE.red : mark.tone === "focus" ? STYLE.focus : STYLE.green);
+
+/** A scene entry's mark at scene time t (its places resolved), or null when a place cannot be (an unseen track). */
+const markAt = (prepared: Prepared, mark: Mark, t: number): DrawnMark | null => {
+  const places: Vec2[] = [];
+  for (const ref of mark.kind === "circle" || mark.kind === "label" ? (mark.at === undefined ? [] : [mark.at]) : (mark.points ?? [])) {
+    const at = refAt(prepared, ref, t);
+    if (at === null) return null;
+    places.push(at);
+  }
+  const colour = markColour(mark);
+  const shape: GroundShape = mark.kind === "zone" ? "area" : mark.kind;
+  return drawnShape(shape, places, mark.radius ?? null, {
+    colour,
+    width: 4,
+    dashed: mark.dashed === true,
+    fill: shape === "area" || shape === "circle" ? colour : null,
+    fillOpacity: 0.2,
+    opacity: 1,
+    markers: false,
+    text: mark.text?.trim() || null,
+  });
 };
 
 /** Where the footage inset sits in a 3D frame `width` x `height` (pixels): bottom-left, 300 px of a 720-high frame wide. */

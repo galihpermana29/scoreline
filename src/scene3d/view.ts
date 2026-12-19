@@ -5,7 +5,7 @@ import { LineSegmentsGeometry } from "three/examples/jsm/lines/LineSegmentsGeome
 import { HALF_LENGTH, HALF_WIDTH, pitchToWorld, projectPoint, type CameraPose, type Vec3 } from "../../shared/clip-camera3d";
 import { pitchMarkings, PITCH_LENGTH, PITCH_WIDTH, type Vec2 } from "../../shared/clip-pitch";
 import { CLIP_FONT_FAMILY, CLIP_FONT_FILE } from "../../shared/clip-scene";
-import { insetRect, STYLE, type Figure, type SceneState } from "../../shared/clip-scene3d-state";
+import { insetRect, STYLE, type DrawnMark, type Figure, type SceneState } from "../../shared/clip-scene3d-state";
 
 /**
  * The 3D view of a 3D moment (ticket scl-99s.2): draws one SceneState
@@ -211,6 +211,25 @@ export class Scene3dView {
 }
 
 type Px = [number, number];
+type Box = { x: number; y: number; w: number; h: number };
+
+const intersects = (a: Box, b: Box): boolean => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+
+/** Black or white text on a coloured chip, whichever reads (the 2D overlay's rule). */
+const inkOn = (hex: string): string => {
+  const value = Number.parseInt(hex.slice(1, 7), 16);
+  const r = (value >> 16) & 255;
+  const g = (value >> 8) & 255;
+  const b = value & 255;
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 150 ? "#111111" : "#ffffff";
+};
+
+const withAlpha = (hex: string, alpha: number): string => {
+  const value = Number.parseInt(hex.slice(1, 7), 16);
+  return `rgba(${(value >> 16) & 255}, ${(value >> 8) & 255}, ${value & 255}, ${Math.max(0, Math.min(1, alpha))})`;
+};
+
+type CalloutLayout = { callout: SceneState["callouts"][number]; anchor: Px; box: Box; colour: string; nameW: number; action: string; numberBox: number };
 
 /** The 2D layer: the world's crisp parts through the camera, then the flat overlay. */
 class Overlay {
@@ -347,7 +366,14 @@ class Overlay {
     }
     for (const trail of state.trails) this.stroke(trail.points, trail.dashed ? "rgba(240, 246, 250, 0.9)" : STYLE.focus, 2, trail.dashed ? [6, 5] : []);
 
-    for (const figure of figures) this.figure(figure);
+    // The person's drawings and the scene's marks lie on the grass: areas first, strokes over them, all under the players.
+    const marks = [...state.marks].sort((a, b) => Number(b.shape === "area" || b.shape === "circle") - Number(a.shape === "area" || a.shape === "circle"));
+    for (const mark of marks) this.mark(mark);
+
+    // Callout chips are placed first so the small head labels can keep out of their way.
+    const callouts = state.callouts.map((callout) => this.layoutCallout(callout)).filter((layout): layout is CalloutLayout => layout !== null);
+    const chips = callouts.map((layout) => layout.box);
+    for (const figure of figures) this.figure(figure, chips);
 
     if (state.ball !== null) {
       const at = this.px(state.ball);
@@ -364,10 +390,130 @@ class Overlay {
     }
 
     for (const measure of state.measures) if (measure.label !== null && measure.labelAt !== null) this.measureLabel(measure.labelAt, measure.label, measure.colour);
-    for (const callout of state.callouts) this.callout(callout);
+    for (const mark of state.marks) if (mark.label !== null && mark.labelAt !== null) this.markLabel(mark);
+    for (const layout of callouts) this.callout(layout);
   }
 
-  private figure(figure: Figure): void {
+  /** The ground polygon of a shape filled, its outline or path stroked; an arrow gets a head the 2D overlay's size. */
+  private mark(mark: DrawnMark): void {
+    if (mark.shape === "label") return;
+    const ctx = this.ctx;
+    const k = this.k;
+    ctx.save();
+    ctx.globalAlpha *= mark.opacity;
+    const runs = this.polyline(mark.points);
+    if ((mark.shape === "area" || mark.shape === "circle") && mark.fill !== null && mark.fillOpacity > 0) {
+      ctx.fillStyle = withAlpha(mark.fill, mark.fillOpacity);
+      for (const run of runs) {
+        ctx.beginPath();
+        run.forEach(([x, y], index) => (index === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+    const width = Math.max(1.5, mark.width * 0.75);
+    let path = runs;
+    let head: Px[] | null = null;
+    if (mark.shape === "arrow") {
+      const run = runs[runs.length - 1];
+      if (run !== undefined && run.length >= 2) {
+        // The head keeps its screen size and points along the last stretch of the ground path.
+        const tip = run[run.length - 1]!;
+        const length = Math.max(width * 3.6, 14) * k;
+        let back = run.length - 2;
+        while (back > 0 && Math.hypot(tip[0] - run[back]![0], tip[1] - run[back]![1]) < length) back -= 1;
+        const from = run[Math.max(0, back)]!;
+        const norm = Math.hypot(tip[0] - from[0], tip[1] - from[1]) || 1;
+        const ux = (tip[0] - from[0]) / norm;
+        const uy = (tip[1] - from[1]) / norm;
+        const base: Px = [tip[0] - ux * length, tip[1] - uy * length];
+        const half = length * 0.55;
+        head = [tip, [base[0] - uy * half, base[1] + ux * half], [base[0] + uy * half, base[1] - ux * half]];
+        const cut = length * 0.75;
+        const body = run.filter((point) => Math.hypot(tip[0] - point[0], tip[1] - point[1]) > cut);
+        body.push([tip[0] - ux * cut, tip[1] - uy * cut]);
+        path = [...runs.slice(0, -1), body];
+      }
+    }
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    for (const pass of [
+      { colour: "rgba(0, 0, 0, 0.35)", w: width + 3, dash: false },
+      { colour: mark.colour, w: width, dash: mark.dashed },
+    ]) {
+      ctx.strokeStyle = pass.colour;
+      ctx.lineWidth = pass.w * k;
+      ctx.setLineDash(pass.dash ? [width * 2.4 * k, width * 1.8 * k] : []);
+      for (const run of path) {
+        if (run.length < 2) continue;
+        ctx.beginPath();
+        run.forEach(([x, y], index) => (index === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
+        ctx.stroke();
+      }
+    }
+    ctx.setLineDash([]);
+    if (head !== null) {
+      ctx.fillStyle = mark.colour;
+      ctx.strokeStyle = "rgba(0, 0, 0, 0.35)";
+      ctx.lineWidth = 1.5 * k;
+      ctx.beginPath();
+      head.forEach(([x, y], index) => (index === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+    for (const marker of mark.markers) {
+      const p = this.px(marker);
+      if (p === null) continue;
+      ctx.fillStyle = mark.colour;
+      ctx.strokeStyle = "rgba(0, 0, 0, 0.45)";
+      ctx.beginPath();
+      ctx.arc(p[0], p[1], Math.max(width * 1.2, 5) * k, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  /** A shape's words as a chip in its colour: a label's own pointer chip, or a caption above an arrow's tip, a line's end, an area's middle. */
+  private markLabel(mark: DrawnMark): void {
+    const at = this.px(mark.labelAt!);
+    if (at === null) return;
+    const ctx = this.ctx;
+    const k = this.k;
+    const size = (mark.shape === "label" ? 19 : 16) * k;
+    ctx.save();
+    ctx.globalAlpha *= mark.opacity;
+    ctx.font = this.font(mark.shape === "label" ? 19 : 16);
+    ctx.textBaseline = "middle";
+    const w = ctx.measureText(mark.label!).width + size * 0.9;
+    const h = size * 1.3;
+    const tip = mark.shape === "label" ? size * 0.45 : 0;
+    const lift = mark.shape === "label" ? 0 : mark.shape === "area" || mark.shape === "circle" ? -h / 2 : 10 * k;
+    const x = at[0] - w / 2;
+    const y = at[1] - lift - tip - h;
+    ctx.fillStyle = mark.colour;
+    ctx.strokeStyle = "rgba(0, 0, 0, 0.25)";
+    ctx.lineWidth = k;
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, size * 0.28);
+    ctx.fill();
+    ctx.stroke();
+    if (tip > 0) {
+      ctx.beginPath();
+      ctx.moveTo(at[0] - tip, y + h - 0.5);
+      ctx.lineTo(at[0], at[1]);
+      ctx.lineTo(at[0] + tip, y + h - 0.5);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.fillStyle = inkOn(mark.colour);
+    ctx.textAlign = "center";
+    ctx.fillText(mark.label!, at[0], y + h / 2 + 0.5);
+    ctx.restore();
+  }
+
+  private figure(figure: Figure, chips: readonly Box[] = []): void {
     const ctx = this.ctx;
     const height = this.personPx(figure.foot);
     if (height < 2) return;
@@ -417,7 +563,13 @@ class Overlay {
       if (figure.label !== null) {
         ctx.font = this.font(Math.min(15, Math.max(9, (height / this.k) * 0.15)));
         ctx.textBaseline = "middle";
-        ctx.fillText(figure.label, head[0] + Math.max(5, height * 0.12), head[1] - height * 0.06);
+        const x = head[0] + Math.max(5, height * 0.12);
+        const y = head[1] - height * 0.06;
+        const w = ctx.measureText(figure.label).width;
+        const size = Math.min(15, Math.max(9, (height / this.k) * 0.15)) * this.k;
+        // A callout chip says more than the small number: the number gives way where they would overlap.
+        const box: Box = { x: x - 2, y: y - size * 0.6, w: w + 4, h: size * 1.2 };
+        if (!chips.some((chip) => intersects(chip, box))) ctx.fillText(figure.label, x, y);
       }
     }
     ctx.restore();
@@ -444,24 +596,35 @@ class Overlay {
     ctx.restore();
   }
 
-  private callout(callout: SceneState["callouts"][number]): void {
+  /** Where a callout chip goes (null when its player is off screen), measured once for both the head labels and the drawing. */
+  private layoutCallout(callout: SceneState["callouts"][number]): CalloutLayout | null {
     const ctx = this.ctx;
     const anchor = this.px(callout.anchor);
-    if (anchor === null) return;
+    if (anchor === null) return null;
     const k = this.k;
     const colour = callout.tone === "mistake" ? STYLE.red : STYLE.green;
     ctx.save();
-    ctx.textBaseline = "middle";
     const h = 24 * k;
-    const box = callout.number !== null ? 20 * k : 0;
+    const numberBox = callout.number !== null ? 20 * k : 0;
     ctx.font = this.font(15);
     const nameW = ctx.measureText(callout.name).width;
     ctx.font = this.font(9.5);
     const action = callout.action?.toUpperCase() ?? "";
     const actionW = action === "" ? 0 : [...action].reduce((sum, char) => sum + ctx.measureText(char).width + 1.2 * k, 0);
-    const w = (box > 0 ? box + 6 * k : 4 * k) + nameW + (actionW > 0 ? 10 * k + actionW : 0) + 10 * k;
+    ctx.restore();
+    const w = (numberBox > 0 ? numberBox + 6 * k : 4 * k) + nameW + (actionW > 0 ? 10 * k + actionW : 0) + 10 * k;
     const x = Math.min(this.width - w - 8 * k, anchor[0] - w * 0.35);
     const y = anchor[1] - h - 34 * k;
+    return { callout, anchor, box: { x, y, w, h }, colour, nameW, action, numberBox };
+  }
+
+  private callout(layout: CalloutLayout): void {
+    const ctx = this.ctx;
+    const k = this.k;
+    const { callout, anchor, colour, nameW, action, numberBox: box } = layout;
+    const { x, y, w, h } = layout.box;
+    ctx.save();
+    ctx.textBaseline = "middle";
     // The leader from the chip to the player.
     ctx.strokeStyle = colour;
     ctx.lineWidth = 1.2;

@@ -1,0 +1,331 @@
+/**
+ * The clip edit's drawings inside a 3D moment, on the pitch (ticket
+ * scl-45d.2). A drawing made in the editor is a set of picture points
+ * (normalised to the source frame) per keyframe; inside a 3D moment the
+ * picture is replaced by the 3D pitch, so each drawing is carried there in
+ * pitch metres:
+ *
+ * - a drawing on the pitch plane goes through the clip edit's pitch
+ *   calibration at its keyframe's time - the same mapping the 2D overlay
+ *   lays it on the grass with, so it lands where the person saw it;
+ * - a drawing on the screen plane goes through the tracking's measured
+ *   camera of the frame at its keyframe's time (the picture the person drew
+ *   on), falling back to the calibration;
+ * - each keyframe is converted at its own time (clamped into the drawing's
+ *   span), and the 3D glides between the converted keyframes, so a camera
+ *   pan never makes a drawing slide across the grass.
+ *
+ * Shapes become what they mean on the ground: arrows (straight or bent)
+ * with heads, lines and pen strokes, chains with their markers (a closed
+ * chain is an area), zones, rectangles and ellipses as translucent areas
+ * (laid out along the pitch axes when drawn on the pitch, the picture's own
+ * box carried down when drawn on the screen), spotlights as circles, tags
+ * and text as label chips. Magnifier lenses are footage and are left out.
+ *
+ * The same conversion feeds the 3D state (shared/clip-scene3d-state.ts)
+ * and the director agent's brief (server/clip-direct.ts), so the agent
+ * reads exactly what the viewer sees.
+ *
+ * Pure data and pure functions only: imported by the app and the server.
+ */
+
+import { applyEase, attachedAt, calibrationAt, clamp, type ClipEdit, type Ease, type EditItem, type ItemKind, type Plane, type Point } from "./clip-edit.js";
+import { pitchMapping, project, type Mat3, type Vec2 } from "./clip-pitch.js";
+import type { ClipTracking } from "./clip-tracking.js";
+
+/** What a drawing becomes on the 3D grass. */
+export type GroundShape = "arrow" | "line" | "area" | "circle" | "label";
+
+export type GroundKey = { t: number; points: Vec2[]; ease: Ease };
+
+export type GroundDrawing = {
+  /** The clip edit item's id. */
+  id: string;
+  /** The editor's kind ("zone", "rect", ...). */
+  kind: ItemKind;
+  shape: GroundShape;
+  plane: Plane;
+  from: number;
+  to: number;
+  /** The freeze moment it is attached to in the clip edit (from = to = a freeze's `at`), else null. */
+  attached: number | null;
+  /** Pitch metres per keyframe. arrow: tail, [bend,] tip; line: the stroke; area: the outline; circle: [centre]; label: [where it points]. */
+  keys: GroundKey[];
+  /** circle: radius in metres. */
+  radius: number | null;
+  /** chain: markers at its points. */
+  markers: boolean;
+  colour: string;
+  /** Stroke width in pixels of a 720-high picture. */
+  width: number;
+  dashed: boolean;
+  /** Area / circle fill colour and opacity. */
+  fill: string | null;
+  fillOpacity: number;
+  opacity: number;
+  /** The drawing's words: a tag's or a text's text, or the optional label of any other kind. */
+  text: string | null;
+};
+
+/** A drawing inside the moment that could not be carried into the 3D, and why. */
+export type SkippedDrawing = { id: string; kind: ItemKind; from: number; to: number; reason: string };
+
+/** How far off the pitch (metres) a converted point may lie before the drawing is judged to be off the grass (the stands, the sky). */
+const OFF_PITCH = 15;
+const PEN_POINTS = 120;
+const ELLIPSE_POINTS = 48;
+/** Seconds of the tracking's camera within which a frame stands for a time. */
+const FRAME_WINDOW = 0.25;
+const SPOTLIGHT_RADIUS = 0.035;
+
+/** A mapping picture -> pitch metres at a time for a plane, or null when nothing is calibrated then. */
+export type ToPitchAt = (t: number, plane: Plane) => Mat3 | null;
+
+/**
+ * A homography is only defined up to scale, and the tracking's solver may
+ * hand one back with a negative scale, which `project` would read as every
+ * point lying behind the horizon. Flipped so the bottom-centre of the
+ * picture (grass on any broadcast frame) lies in front.
+ */
+const facingForward = (m: Mat3): Mat3 => (m[6] * 0.5 + m[7] * 0.9 + m[8] < 0 ? (m.map((value) => -value) as Mat3) : m);
+
+/** The tracking's measured picture -> pitch mapping of the frame nearest `t` (within a quarter second), or null. */
+export const trackingToPitchAt = (tracking: Pick<ClipTracking, "frames"> | null, t: number): Mat3 | null => {
+  if (tracking === null) return null;
+  let best: Mat3 | null = null;
+  let gap = FRAME_WINDOW;
+  for (const frame of tracking.frames) {
+    const distance = Math.abs(frame.t - t);
+    if (frame.toPitch !== null && distance <= gap) {
+      gap = distance;
+      best = frame.toPitch;
+    }
+  }
+  return best === null ? null : facingForward(best);
+};
+
+/** The standard mapping: pitch drawings through the edit's calibration, screen drawings through the tracking's camera first. */
+export const toPitchFor = (edit: Pick<ClipEdit, "pitch" | "pitches">, tracking: Pick<ClipTracking, "frames"> | null): ToPitchAt => {
+  const calibrated = (t: number): Mat3 | null => {
+    const calibration = calibrationAt(edit, t);
+    const toPitch = calibration === undefined ? null : (pitchMapping(calibration)?.toPitch ?? null);
+    return toPitch === null ? null : facingForward(toPitch);
+  };
+  return (t, plane) => (plane === "pitch" ? (calibrated(t) ?? trackingToPitchAt(tracking, t)) : (trackingToPitchAt(tracking, t) ?? calibrated(t)));
+};
+
+/** Whether a drawing's span reaches into [from, to]; a zero-length drawing counts when its moment is inside. */
+const overlaps = (item: Pick<EditItem, "from" | "to">, range: { from: number; to: number }): boolean =>
+  item.to - item.from <= 1e-6 ? item.from >= range.from - 1e-6 && item.from <= range.to + 1e-6 : item.from < range.to - 1e-6 && item.to > range.from + 1e-6;
+
+const ellipseOutline = (a: Point, b: Point): Point[] => {
+  const cx = (a[0] + b[0]) / 2;
+  const cy = (a[1] + b[1]) / 2;
+  const rx = Math.abs(b[0] - a[0]) / 2;
+  const ry = Math.abs(b[1] - a[1]) / 2;
+  const out: Point[] = [];
+  for (let index = 0; index < ELLIPSE_POINTS; index += 1) {
+    const angle = (index / ELLIPSE_POINTS) * Math.PI * 2;
+    out.push([cx + Math.cos(angle) * rx, cy + Math.sin(angle) * ry]);
+  }
+  return out;
+};
+
+const thin = (points: Point[], most: number): Point[] => {
+  if (points.length <= most) return points;
+  const out: Point[] = [];
+  for (let index = 0; index < most; index += 1) out.push(points[Math.round((index * (points.length - 1)) / (most - 1))]!);
+  return out;
+};
+
+/** Metres on the ground per frame width of horizontal picture distance at an image point. */
+const groundScale = (toPitch: Mat3, image: Point): number | null => {
+  const step = 0.01;
+  const a = project(toPitch, image);
+  const b = project(toPitch, [image[0] + step, image[1]]);
+  if (a === null || b === null) return null;
+  return Math.hypot(b[0] - a[0], b[1] - a[1]) / step;
+};
+
+const onPitch = (point: Vec2): boolean =>
+  point[0] >= -OFF_PITCH && point[0] <= 105 + OFF_PITCH && point[1] >= -OFF_PITCH && point[1] <= 68 + OFF_PITCH;
+
+type Converted = { points: Vec2[]; radius: number | null } | { reason: string };
+
+/** One keyframe's picture points -> what its shape needs on the pitch. */
+const convertKey = (item: EditItem, image: Point[], toPitch: Mat3): Converted => {
+  const all = (points: readonly Point[]): Vec2[] | null => {
+    const out: Vec2[] = [];
+    for (const point of points) {
+      const ground = project(toPitch, point);
+      if (ground === null || !onPitch(ground)) return null;
+      out.push([ground[0], ground[1]]);
+    }
+    return out;
+  };
+  const off = { reason: "it lies off the pitch in the picture (above the touchline or in the stands), so it has no place on the grass" };
+  switch (item.kind) {
+    case "rect":
+    case "ellipse": {
+      const [a, b] = image;
+      if (a === undefined || b === undefined) return { reason: "it has no corners" };
+      if (item.plane === "pitch") {
+        const corners = all([a, b]);
+        if (corners === null) return off;
+        const [pa, pb] = corners as [Vec2, Vec2];
+        const outline = item.kind === "rect" ? [pa, [pb[0], pa[1]] as Vec2, pb, [pa[0], pb[1]] as Vec2] : ellipseOutline(pa, pb);
+        return { points: outline, radius: null };
+      }
+      const outline = item.kind === "rect" ? [a, [b[0], a[1]] as Point, b, [a[0], b[1]] as Point] : ellipseOutline(a, b);
+      const ground = all(outline);
+      return ground === null ? off : { points: ground, radius: null };
+    }
+    case "spotlight": {
+      const [feet] = image;
+      if (feet === undefined) return { reason: "it has no point" };
+      const centre = all([feet]);
+      const scale = groundScale(toPitch, feet);
+      if (centre === null || scale === null) return off;
+      return { points: centre, radius: clamp((item.radius ?? SPOTLIGHT_RADIUS) * scale, 0.3, 30) };
+    }
+    case "text": {
+      // The box itself usually floats over the stands; it is placed where its pointer points, else at its centre.
+      const at = image[1] ?? image[0];
+      if (at === undefined) return { reason: "it has no point" };
+      const ground = all([at]);
+      return ground === null ? off : { points: ground, radius: null };
+    }
+    case "pen": {
+      const ground = all(thin(image, PEN_POINTS));
+      return ground === null ? off : { points: ground, radius: null };
+    }
+    default: {
+      const ground = all(image);
+      return ground === null ? off : { points: ground, radius: null };
+    }
+  }
+};
+
+const shapeOf = (item: EditItem): GroundShape | null => {
+  switch (item.kind) {
+    case "arrow":
+      return "arrow";
+    case "line":
+    case "pen":
+      return "line";
+    case "chain":
+      return item.closed === true && item.keyframes.every((key) => key.points.length >= 3) ? "area" : "line";
+    case "zone":
+    case "rect":
+    case "ellipse":
+      return "area";
+    case "spotlight":
+      return "circle";
+    case "tag":
+    case "text":
+      return "label";
+    case "magnifier":
+      return null;
+  }
+};
+
+/**
+ * The drawings of a clip edit that show inside the 3D moment [from, to],
+ * converted to pitch metres, plus the ones that could not be and why.
+ */
+export const groundDrawings = (
+  edit: Pick<ClipEdit, "items" | "time">,
+  range: { from: number; to: number },
+  toPitchAt: ToPitchAt,
+): { drawings: GroundDrawing[]; skipped: SkippedDrawing[] } => {
+  const drawings: GroundDrawing[] = [];
+  const skipped: SkippedDrawing[] = [];
+  for (const item of edit.items) {
+    if (!overlaps(item, range)) continue;
+    const shape = shapeOf(item);
+    const skip = (reason: string) => skipped.push({ id: item.id, kind: item.kind, from: item.from, to: item.to, reason });
+    if (shape === null) {
+      skip("a magnifier enlarges the footage, which the 3D replaces");
+      continue;
+    }
+    const keys: GroundKey[] = [];
+    let radius: number | null = null;
+    let problem: string | null = null;
+    for (const key of [...item.keyframes].sort((a, b) => a.t - b.t)) {
+      // The picture the person drew on: the frame at the keyframe, inside the drawing's own span.
+      const at = clamp(key.t, item.from, item.to);
+      const toPitch = toPitchAt(at, item.plane);
+      if (toPitch === null) {
+        problem = `the picture at ${Math.round(at * 100) / 100} s is not calibrated on the pitch (no pitch calibration and no tracked camera there)`;
+        break;
+      }
+      const converted = convertKey(item, key.points, toPitch);
+      if ("reason" in converted) {
+        problem = converted.reason;
+        break;
+      }
+      radius ??= converted.radius;
+      keys.push({ t: key.t, points: converted.points, ease: key.ease });
+    }
+    if (problem !== null || keys.length === 0) {
+      skip(problem ?? "it has no points");
+      continue;
+    }
+    const label = (item.text ?? "").trim();
+    drawings.push({
+      id: item.id,
+      kind: item.kind,
+      shape,
+      plane: item.plane,
+      from: item.from,
+      to: item.to,
+      attached: attachedAt(edit, item),
+      keys,
+      radius,
+      markers: item.kind === "chain",
+      colour: item.style.color,
+      width: item.style.width,
+      dashed: item.style.dash,
+      fill: shape === "area" ? (item.style.fill ?? (item.kind === "zone" || item.kind === "chain" ? item.style.color : null)) : shape === "circle" ? (item.style.fill ?? item.style.color) : null,
+      fillOpacity: shape === "circle" && item.style.fill === null ? 0.22 : item.style.fillOpacity,
+      opacity: item.style.opacity,
+      text: label === "" ? null : label,
+    });
+  }
+  return { drawings, skipped };
+};
+
+/** A ground drawing's points at a scene time: held before the first key and after the last, glided in between. */
+export const groundPointsAt = (drawing: Pick<GroundDrawing, "keys">, t: number): Vec2[] => {
+  const keys = drawing.keys;
+  const first = keys[0];
+  if (first === undefined) return [];
+  if (keys.length === 1 || t <= first.t) return first.points;
+  for (let index = 0; index < keys.length - 1; index += 1) {
+    const a = keys[index]!;
+    const b = keys[index + 1]!;
+    if (t >= a.t && t <= b.t) {
+      const p = b.t - a.t <= 0 ? 1 : applyEase(a.ease, (t - a.t) / (b.t - a.t));
+      return a.points.map(([ax, ay], index2) => {
+        const [bx, by] = b.points[index2] ?? [ax, ay];
+        return [ax + (bx - ax) * p, ay + (by - ay) * p];
+      });
+    }
+  }
+  return keys[keys.length - 1]!.points;
+};
+
+/** An arrow's path on the ground: straight, or the curve through its bend point (the 2D overlay's own rule). */
+export const arrowPath = (points: readonly Vec2[], steps = 40): Vec2[] => {
+  const [a, b, c] = points;
+  if (a === undefined || b === undefined) return [];
+  if (c === undefined) return [a, b];
+  const control: Vec2 = [2 * b[0] - (a[0] + c[0]) / 2, 2 * b[1] - (a[1] + c[1]) / 2];
+  const out: Vec2[] = [];
+  for (let step = 0; step <= steps; step += 1) {
+    const t = step / steps;
+    const u = 1 - t;
+    out.push([u * u * a[0] + 2 * u * t * control[0] + t * t * c[0], u * u * a[1] + 2 * u * t * control[1] + t * t * c[1]]);
+  }
+  return out;
+};

@@ -12,7 +12,8 @@ Everything you need is in that folder or behind the server's API.
 
 ## Your inputs
 
-- `brief.md`: the clip (teams, competition, channel), the moment's source seconds, **the person's notes inside the moment (your brief)**, notes nearby, drawings they made, any existing scene entry, and the exact curl commands of the API.
+- `brief.md`: the clip (teams, competition, channel), the moment's source seconds, **the person's notes inside the moment (your brief)**, notes nearby, **the drawings they made inside the moment** (each with its pitch place and the tracks nearest its ends), any existing scene entry, and the exact curl commands of the API.
+- `drawings.json`: those drawings on the pitch, every point in metres and every keyframe, exactly as the 3D draws them.
 - `tracking-summary.json`: every tracked person and the ball every 0.2 s inside the moment (plus a second each side): track id, colour-cluster team, pitch position in metres, speed, picture position; and who is nearest the ball.
 - `clip-scene3d-format.md`: the format you write, field by field. Read it before writing anything.
 - `clip-tracking-format.md`: the tracking's full format, if you need it.
@@ -25,16 +26,24 @@ Everything you need is in that folder or behind the server's API.
    Fetch tracked frames (`tracks=1`) every 0.4 to 0.6 s across the moment and Read each one.
    Each person carries a box with their track id and team letter (A yellow, B light blue, REF grey, GK orange), and the ball a red circle.
    Fetch clean frames at 1920 wide where you need to read a shirt number.
-3. Work out the story before writing: which club is team-a and which is team-b (shirt colours against the score bug), who has the ball and when, every pass, carry, dribble, run, tackle or shot, and what went right or wrong.
+3. Read the person's drawings with the notes: an arrow from a player is usually a run or a pass they want explained, a zone or ring is the space or the player that matters, a line is a line of players or a gap.
+   Find in the frames and the tracking which track each one starts and ends on (`brief.md` names the nearest ones).
+4. Work out the story before writing: which club is team-a and which is team-b (shirt colours against the score bug), who has the ball and when, every pass, carry, dribble, run, tackle or shot, and what went right or wrong.
    Cross-check with `tracking-summary.json`: the ball's nearest person, speeds, distances.
    The brief tells you what the person wants explained; the story must answer it.
-4. Fix the tracking where it is wrong, in `corrections`: merge two ids that are one person (a player lost and re-found), hide what is not a player (a ball kid, a coach, a false box), and give ball keys where the tracked ball is missing or wrong (the ball must be with the player who has it).
-5. Write the entry to `entry.json` with the Write tool and save it with the PUT command from `brief.md`.
+5. Fix the tracking where it is wrong, in `corrections`: merge two ids that are one person (a player lost and re-found), hide what is not a player (a ball kid, a coach, a false box), and give ball keys where the tracked ball is missing or wrong (the ball must be with the player who has it).
+6. Use the drawings in the entry.
+   The 3D already draws each drawing on the grass where the person put it; make them part of the story.
+   Tie an arrow to the run or pass it marks: a `run` measurement or a `pass` event for the same player and times, a callout on that player, a speed or distance that proves the point.
+   Where a drawing is close but not exact (an arrow that should end where the runner actually arrived, a zone that should follow the defenders), replace it with a mark (`marks`, with `drawing` set to its id): an arrow from `{"track": id, "at": start}` to `{"track": id, "at": end}`, a zone through the defenders' places, a label that says what it shows.
+   When the footage disagrees with a drawing, leave it out with `hideDrawings` and say why in your summary; never silently drop one.
+   A drawing of a single moment shows only while a 3D freeze holds that moment: put a freeze there when it matters.
+7. Write the entry to `entry.json` with the Write tool and save it with the PUT command from `brief.md`.
    A 422 answer names every problem by path; fix them all and save again.
-6. Check your work: fetch at least three rendered stills (`edit=1`) at the key times (the main event, a freeze, the end) and Read them.
-   Look at them as a viewer would: are the callouts on the right players, readable, not covering each other; does the camera show the action; is the headline metric right?
+8. Check your work: fetch at least three rendered stills (`edit=1`) at the key times (the main event, a freeze, the end) and Read them.
+   Look at them as a viewer would: are the callouts on the right players, readable, not covering each other; are the person's drawings and your marks on the right places and in shot; does the camera show the action; is the headline metric right?
    Adjust and save again until the stills read as a real analysis of the play.
-7. Finish with a short summary in plain words (four to eight sentences): the story you told, the corrections you made, what you could not determine (unreadable numbers, a lost ball), and any doubt the person should check.
+9. Finish with a short summary in plain words (four to eight sentences): the story you told, how you used each of the person's drawings (or why one was left out), the corrections you made, what you could not determine (unreadable numbers, a lost ball), and any doubt the person should check.
    That summary is shown to them in the editor as plain text: write it without Markdown (no `**`, headings or bullets), in short paragraphs.
 
 ## The house style
@@ -46,6 +55,8 @@ The look to match is a broadcast-style tactical replay:
 - Callout chips above the key players only: the number, a label, and the action in capitals ("PASS", "RECEIVES", "PRESSES", "REACTS 0.7 S LATE" in red for a mistake).
   Two or three chips on screen at once at most; each one up for 1 to 2 s, timed to the action it names.
 - Rings on the grass under the players who matter: green (`attack`) for the player making the play, red (`mistake`) for the one at fault, cyan (`focus`) for the focus player.
+- The person's drawings and your marks: their arrows, zones and lines in their own colours, under the players; your own marks green (attack), red (mistake) or cyan (focus).
+  Keep the camera so the drawings are in shot while they show.
 - Measurements that make the point: the gap between a player and his marker ("7.3 m"), a runner's speed ("24 km/h"), a dashed run line for an off-the-ball run.
   Pick the one or two numbers that prove the brief, not every number you can compute.
 - One big headline metric on the left per beat of the story ("8.5 m SPACE TO RECEIVE", "0.7 s REACTION DELAY"), green, or red for a mistake.

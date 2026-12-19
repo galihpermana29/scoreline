@@ -5,6 +5,7 @@ import { buildTimeline, momentAtOutput } from "../../shared/clip-timeline";
 import { fetchClipEdit } from "../api/clipEdit";
 import { clipTitle, listClips } from "../api/clips";
 import { fetchScene3d, fetchTrackingSlice } from "../api/scene3d";
+import { Icon } from "../components/icons";
 import { Notice } from "../components/ui";
 import { browsePath, navigate } from "../lib/router";
 import { useAsync } from "../lib/useAsync";
@@ -214,7 +215,7 @@ const Viewer = ({ id, loaded }: { id: string; loaded: Loaded }) => {
       </div>
       <footer className="c3d-controls">
         <button type="button" className="ce-play" onClick={() => setPlaying((value) => (local >= piece.beats.duration ? (setLocal(0), true) : !value))} aria-label={playing ? "Pause" : "Play"}>
-          {playing ? "❚❚" : "▶"}
+          {playing ? <Icon name="pause" size={16} /> : <Icon name="play" size={16} />}
         </button>
         <input
           type="range"

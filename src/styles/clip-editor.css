@@ -1357,3 +1357,9 @@ kbd {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+
+/* The pause mark on freeze blocks and attached drawings: an SVG, since the app font has no pause glyph. */
+.ce-tl-glyph {
+  flex: none;
+  display: block;
+}

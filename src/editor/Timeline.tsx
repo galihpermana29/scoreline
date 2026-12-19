@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { attachedAt, MAX_FREEZE_HOLD, MIN_TRIM_SECONDS, round3, type ClipEdit, type TimeEffect } from "../../shared/clip-edit";
 import type { Timeline as OutputTimeline } from "../../shared/clip-timeline";
 import { moveFreeze, shiftItemTime, type Selection } from "./editState";
+import { Icon } from "../components/icons";
 import { KIND_LABEL } from "./tools";
 
 /**
@@ -567,7 +568,8 @@ export const Timeline = ({ doc, duration, now, output, frozen, playing, timeline
                         style={{ left: x(block.start), width }}
                         title={`Freeze ${effect.hold}s at ${formatTime(effect.at)} - drag to move it with its drawings, drag its right edge to change the hold`}
                       >
-                        {width >= 40 ? `❚❚ ${effect.hold}s` : width >= 18 ? "❚❚" : null}
+                        {width >= 18 ? <Icon name="pause" size={10} className="ce-tl-glyph" /> : null}
+                        {width >= 40 ? `${effect.hold}s` : null}
                         <span className="ce-tl-edge is-to" data-effect={index} data-edge="to" />
                       </span>
                     );
@@ -653,7 +655,7 @@ export const Timeline = ({ doc, duration, now, output, frozen, playing, timeline
                     <span className="ce-tl-name">{item.text?.trim() ? item.text.trim().split("\n")[0] : KIND_LABEL[item.kind]}</span>
                     {moment !== null ? (
                       <span className="ce-tl-pin" title={`On the freeze at ${moment.toFixed(1)} s`}>
-                        ❚❚
+                        <Icon name="pause" size={10} className="ce-tl-glyph" />
                       </span>
                     ) : null}
                   </div>

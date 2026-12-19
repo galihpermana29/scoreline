@@ -116,6 +116,7 @@ Drawings follow the picture through a zoom (they stay on the same players) but k
 Effects outside the trim are ignored; a slow stretch crossing a trim edge is cut at that edge.
 
 A 3D moment sets its own pace (its 3D scene's slow motion, freezes and replays), so no freeze, slow stretch or other 3D moment may fall inside it: the save answers 422 naming the clashing entry (`time[1].at`: "is inside the 3D moment time[3]").
+Drawings on screen inside a 3D moment are not drawn over the footage there: the 3D draws them on its grass instead, at the same pitch places and for the same times (see "The person's drawings in 3D" in `docs/clip-scene3d-format.md`).
 A 3D moment crossing a trim edge is cut at that edge, and dropped when less than half a second of it is left.
 Its tracking runs per moment: the editor's Track button (or `POST /api/clips/<id>/track` with `{from, to}`) measures the moment plus a second each side.
 

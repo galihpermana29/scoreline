@@ -15,6 +15,7 @@ If this page and that file ever disagree, the file is right and this page needs 
 4. The editor's Preview, the 3D viewer (`/clips/<id>/3d`) and the edited-video render draw the moment from those three with the same code (`src/scene3d/`), so they cannot disagree.
 
 A 3D moment without an entry here still plays: every tracked person as a stick figure, the ball with its trail, a default camera move and the transitions, with no callouts.
+The person's drawings inside the moment are drawn on the 3D grass too, with or without an entry (see "The person's drawings in 3D" below).
 
 ## The HTTP API
 
@@ -79,6 +80,8 @@ Entries must not overlap each other.
 | `metrics` | list | The big headline number on the left (below). |
 | `camera` | list | The analysis camera path (below). |
 | `pacing` | list | Slow motion, freezes and replays inside the 3D play (below). |
+| `marks` | list | Arrows, lines, zones, circles and labels on the grass (below). |
+| `hideDrawings` | list of ids | Clip-edit drawings (their item `id`) not to draw inside this moment (below). |
 | `inset` | true or false | The original footage as a small picture-in-picture bottom left. Default true. |
 | `transition` | `{fade, fly}` | Seconds of the cross-fade (0.1 to 2, default 0.5) and of each camera flight (0.3 to 5, default 1.6). |
 
@@ -156,12 +159,59 @@ A ring on the grass under the player: `attack` (green, default), `mistake` (red)
 
 | Kind | Drawn as |
 |---|---|
-| `distance` | A dashed line on the grass between `a` and `b` (each `{"track": id}` or `{"point": [x, y]}`) with a box reading the live distance ("7.3 m"), unless `label` says otherwise. |
+| `distance` | A dashed line on the grass between `a` and `b` (each a place, see "Places" below) with a box reading the live distance ("7.3 m"), unless `label` says otherwise. |
 | `speed` | A box at the player's feet with their measured speed ("24 km/h", from the tracked pitch positions over 0.6 s), unless `label` says otherwise. |
 | `run` | The player's path from `from` to `to` as a dashed line on the grass, with `label` at its end if given. |
 
 `tone: "mistake"` draws a measurement red; default green.
 Speeds and distances are only as good as the tracking's pitch positions (see "Reading it well" in the tracking format).
+
+### Places
+
+Measurements and marks name places on the pitch in one of three ways:
+
+| Place | Meaning |
+|---|---|
+| `{"track": 12}` | Wherever track 12 is at the current scene time: the place follows the player. |
+| `{"track": 12, "at": 19.6}` | Where track 12 was at 19.6 s (inside the moment): a fixed place, like the start of a run. |
+| `{"point": [61.5, 40.2]}` | A fixed pitch point in metres. |
+
+### Marks
+
+```json
+{ "kind": "arrow", "from": 19.6, "to": 21.4, "points": [{ "track": 12, "at": 19.6 }, { "point": [70, 30] }], "text": "Run in behind", "tone": "normal", "drawing": "a1b2c3" }
+{ "kind": "zone", "from": 19.4, "to": 22.4, "points": [{ "point": [60, 25] }, { "point": [72, 25] }, { "point": [72, 40] }, { "point": [60, 40] }], "text": "Space", "tone": "focus" }
+{ "kind": "line", "from": 20, "to": 21, "points": [{ "track": 4 }, { "track": 7 }, { "track": 9 }], "dashed": true, "text": "Back line" }
+{ "kind": "circle", "from": 20, "to": 21.5, "at": { "track": 12 }, "radius": 3, "tone": "mistake" }
+{ "kind": "label", "from": 20.4, "to": 22, "at": { "point": [74, 28] }, "text": "Free space" }
+```
+
+Shapes lying on the grass under the players, the 3D form of what a person draws in the editor:
+
+| Kind | Takes | Drawn as |
+|---|---|---|
+| `arrow` | `points`: 2 places (tail, tip) or 3 (tail, a bend point the curve passes through, tip) | A line on the grass with a head at the tip; `text` as a chip at the tip. |
+| `line` | `points`: 2 to 64 places | A line through them; `text` at its end. |
+| `zone` | `points`: 3 to 64 places, the outline | A translucent area with its outline; `text` in its middle. |
+| `circle` | `at`: one place, `radius` in metres (0.3 to 30) | A translucent circle on the grass; `text` in its middle. |
+| `label` | `at`: one place, `text` (required) | A chip pointing at the place. |
+
+Every mark shows while the scene clock is between its `from` and `to`.
+`tone` colours it: `normal` (green, default), `mistake` (red) or `focus` (cyan); `colour` (`"#ffd60a"`) overrides the tone.
+`dashed: true` dashes its line.
+A place that follows a track moves the mark with the player; a mark whose track is not seen at that time is not drawn.
+`drawing` names the clip-edit drawing (its item `id`, listed in the director's `drawings.json`) the mark replaces: that drawing is then not drawn on its own inside this moment, so a refined mark never doubles the person's original.
+
+### The person's drawings in 3D
+
+Every drawing of the clip edit that is on screen inside the 3D moment's stretch is drawn on the 3D grass at the same place and for the same times, without any entry:
+
+- its picture points are carried onto the pitch: a drawing on the pitch plane through the clip edit's pitch calibration, a drawing on the screen through the tracking's measured camera of the frame it was drawn on (each keyframe at its own time, so a camera pan never moves it on the grass);
+- arrows keep their bend and get a head, lines and pen strokes stay lines, chains keep their markers (a closed chain is an area), zones, rectangles and ellipses become translucent areas, spotlights become circles of the same size on the ground, tags and text become chips at the point they point at, each in its own colour, width, dash and opacity;
+- a drawing of a single moment (attached to a freeze in the clip edit, or zero-length) shows while a 3D freeze (`pacing`) holds that moment, or, with no 3D freeze there, for one second of the play from it;
+- magnifiers are left out (they enlarge the footage, which the 3D replaces), and so is a drawing with a point off the grass (above the touchline, in the stands) or drawn on a picture with no pitch calibration.
+
+`hideDrawings` lists drawings not to draw inside this moment, by their item `id`: for when the footage disagrees with one, or a mark replaces it (a mark's `drawing` hides its drawing by itself).
 
 ### Metrics
 
@@ -232,7 +282,8 @@ Its sound is silent.
       "measurements": [{ "kind": "speed", "from": 20.4, "to": 21.6, "track": 12 }],
       "metrics": [{ "from": 19.4, "to": 22.4, "value": "8.5", "unit": "m", "label": "Space to receive" }],
       "camera": [{ "t": 19, "target": [62, 38], "distance": 30, "height": 17, "angle": 40, "ease": "ease" }],
-      "pacing": [{ "kind": "slow", "from": 19.6, "to": 20.4, "rate": 0.5 }]
+      "pacing": [{ "kind": "slow", "from": 19.6, "to": 20.4, "rate": 0.5 }],
+      "marks": [{ "kind": "arrow", "from": 19.6, "to": 21.4, "points": [{ "track": 12, "at": 19.6 }, { "track": 12, "at": 21.4 }], "text": "Run" }]
     }
   ]
 }

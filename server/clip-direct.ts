@@ -32,7 +32,9 @@ import { spawn } from "node:child_process";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { calibrationsOf, type ClipEdit } from "../shared/clip-edit.js";
+import { groundDrawings, groundPointsAt, toPitchFor, type GroundDrawing, type SkippedDrawing } from "../shared/clip-drawings3d.js";
+import { calibrationsOf, clamp, type ClipEdit } from "../shared/clip-edit.js";
+import type { Vec2 } from "../shared/clip-pitch.js";
 import { momentBeats, sceneFor, type MomentScene, type Scene3d } from "../shared/clip-scene3d.js";
 import { sliceTracking, type ClipTracking } from "../shared/clip-tracking.js";
 import { buildTimeline } from "../shared/clip-timeline.js";
@@ -324,6 +326,134 @@ export const summariseTracking = (tracking: ClipTracking, range: DirectRange): S
   };
 };
 
+// ---------- the person's drawings ----------
+
+type NearTrack = { track: number; role: string; metres: number };
+
+type DrawingsBrief = {
+  about: string;
+  drawings: (Omit<GroundDrawing, "keys"> & {
+    keys: { t: number; points: Vec2[] }[];
+    /** When it shows in the 3D play: its span, or for a single moment the 3D freeze there (else a second from it). */
+    shows: string;
+    /** The tracked people nearest its first point when it appears and its last point when it goes (arrow: tail and tip). */
+    start: { at: Vec2; t: number; nearest: NearTrack[] } | null;
+    end: { at: Vec2; t: number; nearest: NearTrack[]; nearestWhenItAppears: NearTrack[] } | null;
+    /** area and circle: who stands inside it when it appears. */
+    inside: number[];
+  })[];
+  skipped: SkippedDrawing[];
+};
+
+const pointRound = ([x, y]: Vec2): Vec2 => [round(x, 1), round(y, 1)];
+
+/** Every tracked person's pitch position at the analysis frame nearest t. */
+const peopleAt = (tracking: ClipTracking, t: number): { track: number; role: string; at: Vec2 }[] => {
+  const f = Math.round(t * tracking.analysis.fps);
+  const out: { track: number; role: string; at: Vec2 }[] = [];
+  for (const track of tracking.tracks) {
+    if (track.firstFrame > f || track.lastFrame < f) continue;
+    const sample = track.samples.find((candidate) => candidate.f === f) ?? track.samples.find((candidate) => Math.abs(candidate.f - f) <= 2);
+    if (sample?.pitch) out.push({ track: track.id, role: track.role, at: sample.pitch });
+  }
+  return out;
+};
+
+const nearestTo = (tracking: ClipTracking, point: Vec2, t: number): NearTrack[] =>
+  peopleAt(tracking, t)
+    .map((person) => ({ track: person.track, role: person.role, metres: round(Math.hypot(person.at[0] - point[0], person.at[1] - point[1]), 1) }))
+    .sort((a, b) => a.metres - b.metres)
+    .slice(0, 2);
+
+/** Ray-casting point-in-polygon on the pitch. */
+const insidePolygon = (point: Vec2, polygon: readonly Vec2[]): boolean => {
+  let inside = false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i, i += 1) {
+    const [xi, yi] = polygon[i]!;
+    const [xj, yj] = polygon[j]!;
+    if (yi > point[1] !== yj > point[1] && point[0] < ((xj - xi) * (point[1] - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+};
+
+/** The drawings inside a moment as the 3D carries them, with who they point at, for the agent. */
+export const describeDrawings = (edit: ClipEdit, scene: Scene3d, range: DirectRange, tracking: ClipTracking): DrawingsBrief => {
+  const { drawings, skipped } = groundDrawings(edit, range, toPitchFor(edit, tracking));
+  const freezes = (sceneFor(scene, range)?.pacing ?? []).flatMap((pace) => (pace.kind === "freeze" ? [pace.at] : []));
+  return {
+    about:
+      "The person's drawings inside this 3D moment, carried onto the pitch exactly as the 3D draws them (pitch metres on 105 x 68, x from the left goal line, y from the far touchline; times in source seconds). shape: arrow (points tail, [bend,] tip), line, area (outline), circle (centre + radius m), label (where it points). Drawings with no pitch place are listed under skipped with the reason.",
+    drawings: drawings.map((drawing) => {
+      const single = drawing.to - drawing.from <= 0.0015;
+      const appear = clamp(drawing.from, range.from, range.to);
+      const vanish = single ? appear : clamp(drawing.to, range.from, range.to);
+      const first = groundPointsAt(drawing, appear);
+      const last = groundPointsAt(drawing, vanish);
+      const startPoint = drawing.shape === "area" || drawing.shape === "circle" ? null : first[0];
+      const endPoint = drawing.shape === "area" || drawing.shape === "circle" ? null : last[last.length - 1];
+      const inside =
+        drawing.shape === "area"
+          ? peopleAt(tracking, appear).filter((person) => insidePolygon(person.at, first)).map((person) => person.track)
+          : drawing.shape === "circle" && first[0] !== undefined
+            ? peopleAt(tracking, appear).filter((person) => Math.hypot(person.at[0] - first[0]![0], person.at[1] - first[0]![1]) <= (drawing.radius ?? 0)).map((person) => person.track)
+            : [];
+      const freezeHere = single && freezes.some((at) => Math.abs(at - drawing.from) <= 0.0015);
+      return {
+        ...drawing,
+        radius: drawing.radius === null ? null : round(drawing.radius, 1),
+        keys: drawing.keys.map((key) => ({ t: key.t, points: key.points.map(pointRound) })),
+        shows: single
+          ? freezeHere
+            ? `during the 3D freeze at ${drawing.from} s`
+            : `at ${drawing.from} s, a single moment${drawing.attached !== null ? " (attached to a freeze in the clip edit)" : ""}: with no 3D freeze there it shows for 1 s of the play; add a 3D freeze at ${drawing.from} s to hold it`
+          : `from ${round(Math.max(drawing.from, range.from))} to ${round(Math.min(drawing.to, range.to))} s`,
+        start: startPoint === undefined || startPoint === null ? null : { at: pointRound(startPoint), t: round(appear), nearest: nearestTo(tracking, startPoint, appear) },
+        end:
+          endPoint === undefined || endPoint === null
+            ? null
+            : { at: pointRound(endPoint), t: round(vanish), nearest: nearestTo(tracking, endPoint, vanish), nearestWhenItAppears: nearestTo(tracking, endPoint, appear) },
+        inside,
+      };
+    }),
+    skipped,
+  };
+};
+
+const nearWords = (near: NearTrack[]): string =>
+  near.length === 0 ? "nobody tracked near" : near.map((person) => `track ${person.track} (${person.role}) ${person.metres} m away`).join(", ");
+
+const drawingLines = (brief: DrawingsBrief): string[] => {
+  if (brief.drawings.length === 0 && brief.skipped.length === 0) return [];
+  const lines = [
+    "## The person's drawings inside this moment",
+    "",
+    "They show what the person meant to point at; the 3D already draws each one on the grass at these places (see `drawings.json` for every point).",
+    "Use them with the notes: tie an arrow to the run or pass it marks, label it, and add the callouts and measurements that prove it; or leave one out (hideDrawings) and say why in your summary when the footage disagrees.",
+    "",
+  ];
+  for (const drawing of brief.drawings) {
+    const key = drawing.keys[0]!;
+    const words = drawing.text !== null ? ` "${drawing.text}"` : "";
+    const where =
+      drawing.shape === "area"
+        ? `an area around (${pointRound([key.points.reduce((sum, p) => sum + p[0], 0) / key.points.length, key.points.reduce((sum, p) => sum + p[1], 0) / key.points.length]).join(", ")}) m${drawing.inside.length > 0 ? `, with tracks ${drawing.inside.join(", ")} inside it` : ", nobody tracked inside"}`
+        : drawing.shape === "circle"
+          ? `a circle of ${drawing.radius} m at (${key.points[0]!.join(", ")}) m${drawing.inside.length > 0 ? `, around track${drawing.inside.length > 1 ? "s" : ""} ${drawing.inside.join(", ")}` : ""}`
+          : drawing.shape === "label"
+            ? `a label at (${key.points[0]!.join(", ")}) m, nearest ${nearWords(drawing.start?.nearest ?? [])}`
+            : `from (${drawing.start?.at.join(", ")}) m at ${drawing.start?.t} s, nearest ${nearWords(drawing.start?.nearest ?? [])}, to (${drawing.end?.at.join(", ")}) m, nearest ${nearWords(drawing.end?.nearestWhenItAppears ?? [])} at ${drawing.start?.t} s and ${nearWords(drawing.end?.nearest ?? [])} at ${drawing.end?.t} s`;
+    lines.push(
+      `- \`${drawing.id}\`: ${drawing.kind}${drawing.kind !== drawing.shape ? ` (drawn as ${drawing.shape === "area" ? "an area" : `a ${drawing.shape}`})` : ""}${words}, ${drawing.colour}${drawing.dashed ? " dashed" : ""}, ${drawing.plane === "pitch" ? "drawn on the pitch" : "drawn on the screen"}, shows ${drawing.shows}${drawing.keys.length > 1 ? `, moving over ${drawing.keys.length} keyframes` : ""}: ${where}.`,
+    );
+  }
+  if (brief.skipped.length > 0) {
+    lines.push("", "Drawings inside this moment that the 3D cannot carry:", "");
+    for (const skipped of brief.skipped) lines.push(`- \`${skipped.id}\`: ${skipped.kind} from ${skipped.from} to ${skipped.to} s - ${skipped.reason}.`);
+  }
+  lines.push("");
+  return lines;
+};
+
 const describeNote = (note: ClipEdit["notes"][number]): string => `- at ${note.t} s: "${note.text}"${note.tags.length > 0 ? ` (tags: ${note.tags.join(", ")})` : ""}`;
 
 /** The brief the agent starts from: the clip, the moment, the person's notes, the API. */
@@ -334,6 +464,7 @@ export const writeBrief = (args: {
   range: DirectRange;
   apiOrigin: string;
   summary: Summary;
+  drawings: DrawingsBrief;
 }): string => {
   const { clip, edit, scene, range, apiOrigin, summary } = args;
   const id = clip.id;
@@ -341,7 +472,6 @@ export const writeBrief = (args: {
   const near = edit.notes.filter(
     (note) => !inside.includes(note) && note.t >= range.from - NOTE_CONTEXT_SECONDS && note.t <= range.to + NOTE_CONTEXT_SECONDS,
   );
-  const drawings = edit.items.filter((item) => item.from < range.to && item.to > range.from);
   const existing = sceneFor(scene, range);
   const timeline = buildTimeline(edit, scene);
   const piece = timeline.pieces.find((candidate) => candidate.kind === "3d" && Math.abs(candidate.from - range.from) < 1e-6);
@@ -372,14 +502,7 @@ export const writeBrief = (args: {
     ...(edit.notes.filter((note) => !inside.includes(note) && !near.includes(note)).length > 0
       ? ["Other notes of the clip (background):", "", ...edit.notes.filter((note) => !inside.includes(note) && !near.includes(note)).map(describeNote), ""]
       : []),
-    ...(drawings.length > 0
-      ? [
-          "Drawings the person put on the clip during this stretch (they show what they meant to point at):",
-          "",
-          ...drawings.map((item) => `- ${item.kind} from ${item.from} to ${item.to} s${item.text ? `: "${item.text}"` : ""}${item.plane === "pitch" ? " (on the pitch)" : ""}`),
-          "",
-        ]
-      : []),
+    ...drawingLines(args.drawings),
     "## What exists already",
     "",
     existing === undefined
@@ -389,6 +512,7 @@ export const writeBrief = (args: {
     "## Files here",
     "",
     "- `tracking-summary.json`: every tracked person and the ball every 0.2 s (its `about` explains the fields).",
+    "- `drawings.json`: the person's drawings inside this moment on the pitch (every point in metres, every keyframe), the same shapes the 3D draws.",
     "- Save the frames you fetch in this folder (for example `frames/`), then Read them to look at them.",
     "",
     "## The API (this server, use curl)",
@@ -608,7 +732,9 @@ export const createDirectorJobs = (config: DirectorConfig, library: DirectLibrar
       const scene = (await library.readScene3d(id))?.scene ?? { version: 1 as const, clipId: id, moments: [] };
       const summary = summariseTracking(tracking, range);
       await writeFile(join(workspace, "tracking-summary.json"), `${JSON.stringify(summary)}\n`);
-      await writeFile(join(workspace, "brief.md"), writeBrief({ clip, edit: found.edit, scene, range, apiOrigin: config.apiOrigin, summary }));
+      const drawings = describeDrawings(found.edit, scene, range, tracking);
+      await writeFile(join(workspace, "drawings.json"), `${JSON.stringify(drawings, null, 1)}\n`);
+      await writeFile(join(workspace, "brief.md"), writeBrief({ clip, edit: found.edit, scene, range, apiOrigin: config.apiOrigin, summary, drawings }));
       for (const file of config.formatFiles) await writeFile(join(workspace, basename(file)), await readFile(file, "utf8"));
       const prompt = await readFile(config.promptFile, "utf8");
       // 3. The agent.
