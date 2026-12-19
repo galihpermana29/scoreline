@@ -1,6 +1,10 @@
 import { useCallback, useReducer } from "react";
 import {
+  attachedAt,
   defaultStyle,
+  freezesAt,
+  holdAt,
+  ON_FREEZE_SECONDS,
   pointsAt,
   round3,
   round4,
@@ -150,15 +154,23 @@ export const newItemId = (kind: ItemKind, doc: ClipEdit): string => {
 
 const roundPoint = ([x, y]: Point): Point => [round4(x), round4(y)];
 
-/** A new drawing that starts at the playhead and stays four seconds. */
+/** Seconds a new ordinary drawing stays on screen. */
+const NEW_ITEM_SECONDS = 4;
+
+/**
+ * A new drawing at the playhead. On a freeze it is attached to that freeze
+ * (on screen for exactly the freeze, see `attachedAt`); anywhere else it
+ * starts at the playhead and stays four seconds.
+ */
 export const createItem = (doc: ClipEdit, kind: ItemKind, points: Point[], at: number, duration: number, extra: Partial<EditItem> = {}): EditItem => {
+  const freeze = freezesAt(doc, at, ON_FREEZE_SECONDS)[0]?.freeze;
   // Floored, so the drawing is on screen at the very playhead it was drawn at.
-  const from = Math.floor(Math.max(0, Math.min(at, duration)) * 1000) / 1000;
+  const from = freeze !== undefined ? freeze.at : Math.floor(Math.max(0, Math.min(at, duration)) * 1000) / 1000;
   return {
     id: newItemId(kind, doc),
     kind,
     from,
-    to: round3(Math.min(duration, from + 4)),
+    to: freeze !== undefined ? freeze.at : round3(Math.min(duration, from + NEW_ITEM_SECONDS)),
     style: defaultStyle(kind),
     plane: "screen",
     keyframes: [{ t: from, points: points.map(roundPoint), ease: "ease" }],
@@ -215,6 +227,102 @@ export const shiftItemTime = (item: EditItem, delta: number, duration: number): 
     from: round3(from),
     to: round3(from + span),
     keyframes: item.keyframes.map((key) => ({ ...key, t: round3(Math.max(0, Math.min(duration, key.t + applied))) })),
+  };
+};
+
+// ---------- drawings attached to freezes ----------
+
+/** Shifts every keyframe of a drawing by `delta` seconds (kept inside the clip). */
+const shiftKeyframes = (item: EditItem, delta: number, duration: number): Keyframe[] =>
+  item.keyframes.map((key) => ({ ...key, t: round3(Math.max(0, Math.min(duration, key.t + delta))) }));
+
+/**
+ * The drawings that follow the freeze `time[index]`: those attached to its
+ * moment, unless another freeze shares that moment (then they stay with it).
+ */
+export const followersOf = (doc: ClipEdit, index: number): EditItem[] => {
+  const effect = doc.time[index];
+  if (effect?.kind !== "freeze" || freezesAt(doc, effect.at).length !== 1) return [];
+  return doc.items.filter((item) => attachedAt(doc, item) !== null && Math.abs(item.from - effect.at) <= 0.0005);
+};
+
+/** The drawings on screen during the freezes at one moment (attached to it). */
+export const attachedTo = (doc: ClipEdit, at: number): EditItem[] =>
+  doc.items.filter((item) => {
+    const moment = attachedAt(doc, item);
+    return moment !== null && Math.abs(moment - at) <= 0.0005;
+  });
+
+/** Moves the freeze `time[index]` to source time `at`; the drawings attached to it move along (their keyframes too). */
+export const moveFreeze = (doc: ClipEdit, index: number, at: number, duration: number): ClipEdit => {
+  const effect = doc.time[index];
+  if (effect?.kind !== "freeze") return doc;
+  const next = round3(Math.max(0, Math.min(duration, at)));
+  if (next === effect.at) return doc;
+  const followers = new Set(followersOf(doc, index).map((item) => item.id));
+  const delta = next - effect.at;
+  return {
+    ...doc,
+    time: doc.time.map((candidate, effectIndex) => (effectIndex === index ? { ...effect, at: next } : candidate)),
+    items: doc.items.map((item) => (followers.has(item.id) ? { ...item, from: next, to: next, keyframes: shiftKeyframes(item, delta, duration) } : item)),
+  };
+};
+
+/**
+ * A detached drawing: an ordinary one from the freeze's moment, staying as
+ * many seconds of play as the freeze held (it still fades in on the frozen
+ * picture, then stays while play continues; its end can be dragged).
+ */
+const detached = (item: EditItem, hold: number, duration: number): EditItem => {
+  const span = Math.max(0.5, hold);
+  const to = round3(Math.min(duration, item.from + span));
+  return to - item.from >= 0.1 ? { ...item, to } : { ...item, from: round3(Math.max(0, to - span)), to };
+};
+
+/** Detaches a drawing from its freeze. */
+export const detachItem = (doc: ClipEdit, id: string, duration: number): ClipEdit => {
+  const item = doc.items.find((candidate) => candidate.id === id);
+  const at = item === undefined ? null : attachedAt(doc, item);
+  if (item === undefined || at === null) return doc;
+  return updateItem(doc, id, (current) => detached(current, holdAt(doc, at), duration));
+};
+
+/**
+ * Attaches a drawing to the freeze at source time `at`: on screen for
+ * exactly that freeze. Its shape at its old start is kept: the keyframes
+ * shift by as much as the start moves.
+ */
+export const attachItem = (doc: ClipEdit, id: string, at: number, duration: number): ClipEdit =>
+  updateItem(doc, id, (item) => {
+    const delta = at >= item.from - 0.0005 && at <= item.to + 0.0005 ? 0 : at - item.from;
+    return { ...item, from: at, to: at, keyframes: delta === 0 ? item.keyframes : shiftKeyframes(item, delta, duration) };
+  });
+
+/**
+ * The freeze an ordinary drawing could attach to: one inside its time
+ * (nearest the playhead), else the one under the playhead. Null when none.
+ */
+export const attachCandidate = (doc: ClipEdit, item: EditItem, now: number): number | null => {
+  if (attachedAt(doc, item) !== null) return null;
+  const inside = doc.time
+    .flatMap((effect) => (effect.kind === "freeze" && effect.at >= item.from - 0.0005 && effect.at <= item.to + 0.0005 ? [effect.at] : []))
+    .sort((a, b) => Math.abs(a - now) - Math.abs(b - now));
+  return inside[0] ?? freezesAt(doc, now, ON_FREEZE_SECONDS)[0]?.freeze.at ?? null;
+};
+
+/**
+ * Removes the time effect `time[index]`. Drawings attached to a removed
+ * freeze are detached first, so they stay on screen instead of vanishing.
+ */
+export const removeTimeEffect = (doc: ClipEdit, index: number, duration: number): ClipEdit => {
+  const effect = doc.time[index];
+  if (effect === undefined) return doc;
+  const followers = new Set(followersOf(doc, index).map((item) => item.id));
+  const hold = effect.kind === "freeze" ? effect.hold : 0;
+  return {
+    ...doc,
+    time: doc.time.filter((_, effectIndex) => effectIndex !== index),
+    items: doc.items.map((item) => (followers.has(item.id) ? detached(item, hold, duration) : item)),
   };
 };
 

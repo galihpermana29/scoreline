@@ -741,6 +741,27 @@ kbd {
   touch-action: none;
 }
 
+.ce-tl-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior-x: contain;
+}
+
+.ce-tl-content {
+  position: relative;
+  min-width: 100%;
+  min-height: 100%;
+}
+
+/* The ruler and the fixed lanes stay put while the drawings' lanes scroll under them. */
+.ce-tl-head {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  background: var(--surface);
+}
+
 .ce-tl-row {
   display: flex;
   flex: none;
@@ -752,24 +773,54 @@ kbd {
   height: 30px;
 }
 
-.ce-tl-items {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-}
-
+/* Labels stay at the left edge while the lanes scroll sideways. */
 .ce-tl-label {
+  position: sticky;
+  left: 0;
+  z-index: 4;
   display: flex;
   align-items: center;
   gap: 6px;
-  width: 132px;
+  width: 150px;
   flex: none;
   padding: 0 10px;
   overflow: hidden;
   border-right: 1px solid var(--hairline-soft);
+  background: var(--surface);
   color: var(--label-2);
   font: var(--style-footnote);
   white-space: nowrap;
+}
+
+.ce-tl-row.is-ruler .ce-tl-label {
+  justify-content: space-between;
+  padding-right: 6px;
+}
+
+.ce-tl-zoom {
+  display: inline-flex;
+  gap: 2px;
+}
+
+.ce-tl-zoom button {
+  min-width: 20px;
+  height: 20px;
+  padding: 0 4px;
+  border-radius: 5px;
+  background: var(--fill);
+  color: var(--label);
+  font: 600 11px/1 var(--font);
+}
+
+.ce-tl-zoom button:disabled {
+  color: var(--label-3);
+  opacity: 0.6;
+}
+
+.ce-tl-pin {
+  margin-left: auto;
+  color: #8e8cf0;
+  font: 600 9px/1 var(--font);
 }
 
 .ce-tl-row.is-item .ce-tl-label {
@@ -777,7 +828,7 @@ kbd {
 }
 
 .ce-tl-row.is-selected .ce-tl-label {
-  background: var(--fill-selected);
+  background: linear-gradient(var(--fill-selected), var(--fill-selected)), var(--surface);
   color: var(--label);
 }
 
@@ -802,8 +853,17 @@ kbd {
 
 .ce-tl-track {
   position: relative;
-  flex: 1;
+  flex: none;
   min-width: 0;
+}
+
+/* A freeze's hold, shaded down every drawing lane so attached bars read as "on this freeze". */
+.ce-tl-band {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: color-mix(in srgb, #5e5ce6 12%, transparent);
+  pointer-events: none;
 }
 
 .ce-tl-track[data-ruler] {
@@ -920,10 +980,21 @@ kbd {
 }
 
 .ce-tl-freeze {
-  margin-left: -2px;
+  overflow: hidden;
+  padding: 0 4px;
   border-left: 3px solid #5e5ce6;
-  background: color-mix(in srgb, #5e5ce6 25%, transparent);
+  background: color-mix(in srgb, #5e5ce6 30%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, #5e5ce6 65%, transparent);
   color: var(--label);
+}
+
+.ce-tl-freeze .ce-tl-edge.is-to {
+  right: 0;
+}
+
+.ce-tl-bar.is-attached {
+  cursor: pointer;
+  background-image: repeating-linear-gradient(-45deg, rgba(255, 255, 255, 0.18) 0 3px, transparent 3px 7px);
 }
 
 .ce-tl-slow {
@@ -934,7 +1005,7 @@ kbd {
 }
 
 .ce-tl-note {
-  max-width: 140px;
+  bottom: auto;
   overflow: hidden;
   border-left: 3px solid var(--orange);
   background: color-mix(in srgb, var(--orange) 22%, transparent);
@@ -971,7 +1042,51 @@ kbd {
   margin-left: -1px;
   background: var(--red);
   pointer-events: none;
-  z-index: 3;
+  z-index: 6;
+}
+
+/* ---------- a drawing attached to a freeze (inspector) ---------- */
+
+.ce-attached {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 8px;
+  padding: 10px;
+  border-radius: 10px;
+  background: color-mix(in srgb, #5e5ce6 16%, transparent);
+}
+
+.ce-attached.is-offer {
+  background: var(--fill);
+}
+
+.ce-attached .ce-help {
+  margin: 0;
+}
+
+.ce-attached-line {
+  margin: 0;
+  font: var(--style-footnote-em);
+}
+
+.ce-attached-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.ce-freeze-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ce-freeze-items .ce-mini {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
 /* ---------- pitch calibration (ticket scl-lvy.8) ---------- */

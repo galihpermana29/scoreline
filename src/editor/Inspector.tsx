@@ -3,7 +3,9 @@ import { sceneFor, type Scene3d } from "../../shared/clip-scene3d";
 import { fetchDirectStatus, fetchTrackStatus, startDirect, startTrack, tracksCover, type DirectStatus, type TrackStatus } from "../api/scene3d";
 import { browsePath } from "../lib/router";
 import {
+  attachedAt,
   clampCamera,
+  holdAt,
   MAX_FREEZE_HOLD,
   MIN_CAMERA_W,
   MIN_TRIM_SECONDS,
@@ -32,10 +34,16 @@ import {
 import {
   addCalibrationAt,
   addKeyframeAt,
+  attachCandidate,
+  attachedTo,
+  attachItem,
   calibrationOf,
   calibrationRefAt,
   calibrationRefs,
+  detachItem,
   duplicateItem,
+  followersOf,
+  moveFreeze,
   updateItem,
   withCalibration,
   withoutCalibration,
@@ -222,6 +230,8 @@ const ItemPanel = ({ doc, item, now, duration, focusText, change, select, seal, 
   const set = (field: string, update: (item: EditItem) => EditItem) => change(updateItem(doc, item.id, update), { coalesce: key(field) });
   const setStyle = (field: keyof Style, value: Style[keyof Style]) => set(field, (current) => ({ ...current, style: { ...current.style, [field]: value } }));
   const needsText = item.kind === "tag" || item.kind === "text";
+  const attached = attachedAt(doc, item);
+  const candidate = attachCandidate(doc, item, now);
   const filled = item.style.fill !== null;
 
   /** Adds or removes a point on every keyframe (arrow bend, callout pointer). */
@@ -427,6 +437,31 @@ const ItemPanel = ({ doc, item, now, duration, focusText, change, select, seal, 
       ) : null}
 
       <h3 className="ce-subhead">Time</h3>
+      {attached !== null ? (
+        <div className="ce-attached">
+          <p className="ce-attached-line">
+            On the freeze at {attached.toFixed(1)} s for {holdAt(doc, attached).toFixed(1)} s
+          </p>
+          <p className="ce-help">It appears when the picture stops and is gone when play continues, and moves with the freeze.</p>
+          <span className="ce-attached-actions">
+            <button type="button" className="ce-mini" onClick={() => seek(attached)}>
+              Go to freeze
+            </button>
+            <button type="button" className="ce-mini" onClick={() => change(detachItem(doc, item.id, duration))} title="Make it an ordinary drawing with its own time">
+              Detach
+            </button>
+          </span>
+        </div>
+      ) : (
+        <>
+          {candidate !== null ? (
+            <div className="ce-attached is-offer">
+              <button type="button" className="ce-mini" onClick={() => change(attachItem(doc, item.id, candidate, duration))}>
+                Attach to the freeze at {candidate.toFixed(1)} s
+              </button>
+              <p className="ce-help">Then it is on screen for exactly that freeze and moves with it.</p>
+            </div>
+          ) : null}
       <Field label="Appears">
         <Seconds value={item.from} max={item.to} onChange={(value) => set("from", (current) => ({ ...current, from: round3(value) }))} onDone={seal} />
         <button type="button" className="ce-mini" onClick={() => change(updateItem(doc, item.id, (current) => ({ ...current, from: round3(Math.min(now, current.to)) })))}>
@@ -439,6 +474,8 @@ const ItemPanel = ({ doc, item, now, duration, focusText, change, select, seal, 
           At playhead
         </button>
       </Field>
+        </>
+      )}
 
       <h3 className="ce-subhead">Motion</h3>
       <p className="ce-help">
@@ -760,6 +797,34 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
   );
 };
 
+/** The drawings attached to a freeze, each a button that selects it. */
+const FreezeDrawings = ({ doc, index, at, select }: { doc: ClipEdit; index: number; at: number; select: (selection: Selection) => void }) => {
+  const items = attachedTo(doc, at);
+  const shared = followersOf(doc, index).length === 0 && items.length > 0;
+  return (
+    <>
+      <h3 className="ce-subhead">On this freeze</h3>
+      {items.length === 0 ? (
+        <p className="ce-help">No drawings yet. Draw on the picture with the playhead here and they stay for exactly this freeze.</p>
+      ) : (
+        <>
+          <ul className="ce-freeze-items">
+            {items.map((item) => (
+              <li key={item.id}>
+                <button type="button" className="ce-mini" onClick={() => select({ kind: "item", id: item.id })}>
+                  <span className="ce-tl-swatch" style={{ background: item.style.color }} />
+                  {item.text?.trim() ? item.text.trim().split("\n")[0] : KIND_LABEL[item.kind]}
+                </button>
+              </li>
+            ))}
+          </ul>
+          {shared ? <p className="ce-help">Another freeze shares this moment: these drawings stay through both, and stay put when one of them moves.</p> : null}
+        </>
+      )}
+    </>
+  );
+};
+
 const TimePanel = (props: Props & { index: number }) => {
   const { doc, index, duration, change, seal, actions } = props;
   const effect = doc.time[index]!;
@@ -770,13 +835,21 @@ const TimePanel = (props: Props & { index: number }) => {
     return (
       <div className="ce-panel">
         <PanelHead title="Freeze" onDelete={actions.remove} />
-        <p className="ce-help">The picture holds at this moment, then play continues. A drawing that appears exactly here fades in during the freeze.</p>
+        <p className="ce-help">
+          The picture holds at this moment, then play continues. Drawings made with the playhead here are attached to the freeze: on screen for exactly the hold, and they move with it.
+        </p>
         <Field label="At">
-          <Seconds value={effect.at} max={duration} onChange={(value) => replace("at", { ...effect, at: round3(value) })} onDone={seal} />
+          <Seconds
+            value={effect.at}
+            max={duration}
+            onChange={(value) => change(moveFreeze(doc, index, value, duration), { coalesce: `time-${index}-at` })}
+            onDone={seal}
+          />
         </Field>
         <Field label="Hold">
           <Slider value={effect.hold} min={0.5} max={Math.min(10, MAX_FREEZE_HOLD)} step={0.5} onChange={(value) => replace("hold", { ...effect, hold: value })} onDone={seal} format={(value) => `${value}s`} />
         </Field>
+        <FreezeDrawings doc={doc} index={index} at={effect.at} select={props.select} />
       </div>
     );
   return (

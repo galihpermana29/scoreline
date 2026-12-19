@@ -103,6 +103,32 @@ export type Slow = { kind: "slow"; from: number; to: number; rate: SlowRate };
 export type Moment3d = { kind: "3d"; from: number; to: number };
 export type TimeEffect = Freeze | Slow | Moment3d;
 
+/**
+ * Drawings attached to a freeze (ticket scl-45d.1). A drawing whose `from`
+ * and `to` are both exactly a freeze's `at` is on screen for exactly that
+ * freeze (it appears as the picture stops and is gone as play resumes), so
+ * the format needs no extra field: the editor calls such a drawing
+ * "attached" and moves it with its freeze. Several freezes at one moment add
+ * up, and a drawing attached there stays through all of them.
+ */
+const SAME_MOMENT = 0.0005;
+
+/** The playhead counts as "on a freeze" within this many source seconds of its moment (the scene's own visibility slack). */
+export const ON_FREEZE_SECONDS = 0.0015;
+
+/** Every freeze set at source time `at` (within `slack`), in document order, with its index in `time`. */
+export const freezesAt = (doc: Pick<ClipEdit, "time">, at: number, slack = SAME_MOMENT): { index: number; freeze: Freeze }[] =>
+  doc.time.flatMap((effect, index) => (effect.kind === "freeze" && Math.abs(effect.at - at) <= slack ? [{ index, freeze: effect }] : []));
+
+/** The freeze moment a drawing is attached to, or null for an ordinary drawing. */
+export const attachedAt = (doc: Pick<ClipEdit, "time">, item: Pick<EditItem, "from" | "to">): number | null => {
+  if (Math.abs(item.to - item.from) > SAME_MOMENT) return null;
+  return freezesAt(doc, item.from)[0]?.freeze.at ?? null;
+};
+
+/** The output seconds the freezes at one moment hold, together. */
+export const holdAt = (doc: Pick<ClipEdit, "time">, at: number): number => freezesAt(doc, at).reduce((sum, entry) => sum + entry.freeze.hold, 0);
+
 /** A 3D moment's length in source seconds: [min, max]. */
 export const MOMENT3D_SECONDS: [number, number] = [1, 30];
 

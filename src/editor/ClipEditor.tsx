@@ -9,7 +9,7 @@ import { clipTitle, clipVideoUrl, type LibraryClip } from "../api/clips";
 import { Icon } from "../components/icons";
 import { browsePath, navigate } from "../lib/router";
 import { EditorClock, type View } from "./clock";
-import { addKeyframeAt, duplicateItem, updateItem, useEditState, withoutCalibration } from "./editState";
+import { addKeyframeAt, duplicateItem, removeTimeEffect, updateItem, useEditState, withoutCalibration } from "./editState";
 import { Inspector, Swatches } from "./Inspector";
 import { RenderControl } from "./RenderControl";
 import { Stage } from "./Stage";
@@ -99,11 +99,11 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
   const [notice, setNotice] = useState<string | null>(null);
 
   // The playhead, for React (the picture itself reads the clock every frame).
-  const [now, setNow] = useState({ source: 0, output: 0, playing: false });
+  const [now, setNow] = useState({ source: 0, output: 0, playing: false, frozen: false });
   useEffect(() => {
     const update = () => {
       const moment = clock.moment();
-      setNow({ source: moment.source, output: moment.output, playing: clock.playing });
+      setNow({ source: moment.source, output: moment.output, playing: clock.playing, frozen: moment.frozen && moment.three === undefined });
     };
     update();
     return clock.subscribe(update);
@@ -252,7 +252,7 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
         change({ ...doc, camera: doc.camera.filter((_, index) => index !== selection.index) }, { selection: null });
         return;
       case "time":
-        change({ ...doc, time: doc.time.filter((_, index) => index !== selection.index) }, { selection: null });
+        change(removeTimeEffect(doc, selection.index, duration), { selection: null });
         return;
       case "note":
         change({ ...doc, notes: doc.notes.filter((_, index) => index !== selection.index) }, { selection: null });
@@ -501,7 +501,20 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
       </aside>
 
       <section className="ce-timeline-wrap" aria-label="Timeline">
-        <Timeline doc={doc} duration={duration} now={now.source} selection={selection} change={change} select={select} seal={seal} seek={seek} />
+        <Timeline
+          doc={doc}
+          duration={duration}
+          now={now.source}
+          output={now.output}
+          frozen={view === "preview" ? now.frozen : false}
+          playing={now.playing}
+          timeline={timeline}
+          selection={selection}
+          change={change}
+          select={select}
+          seal={seal}
+          seek={seek}
+        />
       </section>
     </div>
   );

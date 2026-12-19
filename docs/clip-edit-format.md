@@ -281,6 +281,17 @@ Its fades run in edited-video time, so:
 
 That is how to show drawings "during a freeze": put the freeze at the moment, and start the drawings exactly there.
 
+A drawing whose `from` and `to` are both exactly a freeze's `at` is on screen for exactly that freeze: it appears as the picture stops and is gone as play resumes.
+The editor calls such a drawing **attached** to the freeze, and needs no other field for it:
+
+- a drawing made while the playhead stands on a freeze is attached to it (`from = to = at`, its keyframe at `at`);
+- moving the freeze moves its attached drawings with it (`from`, `to` and every keyframe shift by the same amount), and changing the hold changes how long they show;
+- "Detach" turns one into an ordinary drawing from the freeze's moment, on screen for as many seconds of play as the freeze held; "Attach" does the opposite;
+- deleting a freeze detaches its drawings the same way, so they do not vanish;
+- when several freezes share one moment, their holds add up and an attached drawing stays through all of them; moving one of them leaves the drawings with the others.
+
+An agent writing the document directly gets the same result by setting `from` and `to` of a drawing to the freeze's `at`.
+
 ## Rendering
 
 `POST /api/clips/<id>/render` turns the saved document into `<id>.edited.mp4`, one render per clip at a time.
