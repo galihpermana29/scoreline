@@ -4,7 +4,7 @@ import { calibrationProblem, pitchGuides, pitchMapping, pointLabels, type PitchC
 import { renderScene, type Lens } from "../../shared/clip-scene";
 import { momentAtSource, type Timeline } from "../../shared/clip-timeline";
 import type { EditorClock, View } from "./clock";
-import { createItem, setPointsAt, updateItem, type Selection } from "./editState";
+import { calibrationOf, createItem, setPointsAt, stampCalibration, updateItem, withCalibration, type Selection } from "./editState";
 import type { Tool } from "./tools";
 
 /**
@@ -171,7 +171,7 @@ export const Stage = ({
       return;
     }
     const pitchHandle = target.closest("[data-pitch]");
-    if (pitchHandle !== null && selection?.kind === "pitch" && doc.pitch !== undefined) {
+    if (pitchHandle !== null && selection?.kind === "pitch" && calibrationOf(doc, selection.ref) !== undefined) {
       drag.current = { type: "pitch-point", index: Number(pitchHandle.getAttribute("data-pitch")), key };
       capture();
       return;
@@ -289,7 +289,9 @@ export const Stage = ({
         return;
       }
       case "pitch-point": {
-        const pitch = doc.pitch;
+        if (selection?.kind !== "pitch") return;
+        const ref = selection.ref;
+        const pitch = calibrationOf(doc, ref);
         if (pitch === undefined) return;
         const image: Vec2 = [Math.min(1.5, Math.max(-0.5, point[0])), Math.min(1.5, Math.max(-0.5, point[1]))];
         const next: PitchCalibration = {
@@ -298,7 +300,8 @@ export const Stage = ({
         };
         // A point dragged across another (a mirrored or folded shape) cannot be a pitch: it stays put.
         if (calibrationProblem(next) !== null) return;
-        change({ ...doc, pitch: next }, { coalesce: current.key });
+        // The points now match the frame on screen: the calibration is stamped with this moment.
+        change(withCalibration(doc, ref, stampCalibration(doc, ref, next, now)), { coalesce: current.key });
         return;
       }
       case "camera-move":
@@ -400,7 +403,7 @@ export const Stage = ({
 
   const selectedPoints = selectedItem !== null ? pointsAt(selectedItem, now).map(toPx) : [];
   const cameraKey = selection?.kind === "camera" ? doc.camera[selection.index] : undefined;
-  const calibrating = selection?.kind === "pitch" && doc.pitch !== undefined ? doc.pitch : null;
+  const calibrating = selection?.kind === "pitch" ? (calibrationOf(doc, selection.ref) ?? null) : null;
   const showHandles = editing && !playing;
 
   return (

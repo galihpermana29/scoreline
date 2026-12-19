@@ -36,7 +36,12 @@
  *     | failed; GET /api/clips/<id>/edited streams it (Range, `?download=`),
  *     DELETE /api/clips/<id>/edited removes it alone; `frame?edit=1` (with
  *     `t=` source seconds or `out=` edited-video seconds) is a still with
- *     the camera and drawings applied by the render's own compositor.
+ *     the camera and drawings applied by the render's own compositor;
+ *   - the tracking (ticket scl-99s.1, server/clip-track.ts,
+ *     docs/clip-tracking-format.md): POST /api/clips/<id>/track starts
+ *     measuring the clip into `<id>.tracking.json` (one tracking at a time),
+ *     GET reports idle | running (progress, stage) | done | failed, and
+ *     GET /api/clips/<id>/tracking answers the document itself.
  *
  * The whole point of this shape is EGRESS: the source's media CDN only
  * serves video segments to clean residential IPs (measured 2026-12-13 -
@@ -71,6 +76,7 @@ import { workerRouter } from "./media-worker.js";
 import { createRecorder, recorderConfigFrom, type ClipOutcome, type ClipRequest } from "./recorder.js";
 import { createClipLibrary, isPackageId, safeDownloadName } from "./clip-library.js";
 import { createRenderer } from "./clip-render.js";
+import { createTrackingJobs, modelsDirFrom } from "./clip-track.js";
 import { CLIP_FONT_FILE } from "../shared/clip-scene.js";
 import { forwardTimAsset, isTimRoute, timAssetOrigin, timRouter } from "./tim-proxy.js";
 
@@ -96,6 +102,12 @@ const renderer = createRenderer(
   library,
 );
 
+/** The tracking job (ticket scl-99s.1, server/clip-track.ts): `<id>.tracking.json` next to the clip. */
+const tracking = createTrackingJobs(
+  { ffmpeg: recorderConfig.ffmpeg, ffprobe: recorderConfig.ffprobe, modelsDir: modelsDirFrom(process.env, REPO_ROOT), libraryDir: recorderConfig.libraryDir },
+  library,
+);
+
 /** `/api/clips/<id>/video` and `/api/clips/<id>`: one package of the Clip library. */
 const CLIP_VIDEO_ROUTE = /^\/api\/clips\/([^/]+)\/video$/;
 const CLIP_ROUTE = /^\/api\/clips\/([^/]+)$/;
@@ -103,6 +115,8 @@ const CLIP_EDIT_ROUTE = /^\/api\/clips\/([^/]+)\/edit$/;
 const CLIP_FRAME_ROUTE = /^\/api\/clips\/([^/]+)\/frame$/;
 const CLIP_RENDER_ROUTE = /^\/api\/clips\/([^/]+)\/render$/;
 const CLIP_EDITED_ROUTE = /^\/api\/clips\/([^/]+)\/edited$/;
+const CLIP_TRACK_ROUTE = /^\/api\/clips\/([^/]+)\/track$/;
+const CLIP_TRACKING_ROUTE = /^\/api\/clips\/([^/]+)\/tracking$/;
 
 /** Extension -> content-type for the static build's outputs and public/. */
 const MIME_TYPES: Record<string, string> = {
@@ -465,6 +479,50 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
       else json(res, 202, started.status);
       return;
     }
+    const trackRoute = CLIP_TRACK_ROUTE.exec(pathname);
+    if (trackRoute !== null) {
+      const id = trackRoute[1] ?? "";
+      if (req.method !== "GET" && req.method !== "POST") {
+        res.setHeader("allow", "GET, POST");
+        json(res, 405, { message: "GET or POST only." });
+        return;
+      }
+      if (!isPackageId(id) || (await library.describe(id)) === null) {
+        json(res, 404, { message: "No such clip." });
+        return;
+      }
+      if (req.method === "GET") {
+        json(res, 200, await tracking.status(id));
+        return;
+      }
+      const started = await tracking.start(id);
+      if (started.kind === "no-clip") json(res, 404, { message: "No such clip." });
+      else if (started.kind === "busy") {
+        const message = started.clipId === id ? "This clip is already being tracked." : `Clip ${started.clipId} is being tracked; one tracking runs at a time.`;
+        json(res, 409, { message, clipId: started.clipId, ...started.status });
+      } else json(res, 202, started.status);
+      return;
+    }
+    const trackingRoute = CLIP_TRACKING_ROUTE.exec(pathname);
+    if (trackingRoute !== null) {
+      const id = trackingRoute[1] ?? "";
+      if (req.method !== "GET") {
+        res.setHeader("allow", "GET");
+        json(res, 405, { message: "GET only." });
+        return;
+      }
+      const body = isPackageId(id) ? await readFile(library.trackingPath(id)).catch(() => null) : null;
+      if (body === null) {
+        json(res, 404, { message: "This clip has no tracking yet: POST /api/clips/<id>/track." });
+        return;
+      }
+      res.statusCode = 200;
+      res.setHeader("content-type", "application/json");
+      res.setHeader("content-length", String(body.byteLength));
+      res.setHeader("cache-control", "no-store");
+      res.end(body);
+      return;
+    }
     const editRoute = CLIP_EDIT_ROUTE.exec(pathname);
     if (editRoute !== null) {
       const id = editRoute[1] ?? "";
@@ -549,7 +607,10 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
         return;
       }
       // A render of a clip being deleted stops first, so its file never reappears.
-      if (isPackageId(id)) renderer.cancel(id);
+      if (isPackageId(id)) {
+        renderer.cancel(id);
+        tracking.cancel(id);
+      }
       if (!isPackageId(id) || !(await library.remove(id))) {
         json(res, 404, { message: "No such clip." });
         return;

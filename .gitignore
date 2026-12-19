@@ -16,3 +16,6 @@ cloudflare/media-worker/.wrangler
 
 # The clip library when the self-hosted server runs from the repo (SCORELINE_CLIP_LIBRARY default)
 /clips
+
+# The tracking ONNX models (downloaded on first use, pinned by SHA-256)
+/models

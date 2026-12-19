@@ -1,0 +1,135 @@
+/**
+ * A clip's tracking (ticket scl-99s.1, docs/clip-tracking-format.md): what
+ * the server measured from the clip frame by frame - every person's track,
+ * skeleton, team and pitch position, the ball, and how the camera maps the
+ * picture onto the pitch. Written by server/tracking/ as
+ * `<id>.tracking.json`; read by the 3D scene and the director agent.
+ *
+ * Units follow the clip edit (docs/clip-edit-format.md): picture positions
+ * in normalised frame units ([0,0] top-left, [1,1] bottom-right), pitch
+ * positions in metres on a 105 x 68 pitch (x from the left goal line, y
+ * from the far touchline), times in source seconds.
+ *
+ * Types only, plus the skeleton's edge list: imported by the app and the
+ * server.
+ */
+
+import type { Mat3, Vec2 } from "./clip-pitch.js";
+
+export const TRACKING_VERSION = 1;
+
+/** COCO-17 keypoint names, in the order every `keypoints` list uses. */
+export const KEYPOINT_NAMES = [
+  "nose", "left_eye", "right_eye", "left_ear", "right_ear",
+  "left_shoulder", "right_shoulder", "left_elbow", "right_elbow", "left_wrist", "right_wrist",
+  "left_hip", "right_hip", "left_knee", "right_knee", "left_ankle", "right_ankle",
+] as const;
+
+/** The limbs of the stick figure: pairs of keypoint indices. */
+export const SKELETON_EDGES: readonly (readonly [number, number])[] = [
+  [5, 7], [7, 9], [6, 8], [8, 10], [5, 6], [5, 11], [6, 12], [11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [0, 5], [0, 6],
+];
+
+/** Who a track is: one of the two teams, a referee, a goalkeeper, or not decided. */
+export type TrackRole = "team-a" | "team-b" | "referee" | "keeper" | "unknown";
+
+export type TrackingFrame = {
+  /** Analysis frame index (0-based). */
+  i: number;
+  /** Source seconds. */
+  t: number;
+  /** Index into `shots`. */
+  shot: number;
+  /** pitch metres -> picture (normalised); null when this frame's shot is not calibrated. */
+  toImage: Mat3 | null;
+  /** picture (normalised) -> pitch metres; null with `toImage`. */
+  toPitch: Mat3 | null;
+  /**
+   * How the homography was obtained: "anchor" (a clip-edit calibration at this frame),
+   * "lines" (carried by camera motion and snapped onto the painted lines),
+   * "motion" (carried by camera motion only), or null when uncalibrated.
+   */
+  camera: "anchor" | "lines" | "motion" | null;
+};
+
+export type Shot = {
+  index: number;
+  /** Source seconds of its first and last analysed frame. */
+  from: number;
+  to: number;
+  /** First and last analysis frame index. */
+  firstFrame: number;
+  lastFrame: number;
+  /** Source times of the clip-edit calibrations that anchor this shot (empty = uncalibrated). */
+  anchors: number[];
+};
+
+export type TrackSample = {
+  /** Analysis frame index. */
+  f: number;
+  /** [x1, y1, x2, y2], normalised. */
+  box: [number, number, number, number];
+  /** Detection confidence 0..1. */
+  score: number;
+  /** 17 COCO keypoints, each [x, y, confidence] (x, y normalised). */
+  keypoints: [number, number, number][];
+  /** The point the person stands on, in the picture: the ankles' midpoint, or the box's bottom centre. */
+  foot: Vec2;
+  /** Smoothed pitch position in metres; null when the frame is uncalibrated. */
+  pitch: Vec2 | null;
+  /** The foot point through the frame's homography, before smoothing. */
+  pitchRaw: Vec2 | null;
+  /** True when the tracker carried the track through this frame without a detection (box predicted, no keypoints). */
+  predicted?: true;
+};
+
+export type Track = {
+  id: number;
+  role: TrackRole;
+  /** Share of the track's frames whose colour voted for `role` (0..1). */
+  roleConfidence: number;
+  /** The median torso colour, #rrggbb. */
+  colour: string;
+  shot: number;
+  firstFrame: number;
+  lastFrame: number;
+  samples: TrackSample[];
+};
+
+export type BallSample = {
+  f: number;
+  /** Picture position (normalised). */
+  image: Vec2;
+  /** Pitch metres, assuming the ball is on the ground (wrong while it is in the air); null when uncalibrated. */
+  pitch: Vec2 | null;
+  /** Detector confidence; 0 for interpolated samples. */
+  score: number;
+  source: "detected" | "interpolated";
+};
+
+export type ClipTracking = {
+  version: typeof TRACKING_VERSION;
+  clipId: string;
+  createdAt: string;
+  /** The clip's own picture. */
+  source: { width: number; height: number; fps: number; durationSeconds: number };
+  analysis: {
+    /** Frames analysed per second of source time; frame i is at source second i / fps. */
+    fps: number;
+    frames: number;
+    /** Wall-clock seconds the tracking took, and analysed frames per wall-clock second. */
+    seconds: number;
+    framesPerSecond: number;
+    models: { pose: string; ball: string };
+    /** The clip-edit calibrations used, with the analysis frame each was anchored at. */
+    calibrations: { at: number; frame: number; located: boolean }[];
+  };
+  /** Source times where the picture cuts to another shot. */
+  cuts: number[];
+  shots: Shot[];
+  frames: TrackingFrame[];
+  /** The two teams' torso colours (#rrggbb); "team-a" is the team with more tracked players. */
+  teams: { "team-a": string | null; "team-b": string | null };
+  tracks: Track[];
+  ball: { samples: BallSample[]; note: string };
+};

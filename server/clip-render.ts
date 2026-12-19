@@ -59,7 +59,7 @@ export type RenderLibrary = {
 export type RendererConfig = { ffmpeg: string; ffprobe: string; fontFile: string; libraryDir: string };
 
 /** `matrix` is the YUV matrix the clip's pixels use, in ffmpeg's scale-filter spelling. */
-type VideoInfo = { width: number; height: number; rate: string; fps: number; hasAudio: boolean; matrix: "bt709" | "bt601" };
+export type VideoInfo = { width: number; height: number; rate: string; fps: number; hasAudio: boolean; matrix: "bt709" | "bt601" };
 
 const FRAME_TIMEOUT_MS = 30_000;
 const PROBE_TIMEOUT_MS = 15_000;
@@ -68,7 +68,7 @@ const DECODE_TAIL_FRAMES = 3;
 
 // ---------- probing ----------
 
-const probeVideo = async (ffprobe: string, file: string): Promise<VideoInfo> => {
+export const probeVideo = async (ffprobe: string, file: string): Promise<VideoInfo> => {
   const result = await runProcess(
     ffprobe,
     ["-v", "error", "-show_entries", "stream=codec_type,width,height,r_frame_rate,avg_frame_rate,color_space", "-of", "json", file],
@@ -251,7 +251,7 @@ export const composeFrame = (
 // ---------- the frame reader ----------
 
 /** Pulls fixed-size raw frames off a decoder's stdout with backpressure. */
-const frameReader = (child: ChildProcessWithoutNullStreams, frameBytes: number) => {
+export const frameReader = (child: ChildProcessWithoutNullStreams, frameBytes: number) => {
   const chunks: Buffer[] = [];
   let buffered = 0;
   let ended = false;

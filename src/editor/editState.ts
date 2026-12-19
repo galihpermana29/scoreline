@@ -10,6 +10,7 @@ import {
   type Keyframe,
   type Point,
 } from "../../shared/clip-edit";
+import { starterCalibration, type PitchCalibration } from "../../shared/clip-pitch";
 
 /**
  * The clip editor's one state model: the document, what is selected, and
@@ -23,8 +24,11 @@ export type Selection =
   | { kind: "camera"; index: number }
   | { kind: "time"; index: number }
   | { kind: "note"; index: number }
-  /** The pitch calibration: its four points are draggable and the pitch guides show. */
-  | { kind: "pitch" }
+  /**
+   * One pitch calibration: its four points are draggable and the pitch guides show.
+   * `ref` 0 is the document's `pitch`, `ref` n the n-th entry of `pitches` (see calibrationRefs).
+   */
+  | { kind: "pitch"; ref: number }
   | null;
 
 type State = {
@@ -104,7 +108,7 @@ const keepSelection = (selection: Selection, doc: ClipEdit): Selection => {
     case "note":
       return selection.index < doc.notes.length ? selection : null;
     case "pitch":
-      return doc.pitch !== undefined ? selection : null;
+      return calibrationOf(doc, selection.ref) !== undefined ? selection : null;
   }
 };
 
@@ -220,8 +224,66 @@ export const duplicateItem = (doc: ClipEdit, item: EditItem): EditItem => ({
   keyframes: item.keyframes.map((key) => ({ ...key, points: key.points.map(([x, y]) => roundPoint([x + 0.02, y + 0.02])) })),
 });
 
-/** Drops the pitch calibration; every drawing on the pitch goes back to the picture plane (a pitch drawing needs one). */
+/** Drops every pitch calibration; every drawing on the pitch goes back to the picture plane (a pitch drawing needs one). */
 export const withoutPitch = (doc: ClipEdit): ClipEdit => {
-  const { pitch: _removed, ...rest } = doc;
+  const { pitch: _removed, pitches: _more, ...rest } = doc;
   return { ...rest, items: doc.items.map((item) => (item.plane === "pitch" ? { ...item, plane: "screen" } : item)) };
 };
+
+/** A calibration by its ref: 0 is `pitch`, n is `pitches[n - 1]`. */
+export const calibrationOf = (doc: ClipEdit, ref: number): PitchCalibration | undefined =>
+  ref === 0 ? doc.pitch : doc.pitches?.[ref - 1];
+
+/** Every calibration with its ref, in time order (one without a moment first). */
+export const calibrationRefs = (doc: ClipEdit): { ref: number; calibration: PitchCalibration }[] => {
+  if (doc.pitch === undefined) return [];
+  return [doc.pitch, ...(doc.pitches ?? [])]
+    .map((calibration, ref) => ({ ref, calibration }))
+    .sort((a, b) => (a.calibration.at ?? -Infinity) - (b.calibration.at ?? -Infinity));
+};
+
+/** The ref of the calibration that applies at source time `t` (the latest set at or before it, else the earliest). */
+export const calibrationRefAt = (doc: ClipEdit, t: number): number | null => {
+  const refs = calibrationRefs(doc);
+  let found = refs[0]?.ref ?? null;
+  for (const entry of refs) if ((entry.calibration.at ?? -Infinity) <= t + 1e-6) found = entry.ref;
+  return found;
+};
+
+export const withCalibration = (doc: ClipEdit, ref: number, calibration: PitchCalibration): ClipEdit =>
+  ref === 0 ? { ...doc, pitch: calibration } : { ...doc, pitches: (doc.pitches ?? []).map((entry, index) => (index === ref - 1 ? calibration : entry)) };
+
+/** Removes one calibration; the next one in `pitches` becomes `pitch` when the first goes. The last one leaves no pitch at all. */
+export const withoutCalibration = (doc: ClipEdit, ref: number): ClipEdit => {
+  const more = doc.pitches ?? [];
+  if (more.length === 0) return withoutPitch(doc);
+  const { pitches: _more, ...rest } = doc;
+  if (ref === 0) return more.length === 1 ? { ...rest, pitch: more[0]! } : { ...rest, pitch: more[0]!, pitches: more.slice(1) };
+  const kept = more.filter((_, index) => index !== ref - 1);
+  return kept.length === 0 ? rest : { ...rest, pitches: kept };
+};
+
+/** True when another calibration than `ref` is already set at source time `t`. */
+const momentTaken = (doc: ClipEdit, t: number, ref: number | null): boolean =>
+  calibrationRefs(doc).some((entry) => entry.ref !== ref && entry.calibration.at !== undefined && round3(entry.calibration.at) === round3(t));
+
+/**
+ * Adds a calibration set at source time `t`, starting from the points of
+ * the one that applies there (the camera rarely moves far), or a left-box
+ * starter. Returns the document and the new calibration's ref; null when
+ * a calibration is already set at that moment.
+ */
+export const addCalibrationAt = (doc: ClipEdit, t: number): { doc: ClipEdit; ref: number } | null => {
+  const at = round3(t);
+  if (momentTaken(doc, at, null)) return null;
+  const current = calibrationRefAt(doc, at);
+  const base = current === null ? starterCalibration("left-box") : calibrationOf(doc, current)!;
+  const fresh: PitchCalibration = { preset: base.preset, points: base.points.map((point) => ({ image: [point.image[0], point.image[1]], pitch: [point.pitch[0], point.pitch[1]] })), at };
+  if (doc.pitch === undefined) return { doc: { ...doc, pitch: fresh }, ref: 0 };
+  const more = [...(doc.pitches ?? []), fresh];
+  return { doc: { ...doc, pitches: more }, ref: more.length };
+};
+
+/** A calibration whose points were moved at source time `t`: it now matches that frame (unless another calibration owns that moment). */
+export const stampCalibration = (doc: ClipEdit, ref: number, calibration: PitchCalibration, t: number): PitchCalibration =>
+  momentTaken(doc, t, ref) ? calibration : { ...calibration, at: round3(t) };

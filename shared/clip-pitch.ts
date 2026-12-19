@@ -33,6 +33,11 @@ export type PitchCalibration = {
   preset: PitchPreset;
   /** Exactly four: where each known pitch point sits in the picture. */
   points: PitchPoint[];
+  /**
+   * The source second the points were set at (the frame they match). Optional on the
+   * first calibration of a document (older documents have none); required on the others.
+   */
+  at?: number;
 };
 
 const BOX_DEPTH = 16.5;

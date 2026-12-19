@@ -1094,3 +1094,13 @@ kbd {
   background: var(--label);
   transition: width 0.3s linear;
 }
+
+/* The clip edit's calibrations, one per moment the camera view changed. */
+.ce-calibrations {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 10px;
+  padding: 0;
+  list-style: none;
+}

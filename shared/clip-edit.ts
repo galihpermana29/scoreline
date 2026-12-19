@@ -110,6 +110,27 @@ export type ClipEdit = {
   notes: Note[];
   /** Four picture points on known pitch markings; drawings with plane "pitch" lie on the grass through it. */
   pitch?: PitchCalibration;
+  /** More calibrations, each set at its own moment (`at`), for a camera that pans, zooms or cuts. */
+  pitches?: PitchCalibration[];
+};
+
+/** At most this many calibrations per document (`pitch` plus `pitches`). */
+export const MAX_CALIBRATIONS = 40;
+
+/** Every calibration of a document, in time order (one without `at` first). */
+export const calibrationsOf = (doc: Pick<ClipEdit, "pitch" | "pitches">): PitchCalibration[] =>
+  doc.pitch === undefined ? [] : [doc.pitch, ...(doc.pitches ?? [])].sort((a, b) => (a.at ?? -Infinity) - (b.at ?? -Infinity));
+
+/**
+ * The calibration that applies at source time `t`: the latest one set at
+ * or before `t`, else the earliest. A document with one calibration uses
+ * it throughout, exactly as before calibrations had times.
+ */
+export const calibrationAt = (doc: Pick<ClipEdit, "pitch" | "pitches">, t: number): PitchCalibration | undefined => {
+  const all = calibrationsOf(doc);
+  let found = all[0];
+  for (const calibration of all) if ((calibration.at ?? -Infinity) <= t + 1e-6) found = calibration;
+  return found;
 };
 
 // ---------- limits ----------
@@ -389,41 +410,69 @@ const validateItem = (ctx: Ctx, value: unknown, path: string, ids: Set<string>):
   });
 };
 
-/** Checks the optional pitch calibration; true when the document has a usable one. */
-const validatePitch = (ctx: Ctx, value: unknown): boolean => {
-  if (value === undefined) return false;
+/** Checks one calibration at `path`; true when it is usable. `needsAt`: the calibration must say when it was set. */
+const validateCalibration = (ctx: Ctx, value: unknown, path: string, needsAt: boolean): boolean => {
   if (!isObject(value)) {
-    ctx.problems.push({ path: "pitch", message: "must be an object {preset, points} (or left out)" });
+    ctx.problems.push({ path, message: "must be an object {preset, points, at} (or left out)" });
     return false;
   }
   const before = ctx.problems.length;
-  oneOf(ctx, value["preset"], "pitch.preset", PITCH_PRESETS);
-  const points = list(ctx, value["points"], "pitch.points", 4);
-  if (points !== null && points.length !== 4) ctx.problems.push({ path: "pitch.points", message: "needs exactly 4 points" });
+  oneOf(ctx, value["preset"], `${path}.preset`, PITCH_PRESETS);
+  if (value["at"] !== undefined) time(ctx, value["at"], `${path}.at`);
+  else if (needsAt) ctx.problems.push({ path: `${path}.at`, message: "is needed: the source second this calibration was set at" });
+  const points = list(ctx, value["points"], `${path}.points`, 4);
+  if (points !== null && points.length !== 4) ctx.problems.push({ path: `${path}.points`, message: "needs exactly 4 points" });
   points?.forEach((point, index) => {
-    const path = `pitch.points[${index}]`;
+    const pointPath = `${path}.points[${index}]`;
     if (!isObject(point)) {
-      ctx.problems.push({ path, message: "must be an object {image, pitch}" });
+      ctx.problems.push({ path: pointPath, message: "must be an object {image, pitch}" });
       return;
     }
-    validatePoint(ctx, point["image"], `${path}.image`);
+    validatePoint(ctx, point["image"], `${pointPath}.image`);
     const pitch = point["pitch"];
-    if (!Array.isArray(pitch) || pitch.length !== 2) ctx.problems.push({ path: `${path}.pitch`, message: "must be a point [x, y] in metres" });
+    if (!Array.isArray(pitch) || pitch.length !== 2) ctx.problems.push({ path: `${pointPath}.pitch`, message: "must be a point [x, y] in metres" });
     else {
-      num(ctx, pitch[0], `${path}.pitch[0]`, -20, PITCH_LENGTH + 20);
-      num(ctx, pitch[1], `${path}.pitch[1]`, -20, PITCH_WIDTH + 20);
+      num(ctx, pitch[0], `${pointPath}.pitch[0]`, -20, PITCH_LENGTH + 20);
+      num(ctx, pitch[1], `${pointPath}.pitch[1]`, -20, PITCH_WIDTH + 20);
     }
   });
   for (const key of Object.keys(value)) {
-    if (key !== "preset" && key !== "points") ctx.problems.push({ path: `pitch.${key}`, message: "is not a pitch calibration field" });
+    if (key !== "preset" && key !== "points" && key !== "at") ctx.problems.push({ path: `${path}.${key}`, message: "is not a pitch calibration field" });
   }
   if (ctx.problems.length > before) return false;
   const problem = calibrationProblem(value as unknown as PitchCalibration);
   if (problem !== null) {
-    ctx.problems.push({ path: "pitch.points", message: problem });
+    ctx.problems.push({ path: `${path}.points`, message: problem });
     return false;
   }
   return true;
+};
+
+/**
+ * Checks the optional calibrations: `pitch` (the first) and `pitches`
+ * (more, each with its own `at`); true when the document has a usable one.
+ */
+const validatePitch = (ctx: Ctx, pitch: unknown, pitches: unknown): boolean => {
+  if (pitch === undefined) {
+    if (pitches !== undefined) ctx.problems.push({ path: "pitches", message: 'needs the first calibration in "pitch"' });
+    return false;
+  }
+  let usable = validateCalibration(ctx, pitch, "pitch", false);
+  if (pitches === undefined) return usable;
+  const extra = list(ctx, pitches, "pitches", MAX_CALIBRATIONS - 1);
+  const seen = new Map<number, string>();
+  // A first calibration without a moment applies from the clip's start until the next one.
+  if (isObject(pitch) && typeof pitch["at"] === "number") seen.set(round3(pitch["at"]), "pitch");
+  extra?.forEach((entry, index) => {
+    const path = `pitches[${index}]`;
+    if (!validateCalibration(ctx, entry, path, true)) usable = false;
+    const at = isObject(entry) && typeof entry["at"] === "number" ? round3(entry["at"]) : null;
+    if (at === null) return;
+    const other = seen.get(at);
+    if (other !== undefined) ctx.problems.push({ path: `${path}.at`, message: `is the same moment as ${other}; one calibration per moment` });
+    else seen.set(at, path);
+  });
+  return usable;
 };
 
 /**
@@ -440,7 +489,7 @@ export const validateClipEdit = (
   if (!isObject(value)) return [{ path: "", message: "must be a JSON object" }];
   const ctx: Ctx = { problems: [], duration: expect.durationSeconds ?? null, hasPitch: false };
   // A broken calibration is reported once, at "pitch", not again on every drawing that uses it.
-  ctx.hasPitch = validatePitch(ctx, value["pitch"]) || value["pitch"] !== undefined;
+  ctx.hasPitch = validatePitch(ctx, value["pitch"], value["pitches"]) || value["pitch"] !== undefined;
   if (value["version"] !== CLIP_EDIT_VERSION) ctx.problems.push({ path: "version", message: `must be ${CLIP_EDIT_VERSION}` });
   if (typeof value["clipId"] !== "string") ctx.problems.push({ path: "clipId", message: "must be the clip's id" });
   else if (expect.clipId !== undefined && value["clipId"] !== expect.clipId) {
@@ -532,7 +581,7 @@ export const validateClipEdit = (
     });
   });
 
-  const known = new Set(["version", "clipId", "trim", "camera", "time", "items", "notes", "pitch"]);
+  const known = new Set(["version", "clipId", "trim", "camera", "time", "items", "notes", "pitch", "pitches"]);
   for (const key of Object.keys(value)) {
     if (!known.has(key)) ctx.problems.push({ path: key, message: "is not a clip edit field" });
   }

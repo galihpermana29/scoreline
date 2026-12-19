@@ -26,7 +26,7 @@ There is no authentication: it is a single-user server on a private network.
 | `GET /api/clips/<id>/render` | The render status (see "Rendering"). |
 | `GET /api/clips/<id>/edited` | The edited video (`video/mp4`). Single byte ranges are answered with 206, so players can seek. `?download=<name>` makes it an attachment under that name (sanitised; `<id> edited.mp4` when it is unusable). 404 when it was never rendered. |
 | `DELETE /api/clips/<id>/edited` | Deletes the edited video only; the clip and its edit stay. 409 while a render of this clip runs, 404 when there is none. |
-| `DELETE /api/clips/<id>` | Deletes the clip, its description, its clip edit and its edited video (a running render of it is stopped first). |
+| `DELETE /api/clips/<id>` | Deletes the clip, its description, its clip edit, its edited video and its tracking (a running render or tracking of it is stopped first). |
 
 A good agent loop: list the clips, fetch frames at a few times, write the document, PUT it, read any 422 problems and fix exactly those paths, PUT again.
 Then check a few `frame?edit=1` moments, POST the render, poll its status until `done`, and fetch the edited video.
@@ -79,6 +79,7 @@ A 422 answer names every problem at once, with a path into the document:
 | `items` | list of drawings | Everything drawn on the picture, back to front (later items are drawn on top). At most 400. |
 | `notes` | list of notes | The analyst's intent, for the analysis agent. Not drawn on the video. |
 | `pitch` | optional calibration | Where the pitch lies in the picture, so drawings can lie flat on the grass. Leave it out when nothing is drawn on the pitch. See "The pitch". |
+| `pitches` | optional list of calibrations | More calibrations, each set at its own moment, for a camera that pans, zooms or cuts. Needs `pitch`. See "Several calibrations". |
 
 No other top-level field is allowed.
 
@@ -129,11 +130,13 @@ Effects outside the trim are ignored; a slow stretch crossing a trim edge is cut
 
 A drawing with `"plane": "pitch"` lies on the grass: a spotlight ring is a circle on the ground seen in perspective, a rectangle follows the pitch's own lines, a curved arrow bends along the ground.
 For that the document needs a calibration: four points whose position is known both in the picture and on the pitch.
-The calibration assumes a steady camera (it is one mapping for the whole clip), so calibrate on a moment where the markings are clearly visible and use pitch drawings around that moment.
+One calibration is one mapping, true for the frame it was set on; with a single calibration it is used for the whole clip, so calibrate on a moment where the markings are clearly visible and use pitch drawings around that moment.
+When the camera pans, zooms or cuts, add more calibrations (see "Several calibrations").
 
 ```json
 "pitch": {
   "preset": "custom",
+  "at": 12,
   "points": [
     { "image": [0.1094, 0.5833], "pitch": [5.5, 43.16] },
     { "image": [0.4648, 0.4861], "pitch": [5.5, 24.84] },
@@ -147,6 +150,7 @@ The calibration assumes a steady camera (it is one mapping for the whole clip), 
 - `pitch` is the same spot on the pitch, in metres: `x` along the pitch's length from the left goal line (0 to 105), `y` across it from the far touchline (0 to 68). The validator accepts -20 to 125 and -20 to 88, so points on the run-off around the pitch are allowed.
 - Exactly four points. Both the four image points and the four pitch points must form a convex shape, in the same order (going round the same way): a crossed or mirrored set is rejected with a problem at `pitch`.
 - `preset` names which markings the points sit on. It is a hint for the editor's calibration tool; the server only uses the points.
+- `at` is the source second whose frame the image points match. Optional on `pitch` (older documents have none); the editor sets it whenever a point is moved, to the moment on screen.
 
 | `preset` | The four pitch points, in order |
 |---|---|
@@ -167,7 +171,29 @@ What changes on the ground:
 | `ellipse`, `rect` | The two points are opposite corners of a rectangle whose sides run along the pitch's length and width; the ellipse is the one inside that rectangle. |
 | `spotlight` | The ring is a circle on the ground around the feet. `radius` is still a fraction of the frame width, measured at the feet: it is converted to metres there, so the ring keeps that width across and is flattened by the perspective. The beam and the dim stay upright on screen. |
 
-Deleting the calibration in the editor turns every pitch drawing back into a screen drawing; a document with pitch drawings and no `pitch` is rejected.
+Deleting the last calibration in the editor turns every pitch drawing back into a screen drawing; a document with pitch drawings and no `pitch` is rejected.
+
+### Several calibrations
+
+A broadcast camera pans, zooms and cuts, so one mapping is only true near the frame it was set on.
+`pitches` holds more calibrations, each exactly like `pitch` and each with its own `at`:
+
+```json
+"pitch":   { "preset": "left-box", "at": 12, "points": [ ... ] },
+"pitches": [
+  { "preset": "left-box", "at": 19.5, "points": [ ... ] },
+  { "preset": "custom",   "at": 31,   "points": [ ... ] }
+]
+```
+
+- A drawing at source time `t` uses the calibration set at or before `t` that is latest; before the first one, the first one.
+  A `pitch` without `at` counts as set at the clip's start.
+- Every entry of `pitches` needs `at`, and no two calibrations may share a moment (rounded to the millisecond).
+- At most 40 calibrations in all. `pitches` without `pitch` is rejected.
+- A document with only `pitch` behaves exactly as before: one mapping for the whole clip.
+- The tracking (`docs/clip-tracking-format.md`) uses every calibration as an anchor: it carries each one through its shot by the camera's own motion, so calibrate at least once per shot you want measured, and again where the view has moved far (a long pan from one box to the other).
+
+In the editor, "Add a calibration here" (in the clip edit panel) adds one at the playhead, starting from the points of the calibration in use there, to be dragged onto the markings of that frame.
 
 ## Drawings (`items`)
 

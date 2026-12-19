@@ -26,7 +26,18 @@ import {
   type PitchCalibration,
   type PitchPreset,
 } from "../../shared/clip-pitch";
-import { addKeyframeAt, duplicateItem, updateItem, withoutPitch, type Selection } from "./editState";
+import {
+  addCalibrationAt,
+  addKeyframeAt,
+  calibrationOf,
+  calibrationRefAt,
+  calibrationRefs,
+  duplicateItem,
+  updateItem,
+  withCalibration,
+  withoutCalibration,
+  type Selection,
+} from "./editState";
 import { formatTime } from "./Timeline";
 import { KIND_LABEL, type Tool } from "./tools";
 
@@ -167,7 +178,10 @@ export const Inspector = (props: Props) => {
   if (selection?.kind === "camera" && doc.camera[selection.index] !== undefined) return <CameraPanel {...props} index={selection.index} />;
   if (selection?.kind === "time" && doc.time[selection.index] !== undefined) return <TimePanel {...props} index={selection.index} />;
   if (selection?.kind === "note" && doc.notes[selection.index] !== undefined) return <NotePanel {...props} index={selection.index} />;
-  if (selection?.kind === "pitch" && doc.pitch !== undefined) return <PitchPanel {...props} calibration={doc.pitch} />;
+  if (selection?.kind === "pitch") {
+    const calibration = calibrationOf(doc, selection.ref);
+    if (calibration !== undefined) return <PitchPanel {...props} calibration={calibration} calRef={selection.ref} />;
+  }
   return <EditPanel {...props} />;
 };
 
@@ -311,11 +325,18 @@ const ItemPanel = ({ doc, item, now, duration, focusText, change, select, seal, 
             onChange={(on) => change(updateItem(doc, item.id, (current) => ({ ...current, plane: on ? "pitch" : "screen" })))}
           />
           {doc.pitch === undefined ? (
-            <button type="button" className="ce-mini" onClick={() => change({ ...doc, pitch: starterCalibration("left-box") }, { selection: { kind: "pitch" } })}>
+            <button
+              type="button"
+              className="ce-mini"
+              onClick={() => {
+                const added = addCalibrationAt(doc, now);
+                if (added !== null) change(added.doc, { selection: { kind: "pitch", ref: added.ref } });
+              }}
+            >
               Calibrate
             </button>
           ) : (
-            <button type="button" className="ce-mini" onClick={() => select({ kind: "pitch" })}>
+            <button type="button" className="ce-mini" onClick={() => select({ kind: "pitch", ref: calibrationRefAt(doc, now) ?? 0 })}>
               Calibration
             </button>
           )}
@@ -603,20 +624,23 @@ const NotePanel = ({ doc, index, duration, focusText, change, seal, actions }: P
   );
 };
 
-const PitchPanel = ({ doc, calibration, change, select }: Props & { calibration: PitchCalibration }) => {
+const PitchPanel = ({ doc, calibration, calRef, now, change, select, seek }: Props & { calibration: PitchCalibration; calRef: number }) => {
   const labels = pointLabels(calibration);
   const onPitch = doc.items.filter((item) => item.plane === "pitch").length;
+  const all = calibrationRefs(doc);
+  const position = all.findIndex((entry) => entry.ref === calRef) + 1;
   const setPreset = (preset: Exclude<PitchPreset, "custom">) => {
     const pitch = PRESET_POINTS[preset].map((point) => point.pitch);
-    const kept: PitchCalibration = { preset, points: calibration.points.map((point, index) => ({ image: point.image, pitch: [pitch[index]![0], pitch[index]![1]] })) };
+    const kept: PitchCalibration = { ...calibration, preset, points: calibration.points.map((point, index) => ({ image: point.image, pitch: [pitch[index]![0], pitch[index]![1]] })) };
     // The dragged points stay where they are when they still make a pitch; otherwise the preset starts fresh.
-    change({ ...doc, pitch: calibrationProblem(kept) === null ? kept : starterCalibration(preset) });
+    const fresh: PitchCalibration = calibration.at === undefined ? starterCalibration(preset) : { ...starterCalibration(preset), at: calibration.at };
+    change(withCalibration(doc, calRef, calibrationProblem(kept) === null ? kept : fresh));
   };
   return (
     <div className="ce-panel">
       <PanelHead
-        title="Pitch calibration"
-        onDelete={() => change(withoutPitch(doc), { selection: null })}
+        title={all.length > 1 ? `Pitch calibration ${position} of ${all.length}` : "Pitch calibration"}
+        onDelete={() => change(withoutCalibration(doc, calRef), { selection: null })}
         extra={
           <button type="button" className="ce-mini" onClick={() => select(null)}>
             Done
@@ -624,10 +648,24 @@ const PitchPanel = ({ doc, calibration, change, select }: Props & { calibration:
         }
       />
       <p className="ce-help">
-        Drag the four numbered points onto the pitch markings they name. The yellow lines are the pitch as the calibration sees it: when they sit on the
-        painted lines, drawings switched to On pitch lie flat on the grass. Pick a moment where the markings are clearly visible; the calibration assumes a
-        steady camera.
+        Drag the four numbered points onto the pitch markings they name, on the frame shown. The yellow lines are the pitch as the calibration sees it: when they
+        sit on the painted lines, drawings switched to On pitch lie flat on the grass. Moving a point sets this calibration to the moment on screen. When the
+        camera pans, zooms or cuts away, add another calibration where the view has changed: each one applies from its moment until the next.
       </p>
+      <Field label="Set at" hint={calibration.at === undefined ? "No moment yet: move a point to set it to the playhead." : undefined}>
+        {calibration.at === undefined ? (
+          <span className="ce-stat">Clip start</span>
+        ) : (
+          <button type="button" className="ce-mini" onClick={() => seek(calibration.at!)}>
+            {formatTime(calibration.at)}
+          </button>
+        )}
+        {calibration.at === undefined || Math.abs(calibration.at - now) > 0.001 ? (
+          <button type="button" className="ce-mini" onClick={() => seek(calibration.at ?? 0)}>
+            Go there
+          </button>
+        ) : null}
+      </Field>
       <Field label="Markings">
         <select
           value={calibration.preset}
@@ -658,7 +696,7 @@ const PitchPanel = ({ doc, calibration, change, select }: Props & { calibration:
   );
 };
 
-const EditPanel = ({ doc, now, duration, outputDuration, tool, change, select, seal, actions }: Props) => {
+const EditPanel = ({ doc, now, duration, outputDuration, tool, change, select, seal, seek, actions }: Props) => {
   const setTrim = (field: "start" | "end", value: number) => {
     const trim = field === "start" ? { ...doc.trim, start: Math.min(value, doc.trim.end - MIN_TRIM_SECONDS) } : { ...doc.trim, end: Math.max(value, doc.trim.start + MIN_TRIM_SECONDS) };
     change({ ...doc, trim: { start: round3(Math.max(0, trim.start)), end: round3(Math.min(duration, trim.end)) } }, { coalesce: `trim-${field}` });
@@ -700,20 +738,43 @@ const EditPanel = ({ doc, now, duration, outputDuration, tool, change, select, s
       </div>
       <h3 className="ce-subhead">Pitch</h3>
       {doc.pitch === undefined ? (
-        <>
-          <p className="ce-help">Mark four points on the pitch markings, and rings, zones and arrows can lie flat on the grass in perspective.</p>
-          <button type="button" className="ce-wide" onClick={() => change({ ...doc, pitch: starterCalibration("left-box") }, { selection: { kind: "pitch" } })}>
-            Calibrate the pitch
-          </button>
-        </>
+        <p className="ce-help">Mark four points on the pitch markings, and rings, zones and arrows can lie flat on the grass in perspective.</p>
       ) : (
         <>
-          <p className="ce-help">Calibrated on the {PRESET_LABEL[doc.pitch.preset].toLowerCase()}.</p>
-          <button type="button" className="ce-wide" onClick={() => select({ kind: "pitch" })}>
-            Adjust the calibration
-          </button>
+          <p className="ce-help">
+            {calibrationRefs(doc).length === 1
+              ? `Calibrated on the ${PRESET_LABEL[doc.pitch.preset].toLowerCase()}.`
+              : "Each calibration applies from its moment until the next one."}
+          </p>
+          <ul className="ce-calibrations">
+            {calibrationRefs(doc).map(({ ref, calibration }) => (
+              <li key={ref}>
+                <button
+                  type="button"
+                  className="ce-mini"
+                  onClick={() => {
+                    select({ kind: "pitch", ref });
+                    if (calibration.at !== undefined) seek(calibration.at);
+                  }}
+                >
+                  {calibration.at === undefined ? "From the start" : formatTime(calibration.at)} · {PRESET_LABEL[calibration.preset]}
+                </button>
+              </li>
+            ))}
+          </ul>
         </>
       )}
+      <button
+        type="button"
+        className="ce-wide"
+        disabled={calibrationRefs(doc).some((entry) => entry.calibration.at !== undefined && Math.abs(entry.calibration.at - now) < 0.0005)}
+        onClick={() => {
+          const added = addCalibrationAt(doc, now);
+          if (added !== null) change(added.doc, { selection: { kind: "pitch", ref: added.ref } });
+        }}
+      >
+        {doc.pitch === undefined ? "Calibrate the pitch here" : "Add a calibration here"}
+      </button>
       <h3 className="ce-subhead">Keys</h3>
       <dl className="ce-keys-help">
         <dt>Space</dt>

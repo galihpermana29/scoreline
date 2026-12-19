@@ -16,6 +16,9 @@
  * render (server/clip-render.ts): listed with its clip, streamed with Range
  * support like the clip itself, deleted on its own or with the clip.
  *
+ * The tracking (ticket scl-99s.1, server/clip-track.ts) is
+ * `<id>.tracking.json`, deleted with the clip.
+ *
  * No auth: the self-hosted deployment has one user on a private LAN.
  */
 
@@ -54,6 +57,7 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
   const descriptionPath = (id: string): string => join(libraryDir, `${id}.json`);
   const editPath = (id: string): string => join(libraryDir, `${id}.edit.json`);
   const editedPath = (id: string): string => join(libraryDir, `${id}.edited.mp4`);
+  const trackingPath = (id: string): string => join(libraryDir, `${id}.tracking.json`);
 
   /** A package's description, or null when it is not a package of this library. */
   const describe = async (id: string): Promise<ClipDescription | null> => {
@@ -164,10 +168,10 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     return { clips, totalBytes };
   };
 
-  /** Removes every file of a package (video, description, edit, edited video); false when none existed. */
+  /** Removes every file of a package (video, description, edit, edited video, tracking); false when none existed. */
   const remove = async (id: string): Promise<boolean> => {
     const gone = await Promise.all(
-      [videoPath(id), descriptionPath(id), editPath(id), editedPath(id)].map((file) =>
+      [videoPath(id), descriptionPath(id), editPath(id), editedPath(id), trackingPath(id)].map((file) =>
         unlink(file).then(
           () => true,
           (error: NodeJS.ErrnoException) => {
@@ -245,7 +249,7 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     });
   };
 
-  return { list, remove, removeEdited, serveVideo, describe, readEdit, writeEdit, frame, videoPath, editPath, editedPath };
+  return { list, remove, removeEdited, serveVideo, describe, readEdit, writeEdit, frame, videoPath, editPath, editedPath, trackingPath };
 };
 
 export type ClipLibrary = ReturnType<typeof createClipLibrary>;

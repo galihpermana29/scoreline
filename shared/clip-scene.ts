@@ -28,7 +28,7 @@
  * text boxes are measured with that font's own advance widths below.
  */
 
-import { cameraAt, clamp, FULL_FRAME, pointsAt, type CameraRect, type ClipEdit, type EditItem, type Point } from "./clip-edit.js";
+import { calibrationAt, cameraAt, clamp, FULL_FRAME, pointsAt, type CameraRect, type ClipEdit, type EditItem, type Point } from "./clip-edit.js";
 import { groundCircle, groundEllipse, groundScaleAt, pitchMapping, project, type PitchMapping } from "./clip-pitch.js";
 import { outputAtSource, type Moment, type Timeline } from "./clip-timeline.js";
 
@@ -131,7 +131,7 @@ type Ctx = {
   u: number;
   defs: string[];
   hitAreas: boolean;
-  /** The pitch calibration's mapping, when the document has a usable one. */
+  /** The mapping of the calibration that applies at this moment, when the document has a usable one. */
   ground: PitchMapping | null;
 };
 
@@ -553,7 +553,9 @@ const drawItem = (item: EditItem, points: Point[], ctx: Ctx): Drawn => {
  */
 export const renderScene = (edit: ClipEdit, timeline: Timeline, moment: Moment, size: Size, options: SceneOptions = {}): Scene => {
   const camera = options.fullFrame === true ? FULL_FRAME : cameraAt(edit, moment.source);
-  const ground = edit.pitch === undefined ? null : pitchMapping(edit.pitch);
+  // Several calibrations (a panning or cutting camera): the one set at or before this moment.
+  const calibration = calibrationAt(edit, moment.source);
+  const ground = calibration === undefined ? null : pitchMapping(calibration);
   const ctx: Ctx = { width: size.width, height: size.height, camera, u: size.height / 720, defs: [], hitAreas: options.hitAreas === true, ground };
   const groups: string[] = [];
   const lenses: Lens[] = [];

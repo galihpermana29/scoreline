@@ -6,7 +6,7 @@ import { clipTitle, clipVideoUrl, type LibraryClip } from "../api/clips";
 import { Icon } from "../components/icons";
 import { browsePath, navigate } from "../lib/router";
 import { EditorClock, type View } from "./clock";
-import { addKeyframeAt, duplicateItem, updateItem, useEditState, withoutPitch } from "./editState";
+import { addKeyframeAt, duplicateItem, updateItem, useEditState, withoutCalibration } from "./editState";
 import { Inspector, Swatches } from "./Inspector";
 import { RenderControl } from "./RenderControl";
 import { Stage } from "./Stage";
@@ -192,7 +192,7 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
         change({ ...doc, notes: doc.notes.filter((_, index) => index !== selection.index) }, { selection: null });
         return;
       case "pitch":
-        change(withoutPitch(doc), { selection: null });
+        change(withoutCalibration(doc, selection.ref), { selection: null });
         return;
     }
   };
