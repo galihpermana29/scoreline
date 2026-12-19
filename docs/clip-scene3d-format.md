@@ -36,7 +36,7 @@ Deleting the clip deletes this document too.
 "Ask the agent" on a 3D moment in the editor (or `npm run clip:direct -- <id> <moment from>` against the running adapter) runs Claude Code headless (`claude -p`) with the committed prompt `docs/clip-3d-director.md`.
 The notes inside the moment are its brief; notes within 3 s of it are context.
 It works in its own folder outside the Clip library (`SCORELINE_DIRECTOR_DIR`, default `<tmp>/scoreline-director/<clip id>/<from>-<to>-<time>/`): `brief.md`, `tracking-summary.json` (every person and the ball every 0.2 s), copies of this format and the tracking format, the frames and stills it fetched, and its full transcript `transcript.jsonl` (stream-json) with `stderr.log` and `result.json`.
-It has only `curl` (against this server), Read and Write; no MCP servers, plugins or user settings (`--safe-mode`); a time limit (`SCORELINE_DIRECTOR_MINUTES`, default 20) and a spending cap (`SCORELINE_DIRECTOR_BUDGET_USD`, default 5).
+It has only `curl` (against this server, one plain command at a time), Read, Write and Edit; no MCP servers, plugins or user settings (`--safe-mode`); a time limit (`SCORELINE_DIRECTOR_MINUTES`, default 20) and a spending cap (`SCORELINE_DIRECTOR_BUDGET_USD`, default 5).
 The command is `SCORELINE_CLAUDE` (default `claude`) and the model `SCORELINE_DIRECTOR_MODEL` (default `opus`); when the command cannot be run the editor shows the agent as unavailable and the scene can still be written by hand.
 A run fails unless the agent actually saved an entry for its moment.
 Deleting the clip stops its run and deletes its workspaces.

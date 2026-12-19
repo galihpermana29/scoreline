@@ -17,7 +17,7 @@
  *      notes, the API to use) and `tracking-summary.json` (every person and
  *      the ball every 0.2 s, condensed from the tracking);
  *   3. runs `claude -p` there with the committed prompt, only Bash(curl),
- *      Read and Write, no MCP servers or user customisations (`--safe-mode`),
+ *      Read, Write and Edit, no MCP servers or user customisations (`--safe-mode`),
  *      a time limit and a spending cap; its stream-json transcript is kept
  *      in the workspace (`transcript.jsonl`) and feeds the progress line;
  *   4. succeeds only when the agent actually saved an entry for the moment.
@@ -513,10 +513,11 @@ export const writeBrief = (args: {
     "",
     "- `tracking-summary.json`: every tracked person and the ball every 0.2 s (its `about` explains the fields).",
     "- `drawings.json`: the person's drawings inside this moment on the pitch (every point in metres, every keyframe), the same shapes the 3D draws.",
-    "- Save the frames you fetch in this folder (for example `frames/`), then Read them to look at them.",
+    "- Save the frames you fetch in this folder (`frames/` and `check/` already exist), then Read them to look at them.",
     "",
     "## The API (this server, use curl)",
     "",
+    "- Run every curl as its own plain command from this folder, exactly in the shape below: one `curl` per Bash call, no `cd`, `mkdir`, `for` loops, `;`, `&&` or pipes. Anything else is refused by the permission mode; read files with Read.",
     `- A frame with the tracking drawn on it (box, track id, team letter, ball): \`curl -s -o frames/t19.4.png '${api("/frame?t=19.4&w=1280&tracks=1")}'\``,
     `- The same frame clean, bigger, to read shirt numbers: \`curl -s -o frames/c19.4.png '${api("/frame?t=19.4&w=1920")}'\``,
     `- The full tracking slice if the summary is not enough (large): \`curl -s -o tracking.json '${api(`/tracking?from=${range.from}&to=${range.to}`)}'\``,
@@ -586,13 +587,14 @@ const runAgent = async (
     config.model,
     "--append-system-prompt",
     systemPrompt,
-    // Only what the job needs: curl against this server, reading the frames it saved, writing its entry.
+    // Only what the job needs: curl against this server, reading the frames it saved, writing and editing its entry.
     "--tools",
-    "Bash,Read,Write",
+    "Bash,Read,Write,Edit",
     "--allowedTools",
     "Bash(curl:*)",
     "Read",
     "Write",
+    "Edit",
     "--permission-mode",
     "dontAsk",
     "--strict-mcp-config",

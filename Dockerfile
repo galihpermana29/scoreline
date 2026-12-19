@@ -61,11 +61,13 @@ COPY docs/clip-3d-director.md docs/clip-scene3d-format.md docs/clip-tracking-for
 # into .mp4 with ffmpeg stream copy (no re-encode) and reads the result's
 # quality with ffprobe; the clip renderer decodes, re-encodes (libx264, aac -
 # both in Debian's ffmpeg) and writes <id>.edited.mp4 next to the clip -
-# runtime stage only, the build never needs it. The
+# runtime stage only, the build never needs it. The director agent
+# ("Ask the agent", server/clip-direct.ts) does all its work with curl
+# against this server, so curl ships too. The
 # Clip library is a bind-mounted host folder (docker-compose.yml) at /clips;
 # the rolling buffers live in the container's own /tmp.
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ffmpeg \
+  && apt-get install -y --no-install-recommends ffmpeg curl ca-certificates \
   && rm -rf /var/lib/apt/lists/* \
   && mkdir -p /clips /models \
   && chown node:node /clips /models

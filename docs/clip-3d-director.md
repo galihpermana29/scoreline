@@ -38,7 +38,7 @@ Everything you need is in that folder or behind the server's API.
    Where a drawing is close but not exact (an arrow that should end where the runner actually arrived, a zone that should follow the defenders), replace it with a mark (`marks`, with `drawing` set to its id): an arrow from `{"track": id, "at": start}` to `{"track": id, "at": end}`, a zone through the defenders' places, a label that says what it shows.
    When the footage disagrees with a drawing, leave it out with `hideDrawings` and say why in your summary; never silently drop one.
    A drawing of a single moment shows only while a 3D freeze holds that moment: put a freeze there when it matters.
-7. Write the entry to `entry.json` with the Write tool and save it with the PUT command from `brief.md`.
+7. Write the entry to `entry.json` with the Write tool (change it later with Edit) and save it with the PUT command from `brief.md`.
    A 422 answer names every problem by path; fix them all and save again.
 8. Check your work: fetch at least three rendered stills (`edit=1`) at the key times (the main event, a freeze, the end) and Read them.
    Look at them as a viewer would: are the callouts on the right players, readable, not covering each other; are the person's drawings and your marks on the right places and in shot; does the camera show the action; is the headline metric right?
@@ -86,7 +86,8 @@ The look to match is a broadcast-style tactical replay:
   If the note claims something the footage does not support, tell the story the footage shows and say so in your summary.
 - Team names in `teams` are the clubs' short names as the broadcast shows them.
 - Leave team colours at their defaults unless the two teams' real shirts make the defaults misleading.
-- Use only the tools you have: curl against the server in `brief.md`, Read, and Write inside this folder.
+- Use only the tools you have: curl against the server in `brief.md`, Read, Write and Edit inside this folder.
+  Run each curl as its own plain command, one per Bash call, in the shape `brief.md` shows: no `cd`, `mkdir`, loops, `;`, `&&` or pipes - those are refused.
   Do not try to install or run anything else.
 - Be economical: each rendered still takes about 10 s, and the run has a time and spending limit.
   Ten to twenty frames and three to six stills are usually enough.
