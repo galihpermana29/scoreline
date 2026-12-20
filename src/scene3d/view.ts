@@ -975,9 +975,9 @@ class Overlay {
 
   /**
    * The grass look's overlay, lighter than the studio dashboard: a thin
-   * shaded strip carries the header, and the clock with its timeline, the
-   * headline metric and the event log share one translucent card beside
-   * the footage inset. Everything with words sits on a backing of its own,
+   * shaded strip carries the header, and (only with the scene entry's
+   * `panel: true`) the clock with its timeline, the headline metric and
+   * the event log share one translucent card beside the footage inset. Everything with words sits on a backing of its own,
    * so a 3D figure behind it is dimmed instead of running through the text.
    */
   private hudCard(state: SceneState, inset: CanvasImageSource | null): void {
@@ -1032,7 +1032,11 @@ class Overlay {
       ctx.strokeRect(rect.x - 0.5, rect.y - 0.5, rect.w + 1, rect.h + 1);
     }
 
-    // The card.
+    // The card, only when the scene entry asks for it (`panel: true`).
+    if (!state.panel) {
+      ctx.restore();
+      return;
+    }
     ctx.save();
     this.shadow(0.8);
     ctx.fillStyle = `rgba(${this.tone.card}, 0.68)`;
@@ -1176,6 +1180,29 @@ class Overlay {
     ctx.fillStyle = STYLE.green;
     this.spaced(state.header.title, W - 58 * k, 27 * k, 11.5, 2, "right");
 
+    // The info card's parts (headline metric, timeline, event log), only when the scene entry asks for them.
+    if (state.panel) this.studioPanel(state);
+
+    // The inset: its frame and caption; the footage itself is the caller's (or the render's) to fill.
+    if (state.inset.show) {
+      const rect = insetRect(this.width, this.height);
+      ctx.fillStyle = STYLE.text;
+      this.spaced(state.inset.label.toUpperCase(), rect.x, rect.y - 13 * k, 11, 1.6);
+      ctx.fillStyle = "#000000";
+      ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+      if (inset !== null) ctx.drawImage(inset, rect.x, rect.y, rect.w, rect.h);
+      ctx.strokeStyle = "rgba(232, 238, 243, 0.55)";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(rect.x - 0.5, rect.y - 0.5, rect.w + 1, rect.h + 1);
+    }
+    ctx.restore();
+  }
+
+  /** The studio look's info card: the headline metric, the clock with its timeline, and the event log. */
+  private studioPanel(state: SceneState): void {
+    const ctx = this.ctx;
+    const k = this.k;
+    const W = this.width;
     // The headline metric.
     const left = 360 * k;
     if (state.metric !== null) {
@@ -1253,20 +1280,6 @@ class Overlay {
       ctx.fillText(formatClock(row.t), logRight, y);
       ctx.textAlign = "left";
     }
-
-    // The inset: its frame and caption; the footage itself is the caller's (or the render's) to fill.
-    if (state.inset.show) {
-      const rect = insetRect(this.width, this.height);
-      ctx.fillStyle = STYLE.text;
-      this.spaced(state.inset.label.toUpperCase(), rect.x, rect.y - 13 * k, 11, 1.6);
-      ctx.fillStyle = "#000000";
-      ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
-      if (inset !== null) ctx.drawImage(inset, rect.x, rect.y, rect.w, rect.h);
-      ctx.strokeStyle = "rgba(232, 238, 243, 0.55)";
-      ctx.lineWidth = 1;
-      ctx.strokeRect(rect.x - 0.5, rect.y - 0.5, rect.w + 1, rect.h + 1);
-    }
-    ctx.restore();
   }
 }
 

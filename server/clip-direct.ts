@@ -525,6 +525,10 @@ export const writeBrief = (args: {
       ? ["Other notes of the clip (background):", "", ...edit.notes.filter((note) => !inside.includes(note) && !near.includes(note)).map(describeNote), ""]
       : []),
     ...drawingLines(args.drawings),
+    "## The info card",
+    "",
+    "- The info card (clock and timeline, headline metric, event log) is off unless the entry sets `\"panel\": true`. Set it only when a note inside this moment asks for an event log, a timeline, stats or the number; otherwise leave `panel` out, even when the existing entry has it. Write `events` and `metrics` either way.",
+    "",
     "## What exists already",
     "",
     existing === undefined

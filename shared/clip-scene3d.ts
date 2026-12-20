@@ -211,6 +211,12 @@ export type MomentScene = {
   /** The original footage as a small inset; default true. */
   inset?: boolean;
   /**
+   * The info card - the clock with its timeline and speed, the headline
+   * metric and the event log; default false (hidden). The events and
+   * metrics still drive kicks and stay in the scene for the day it is on.
+   */
+  panel?: boolean;
+  /**
    * How the 3D world looks: `grey` (default) a dark-grey analysis pitch,
    * so the cut from the broadcast reads as entering the analysis; `grass`
    * a real-grass pitch in the clip's own colours under soft light;
@@ -693,7 +699,7 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
     ctx,
     value,
     path,
-    ["from", "to", "title", "header", "teams", "identities", "corrections", "events", "callouts", "rings", "measurements", "metrics", "camera", "shots", "pacing", "marks", "hideDrawings", "inset", "look", "players", "grass", "transition"],
+    ["from", "to", "title", "header", "teams", "identities", "corrections", "events", "callouts", "rings", "measurements", "metrics", "camera", "shots", "pacing", "marks", "hideDrawings", "inset", "panel", "look", "players", "grass", "transition"],
     "a 3D moment",
   );
   const from = time(ctx, value["from"], `${path}.from`);
@@ -707,6 +713,7 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
   text(ctx, value["title"], `${path}.title`, false);
   if (!optional(value["header"])) list(ctx, value["header"], `${path}.header`, 6)?.forEach((entry, index) => text(ctx, entry, `${path}.header[${index}]`, true));
   if (value["inset"] !== undefined && typeof value["inset"] !== "boolean") ctx.problems.push({ path: `${path}.inset`, message: "must be true or false" });
+  if (value["panel"] !== undefined && typeof value["panel"] !== "boolean") ctx.problems.push({ path: `${path}.panel`, message: "must be true or false" });
   if (value["look"] !== undefined) oneOf(ctx, value["look"], `${path}.look`, SCENE_LOOKS);
   if (value["players"] !== undefined) oneOf(ctx, value["players"], `${path}.players`, PLAYER_STYLES);
   const grass = value["grass"];

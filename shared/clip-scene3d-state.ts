@@ -245,6 +245,8 @@ export type SceneState = {
   log: { rows: { label: string; who: string; t: number; tone: Tone }[]; current: number; total: number };
   header: { stats: string[]; title: string };
   inset: { show: boolean; label: string };
+  /** The info card (clock and timeline, headline metric, event log): only when the scene entry asks for it (`panel: true`). */
+  panel: boolean;
   /** The 3D world's look: the dark-grey analysis pitch, the real-grass pitch in the clip's colours, or the dark studio. */
   look: PitchLook;
   /** How the players are drawn: solid footballers in their kits, or stick figures. */
@@ -939,6 +941,7 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
     log: { rows, current, total: rows.length },
     header: { stats: prepared.header, title: entry?.title ?? "3D REPLAY · SAME MOMENT" },
     inset: { show: entry?.inset !== false, label: input.insetLabel },
+    panel: entry?.panel === true,
     look: prepared.look,
     players: prepared.players,
   };

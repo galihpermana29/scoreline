@@ -73,17 +73,18 @@ Entries must not overlap each other.
 | `teams` | `{"team-a": {name, colour, shorts, socks, number}, "team-b": {...}}` | Names and kits of the two teams (below). |
 | `identities` | list | Who the tracked people are (below). |
 | `corrections` | object | Fixes to the tracking for this moment (below). |
-| `events` | list | The event log and the timeline ticks (below). |
+| `events` | list | The event log and the timeline ticks on the info card, and the players' kicks (below). |
 | `callouts` | list | Name chips above players (below). |
 | `rings` | list | Rings on the grass around players (below). |
 | `measurements` | list | Distances, speeds and runs (below). |
-| `metrics` | list | The big headline number on the left (below). |
+| `metrics` | list | The big headline number on the info card (below). |
 | `shots` | list | The camera as named shots: push-in, tactical-high, behind-goal and so on (below). Preferred. |
 | `camera` | list | The camera as raw keys (below); an entry has `shots` or `camera`, not both. |
 | `pacing` | list | Slow motion, freezes and replays inside the 3D play (below). |
 | `marks` | list | Arrows, lines, zones, circles and labels on the grass (below). |
 | `hideDrawings` | list of ids | Clip-edit drawings (their item `id`) not to draw inside this moment (below). |
 | `inset` | true or false | The original footage as a small picture-in-picture bottom left. Default true. |
+| `panel` | true or false | The info card at the bottom: the clock with its timeline and speed, the headline metric and the event log. Default false: hidden, a clean 3D picture. `true` brings it back exactly as it was. There is no editor control; the director agent turns it on only when a note inside the moment asks for it. `events` and `metrics` are written either way: events still drive the kicks and the ball's trail. |
 | `look` | `"grey"`, `"grass"` or `"studio"` | The 3D world (below). Default `"grey"`: a dark-grey analysis pitch. `"grass"`: the pitch in the clip's own grass. `"studio"`: the earlier dark-navy dashboard world. The editor's Look picker on each 3D moment writes it. |
 | `players` | `"solid"` or `"stick"` | How the players are drawn (below). Default `"solid"`: rigged 3D footballers in their kits. `"stick"`: the earlier stick figures from the tracked skeletons. The editor's Players picker on each 3D moment writes it. |
 | `grass` | `{base, stripe, axis, width, phase}` | Overrides of the grass measured from the footage (below); any field, the rest stays measured. Only the `"grass"` look draws it. Leave it out unless the measured grass is wrong. |
@@ -152,8 +153,8 @@ People without an identity are drawn in their tracked team's kit with no label.
 | `label` | The event log's words; defaults to the kind ("Pass"). |
 | `tone` | `normal` (green) or `mistake` (red). Default `mistake` for kind `mistake`, else `normal`. |
 
-The event log (right) lists every event with who did it; the current one is highlighted and the count reads "3 / 7".
-Each event is also a tick on the timeline bar at the bottom.
+With `panel: true`, the event log (right of the info card) lists every event with who did it; the current one is highlighted and the count reads "3 / 7".
+Each event is also a tick on the card's timeline bar.
 The ball's trail (its last 1.2 s) is drawn dashed from a `pass` or `shot` event until the next event, and solid otherwise (a carry); with no event before it, the ball's pace decides (faster than 9 m/s is a pass).
 
 ### Callouts
@@ -352,14 +353,14 @@ A square wave fitted to the samples' brightness along the pitch's length and acr
 
 The painted lines are 12 cm white ribbons on the ground (true width), the goals have round posts and nets, and plain dark stands surround the pitch.
 Arrows, zones, rings, measurements and labels keep their bright colours and gain a thin dark outline and a soft ground shadow.
-The overlay is lighter than the studio's: a shaded strip for the header, and one translucent card beside the inset for the clock, the timeline, the headline metric and the event log, so a figure behind it is dimmed instead of running through the words.
+The overlay is lighter than the studio's: a shaded strip for the header, and (with `panel: true` only) one translucent card beside the inset for the clock, the timeline, the headline metric and the event log, so a figure behind it is dimmed instead of running through the words.
 
 ## How a 3D moment plays
 
 A 3D moment's output is a sequence of beats (`momentBeats` in `shared/clip-scene3d.ts`), the same in the editor and the render:
 
 1. Fade in: the footage holds on the moment's first frame and the 3D picture, lined up on it, fades in over `transition.fade`.
-2. Move in: the camera moves from the broadcast view to the opening shot (see Camera); the overlay (header, timeline, event log, metric, inset) fades in.
+2. Move in: the camera moves from the broadcast view to the opening shot (see Camera); the overlay (header, inset, and the info card when `panel` is on) fades in.
 3. The play: the scene clock runs from `from` to `to` with the pacing's slow stretches and freezes, then any replays. The clip edit's own freezes inside the moment hold the play too; at an instant where both a clip-edit freeze and a `pacing` freeze sit, the clip edit's hold is used, not the sum (`momentFreezes`).
 4. Move out: the camera returns to the broadcast view of the last frame; the overlay fades out.
 5. Fade out: the 3D picture fades out over the footage held on the last frame, and the footage plays on.

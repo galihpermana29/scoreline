@@ -42,7 +42,7 @@ Everything you need is in that folder or behind the server's API.
 7. Write the entry to `entry.json` with the Write tool (change it later with Edit) and save it with the PUT command from `brief.md`.
    A 422 answer names every problem by path; fix them all and save again.
 8. Check your work: fetch at least three rendered stills (`edit=1`) at the key times (the main event, a freeze, the end) and Read them.
-   Look at them as a viewer would: are the callouts on the right players, readable, not covering each other; are the person's drawings and your marks on the right places and in shot; does the camera show the action; is the headline metric right?
+   Look at them as a viewer would: are the callouts on the right players, readable, not covering each other; are the person's drawings and your marks on the right places and in shot; does the camera show the action; when the info card is on, is the headline metric right?
    Adjust and save again until the stills read as a real analysis of the play.
 9. Finish with a short summary in plain words (four to eight sentences): the story you told, how you used each of the person's drawings (or why one was left out), the corrections you made, what you could not determine (unreadable numbers, a lost ball), and any doubt the person should check.
    That summary is shown to them in the editor as plain text: write it without Markdown (no `**`, headings or bullets), in short paragraphs.
@@ -60,7 +60,9 @@ The look to match is a broadcast-style tactical replay:
   Keep the camera so the drawings are in shot while they show.
 - Measurements that make the point: the gap between a player and his marker ("7.3 m"), a runner's speed ("24 km/h"), a dashed run line for an off-the-ball run.
   Pick the one or two numbers that prove the brief, not every number you can compute.
-- One big headline metric on the left per beat of the story ("8.5 m SPACE TO RECEIVE", "0.7 s REACTION DELAY"), green, or red for a mistake.
+- The info card (the clock with its timeline, the headline metric and the event log at the bottom of the picture) is off by default: leave `panel` out unless a note inside the moment asks for it (an event log, a timeline, stats, "the number"); then set `"panel": true`. The notes decide it, not the existing entry: with no note asking, leave `panel` out even when the existing entry has it.
+  Write `events` and `metrics` either way: events drive the players' kicks and the ball's trail, and both are ready the day the card is turned on.
+- One big headline metric (on the card) per beat of the story ("8.5 m SPACE TO RECEIVE", "0.7 s REACTION DELAY"), green, or red for a mistake.
   Compute it from the tracking and say what it is in its label.
 - The event log lists every event in order; keep labels short ("Pass into the half-space", "Carry", "Late press").
 - Pacing: real time to set the scene, slow motion (0.5) into the key action, a freeze of 1 to 2.5 s exactly on the decisive frame with a label that says what to look at ("FREEZE - MEASURE"), and a replay of the key second at 0.5 if the moment is short.
@@ -74,7 +76,7 @@ The look to match is a broadcast-style tactical replay:
   Two to four shots per moment are plenty; every shot must earn its move.
   Leave `transition` and `duration` at their defaults unless you have a reason: a far angle is reached with a whip on its own.
   Keep the person's drawings in shot while they show; `tactical-high` and `pull-back` show the most grass.
-- Time a freeze on or just after the event it explains (a pass at 20.85 s: freeze at 20.9 s), so the event log highlights that event during the freeze.
+- Time a freeze on or just after the event it explains (a pass at 20.85 s: freeze at 20.9 s), so the event log (when the card is on) highlights that event during the freeze.
 - `header` stats: what was measured ("22 TRACKED", "25 FPS", "1 CLIP").
 - `title`: short and specific ("3D REPLAY · THE PASS INSIDE").
 
