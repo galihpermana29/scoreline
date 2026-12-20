@@ -1094,7 +1094,7 @@ kbd {
   gap: 6px;
 }
 
-/* ---------- pitch calibration (ticket scl-lvy.8) ---------- */
+/* ---------- pitch calibration (tickets scl-lvy.8, scl-45d.5) ---------- */
 
 .ce-pitch-grid {
   fill: none;
@@ -1109,58 +1109,112 @@ kbd {
   filter: drop-shadow(0 0 1.5px rgba(0, 0, 0, 0.7));
 }
 
-.ce-pitch-point {
+.ce-pitch-spot {
+  fill: rgba(255, 214, 10, 0.95);
+  stroke: rgba(0, 0, 0, 0.6);
+  stroke-width: 1;
+}
+
+/* Calibrating: the whole stage moves the pitch. */
+.ce-stage.is-calibrating {
+  cursor: grab;
+}
+
+.ce-stage.is-calibrating:active {
+  cursor: grabbing;
+}
+
+.ce-pin {
   pointer-events: all;
   cursor: grab;
 }
 
-.ce-handle.is-pitch {
-  fill: #ffd60a;
-  stroke: #000000;
-  stroke-width: 1.5;
+.ce-pin-hit {
+  fill: transparent;
 }
 
-.ce-pitch-point text {
-  fill: #000000;
-  font: 700 11px/1 var(--font-text, system-ui);
+.ce-pin-dot {
+  fill: rgba(0, 0, 0, 0.35);
+  stroke: #ffd60a;
+  stroke-width: 2;
+}
+
+.ce-pin.is-pinned .ce-pin-dot {
+  fill: #0a84ff;
+  stroke: #ffffff;
+}
+
+.ce-pin:hover .ce-pin-dot {
+  stroke-width: 3;
+}
+
+.ce-pin:hover text {
+  display: block;
+}
+
+.ce-pin text {
+  display: none;
+  fill: #ffffff;
+  font: 600 11px/1 var(--font-text, system-ui);
+  paint-order: stroke;
+  stroke: rgba(0, 0, 0, 0.75);
+  stroke-width: 3px;
   pointer-events: none;
   user-select: none;
 }
 
-.ce-pitch-point text.ce-pitch-label {
-  fill: #ffffff;
-  font-weight: 600;
-  paint-order: stroke;
-  stroke: rgba(0, 0, 0, 0.75);
-  stroke-width: 3px;
+.ce-help.is-warning {
+  color: var(--orange, #ff9f0a);
 }
 
-.ce-pitch-list {
+/* A camera value: − / value / +, the value dragged sideways or stepped with the arrow keys. */
+.ce-cam-control {
+  display: grid;
+  grid-template-columns: 76px auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.ce-cam-value {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  background: var(--fill-2, var(--fill));
+  color: var(--label);
+  font: var(--style-footnote-em);
+  font-variant-numeric: tabular-nums;
+  line-height: 26px;
+  text-align: center;
+  cursor: ew-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+.ce-cam-value:focus-visible {
+  outline: 2px solid var(--accent, #0a84ff);
+  outline-offset: 1px;
+}
+
+.ce-cam-control.is-disabled .ce-cam-value {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.ce-pins {
   display: grid;
   gap: 6px;
-  margin: 4px 0 12px;
+  margin: 0 0 12px;
   padding: 0;
   list-style: none;
   font: var(--style-footnote);
 }
 
-.ce-pitch-list li {
+.ce-pins li {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
-}
-
-.ce-pitch-num {
-  display: inline-grid;
-  flex: none;
-  place-items: center;
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  background: #ffd60a;
-  color: #000000;
-  font-weight: 700;
-  font-size: 11px;
 }
 
 .ce-switch:disabled {

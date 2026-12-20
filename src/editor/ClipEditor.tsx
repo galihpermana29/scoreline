@@ -9,6 +9,7 @@ import { clipTitle, clipVideoUrl, type LibraryClip } from "../api/clips";
 import { Icon } from "../components/icons";
 import { browsePath, navigate } from "../lib/router";
 import { EditorClock } from "./clock";
+import { NO_CALIBRATION_UI, type CalibrationUi } from "./calibrate";
 import { addKeyframeAt, duplicateItem, removeTimeEffect, updateItem, useEditState, withoutCalibration } from "./editState";
 import { Inspector, Swatches } from "./Inspector";
 import { RenderControl } from "./RenderControl";
@@ -98,6 +99,10 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
   const [newStyle, setNewStyle] = useState<Pick<Style, "color" | "dash">>({ color: "#ffd60a", dash: false });
   const [focusText, setFocusText] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
+  // The calibration tool's pin mode and pins: they belong to one calibration, so selecting another (or anything else) clears them.
+  const [calibrationUi, setCalibrationUi] = useState<CalibrationUi>(NO_CALIBRATION_UI);
+  const calibrationRef = selection?.kind === "pitch" ? selection.ref : null;
+  useEffect(() => setCalibrationUi(NO_CALIBRATION_UI), [calibrationRef]);
 
   // The playhead, for React (the picture itself reads the clock every frame).
   // `source`: the picture's own source time (the 3D clock's inside a 3D moment); `shown`: where the timeline puts the playhead.
@@ -453,6 +458,8 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
             videoRef={attachVideo}
             moments3d={moments3d}
             clipSize={clipSize}
+            calibrationUi={calibrationUi}
+            setCalibrationUi={setCalibrationUi}
           />
           {stageFlag !== null ? <span className="ce-stage-flag">{stageFlag}</span> : null}
           {notice !== null ? (
@@ -511,6 +518,9 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
           scene={scene3d}
           onTracked={onTracked}
           onDirected={onDirected}
+          aspect={clipSize.width / clipSize.height}
+          calibrationUi={calibrationUi}
+          setCalibrationUi={setCalibrationUi}
         />
       </aside>
 

@@ -18,7 +18,7 @@
  * self-hosted server (NodeNext), so no DOM and no Node APIs here.
  */
 
-import { calibrationProblem, PITCH_LENGTH, PITCH_PRESETS, PITCH_WIDTH, type PitchCalibration } from "./clip-pitch.js";
+import { CAMERA_LIMITS, calibrationProblem, PITCH_LENGTH, PITCH_PRESETS, PITCH_WIDTH, type PitchCalibration } from "./clip-pitch.js";
 
 export const CLIP_EDIT_VERSION = 1;
 
@@ -453,10 +453,40 @@ const validateItem = (ctx: Ctx, value: unknown, path: string, ids: Set<string>):
   });
 };
 
+/** Checks a calibration's optional camera (the one the calibration tool lined up; the four points stay the truth). */
+const validateCamera = (ctx: Ctx, value: unknown, path: string): void => {
+  if (!isObject(value)) {
+    ctx.problems.push({ path, message: "must be an object {position, pan, tilt, roll, fov, aspect, offset}" });
+    return;
+  }
+  const position = value["position"];
+  if (!Array.isArray(position) || position.length !== 3) ctx.problems.push({ path: `${path}.position`, message: "must be [x, y, height] in metres" });
+  else {
+    num(ctx, position[0], `${path}.position[0]`, ...CAMERA_LIMITS.x);
+    num(ctx, position[1], `${path}.position[1]`, ...CAMERA_LIMITS.y);
+    num(ctx, position[2], `${path}.position[2]`, ...CAMERA_LIMITS.height);
+  }
+  for (const field of ["pan", "tilt", "roll", "fov", "aspect"] as const) {
+    const [min, max] = CAMERA_LIMITS[field];
+    num(ctx, value[field], `${path}.${field}`, min, max);
+  }
+  const offset = value["offset"];
+  if (offset !== undefined) {
+    if (!Array.isArray(offset) || offset.length !== 2) ctx.problems.push({ path: `${path}.offset`, message: "must be [x, y] in picture heights" });
+    else {
+      num(ctx, offset[0], `${path}.offset[0]`, ...CAMERA_LIMITS.offset);
+      num(ctx, offset[1], `${path}.offset[1]`, ...CAMERA_LIMITS.offset);
+    }
+  }
+  for (const key of Object.keys(value)) {
+    if (!["position", "pan", "tilt", "roll", "fov", "aspect", "offset"].includes(key)) ctx.problems.push({ path: `${path}.${key}`, message: "is not a camera field" });
+  }
+};
+
 /** Checks one calibration at `path`; true when it is usable. `needsAt`: the calibration must say when it was set. */
 const validateCalibration = (ctx: Ctx, value: unknown, path: string, needsAt: boolean): boolean => {
   if (!isObject(value)) {
-    ctx.problems.push({ path, message: "must be an object {preset, points, at} (or left out)" });
+    ctx.problems.push({ path, message: "must be an object {preset, points, at, camera} (or left out)" });
     return false;
   }
   const before = ctx.problems.length;
@@ -479,8 +509,9 @@ const validateCalibration = (ctx: Ctx, value: unknown, path: string, needsAt: bo
       num(ctx, pitch[1], `${pointPath}.pitch[1]`, -20, PITCH_WIDTH + 20);
     }
   });
+  if (value["camera"] !== undefined) validateCamera(ctx, value["camera"], `${path}.camera`);
   for (const key of Object.keys(value)) {
-    if (key !== "preset" && key !== "points" && key !== "at") ctx.problems.push({ path: `${path}.${key}`, message: "is not a pitch calibration field" });
+    if (key !== "preset" && key !== "points" && key !== "at" && key !== "camera") ctx.problems.push({ path: `${path}.${key}`, message: "is not a pitch calibration field" });
   }
   if (ctx.problems.length > before) return false;
   const problem = calibrationProblem(value as unknown as PitchCalibration);

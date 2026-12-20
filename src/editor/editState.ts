@@ -14,7 +14,8 @@ import {
   type Keyframe,
   type Point,
 } from "../../shared/clip-edit";
-import { starterCalibration, type PitchCalibration } from "../../shared/clip-pitch";
+import { type PitchCalibration } from "../../shared/clip-pitch";
+import { calibrationFromCamera, startingCamera } from "../../shared/clip-pitch-camera";
 
 /**
  * The clip editor's one state model: the document, what is selected, and
@@ -376,17 +377,23 @@ const momentTaken = (doc: ClipEdit, t: number, ref: number | null): boolean =>
   calibrationRefs(doc).some((entry) => entry.ref !== ref && entry.calibration.at !== undefined && round3(entry.calibration.at) === round3(t));
 
 /**
- * Adds a calibration set at source time `t`, starting from the points of
- * the one that applies there (the camera rarely moves far), or a left-box
- * starter. Returns the document and the new calibration's ref; null when
- * a calibration is already set at that moment.
+ * Adds a calibration set at source time `t`, starting from the one that
+ * applies there (the camera rarely moves far), or the main camera looking
+ * at the centre circle on a picture `aspect` wide. Returns the document and
+ * the new calibration's ref; null when a calibration is already set at
+ * that moment.
  */
-export const addCalibrationAt = (doc: ClipEdit, t: number): { doc: ClipEdit; ref: number } | null => {
+export const addCalibrationAt = (doc: ClipEdit, t: number, aspect: number): { doc: ClipEdit; ref: number } | null => {
   const at = round3(t);
   if (momentTaken(doc, at, null)) return null;
   const current = calibrationRefAt(doc, at);
-  const base = current === null ? starterCalibration("left-box") : calibrationOf(doc, current)!;
-  const fresh: PitchCalibration = { preset: base.preset, points: base.points.map((point) => ({ image: [point.image[0], point.image[1]], pitch: [point.pitch[0], point.pitch[1]] })), at };
+  let fresh: PitchCalibration | null;
+  if (current === null) fresh = calibrationFromCamera(startingCamera("centre-circle", aspect), at);
+  else {
+    const base = calibrationOf(doc, current)!;
+    fresh = { ...structuredClone(base), at };
+  }
+  if (fresh === null) return null;
   if (doc.pitch === undefined) return { doc: { ...doc, pitch: fresh }, ref: 0 };
   const more = [...(doc.pitches ?? []), fresh];
   return { doc: { ...doc, pitches: more }, ref: more.length };

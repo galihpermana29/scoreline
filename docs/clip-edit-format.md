@@ -140,6 +140,7 @@ Its tracking runs per moment: the editor's Track button (or `POST /api/clips/<id
 
 A drawing with `"plane": "pitch"` lies on the grass: a spotlight ring is a circle on the ground seen in perspective, a rectangle follows the pitch's own lines, a curved arrow bends along the ground.
 For that the document needs a calibration: four points whose position is known both in the picture and on the pitch.
+The editor does not ask for those four points: the person lines the drawn pitch up on the footage (drag to move it, scroll or pinch to zoom, camera controls and optional pins for the last pixels), and the editor stores four points that camera sees, plus the camera itself (see "The camera" below).
 One calibration is one mapping, true for the frame it was set on; with a single calibration it is used for the whole clip, so calibrate on a moment where the markings are clearly visible and use pitch drawings around that moment.
 When the camera pans, zooms or cuts, add more calibrations (see "Several calibrations").
 
@@ -160,7 +161,8 @@ When the camera pans, zooms or cuts, add more calibrations (see "Several calibra
 - `pitch` is the same spot on the pitch, in metres: `x` along the pitch's length from the left goal line (0 to 105), `y` across it from the far touchline (0 to 68). The validator accepts -20 to 125 and -20 to 88, so points on the run-off around the pitch are allowed.
 - Exactly four points. Both the four image points and the four pitch points must form a convex shape, in the same order (going round the same way): a crossed or mirrored set is rejected with a problem at `pitch`.
 - `preset` names which markings the points sit on. It is a hint for the editor's calibration tool; the server only uses the points.
-- `at` is the source second whose frame the image points match. Optional on `pitch` (older documents have none); the editor sets it whenever a point is moved, to the moment on screen.
+- `at` is the source second whose frame the image points match. Optional on `pitch` (older documents have none); the editor sets it whenever the calibration changes, to the moment on screen.
+- `camera` is optional: the camera the editor lined up (see "The camera"). Every reader of the document uses the four points alone.
 
 | `preset` | The four pitch points, in order |
 |---|---|
@@ -169,6 +171,36 @@ When the camera pans, zooms or cuts, add more calibrations (see "Several calibra
 | `left-goal-area` | The left goal area: (0, 24.84), (5.5, 24.84), (5.5, 43.16), (0, 43.16). |
 | `right-goal-area` | The right goal area: (105, 24.84), (99.5, 24.84), (99.5, 43.16), (105, 43.16). |
 | `custom` | Any four points: where the preset's markings are not in view, pick four visible marking points (a box corner, where the D meets the box line, a goal-area corner) and give their metres. |
+| `camera` | Four points the editor chose itself from the camera lined up on the footage: picture points towards the frame's corners (10% in, pulled inwards where the camera sees no pitch there) and the pitch spots under them. Any four points of one camera give the same mapping. |
+
+### The camera
+
+The editor's calibration tool works on a camera, not on points: every gesture moves a broadcast camera standing somewhere around the pitch, so whatever the person does, the drawn pitch stays a real, unmirrored pitch seen in perspective.
+It keeps that camera beside the points, so the next edit continues from it exactly:
+
+```json
+"pitch": {
+  "preset": "camera",
+  "at": 17,
+  "points": [ ... four points ... ],
+  "camera": { "position": [43.126, 75.854, 6.73], "pan": -29.1439, "tilt": 8.5818, "roll": 0.6306, "fov": 16.7365, "aspect": 1.7778 }
+}
+```
+
+| Field | Meaning | Allowed |
+|---|---|---|
+| `position` | Where the camera stands, in pitch metres: along the length, across the width (68 is the near touchline, so the main camera stands above 68), and its height above the grass. | -200 to 305, -200 to 268, 0.5 to 500 |
+| `pan` | Degrees turned round the vertical: 0 looks across the pitch towards the far touchline, positive turns towards the right goal. | -180 to 180 |
+| `tilt` | Degrees below the horizon it looks. | -30 to 90 |
+| `roll` | Degrees turned round its line of sight. | -45 to 45 |
+| `fov` | Vertical field of view in degrees (the editor shows it as a full-frame lens length: smaller angle, longer lens). | 1 to 120 |
+| `aspect` | The picture's width over its height. | 0.25 to 5 |
+| `offset` | Optional: the optical centre off the picture's middle, in picture heights (x right, y down). Only a camera recovered from an older four-point calibration has one. | -2 to 2 each |
+
+Any other key is rejected with a problem at its path.
+The points stay the truth: if the camera does not reproduce them (a hand edit, an older editor), the editor ignores it and recovers a camera from the points.
+A calibration without `camera` (every one set before this field existed) opens exactly as stored; the editor recovers the camera that sees those four points, and only stores new points once the person moves the pitch.
+Four points that no real camera could see (possible with hand-placed points) still draw as stored; the first move then starts from the centre-circle view.
 
 Pitch drawings keep their points in the picture, like every other drawing: the server maps them onto the ground with the calibration.
 What changes on the ground:

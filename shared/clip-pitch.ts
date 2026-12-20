@@ -25,11 +25,53 @@ export const PITCH_WIDTH = 68;
 
 export type PitchPoint = { image: Vec2; pitch: Vec2 };
 
-export const PITCH_PRESETS = ["left-box", "right-box", "left-goal-area", "right-goal-area", "custom"] as const;
+/**
+ * Which markings the four points are on: the box and goal-area presets of
+ * the first calibration tool, "custom" for any four known points, and
+ * "camera" for points the calibration tool chose itself from a camera
+ * lined up on the footage (ticket scl-45d.5, shared/clip-pitch-camera.ts).
+ */
+export const PITCH_PRESETS = ["left-box", "right-box", "left-goal-area", "right-goal-area", "custom", "camera"] as const;
 export type PitchPreset = (typeof PITCH_PRESETS)[number];
 
+/**
+ * The broadcast camera a calibration was lined up with (see
+ * shared/clip-pitch-camera.ts for the conventions): kept beside the four
+ * points so the next edit continues from it exactly. The points stay the
+ * truth every consumer reads.
+ */
+export type PitchCamera = {
+  /** Where the camera stands: pitch metres along, across, and its height above the grass. */
+  position: [number, number, number];
+  /** Degrees turned round the vertical: 0 looks across towards the far touchline, positive turns towards the right goal. */
+  pan: number;
+  /** Degrees below the horizon it looks. */
+  tilt: number;
+  /** Degrees turned round its line of sight. */
+  roll: number;
+  /** Vertical field of view, degrees. */
+  fov: number;
+  /** The picture's width over its height. */
+  aspect: number;
+  /** The optical centre off the middle of the picture, in picture heights (x right, y down); only a recovered older calibration has one. */
+  offset?: Vec2;
+};
+
+/** The limits a camera is kept inside (and the validator accepts). */
+export const CAMERA_LIMITS = {
+  x: [-200, PITCH_LENGTH + 200],
+  y: [-200, PITCH_WIDTH + 200],
+  height: [0.5, 500],
+  pan: [-180, 180],
+  tilt: [-30, 90],
+  roll: [-45, 45],
+  fov: [1, 120],
+  aspect: [0.25, 5],
+  offset: [-2, 2],
+} as const;
+
 export type PitchCalibration = {
-  /** Which markings the four points are on (the editor's names for them); "custom" = any four known points. */
+  /** Which markings the four points are on (the editor's names for them); "custom" = any four known points; "camera" = chosen from `camera`. */
   preset: PitchPreset;
   /** Exactly four: where each known pitch point sits in the picture. */
   points: PitchPoint[];
@@ -38,6 +80,8 @@ export type PitchCalibration = {
    * first calibration of a document (older documents have none); required on the others.
    */
   at?: number;
+  /** The camera the calibration tool lined up (optional; readers that only need the mapping ignore it). */
+  camera?: PitchCamera;
 };
 
 const BOX_DEPTH = 16.5;
@@ -46,59 +90,14 @@ const GOAL_AREA_DEPTH = 5.5;
 const GOAL_AREA_HALF = 9.16;
 const MID_Y = PITCH_WIDTH / 2;
 
-/**
- * The four markings of each preset, in the order the editor asks for them,
- * with the image position a fresh calibration starts from (a plausible
- * broadcast view, to be dragged onto the real lines).
- */
-export const PRESET_POINTS: Record<Exclude<PitchPreset, "custom">, { label: string; pitch: Vec2; start: Vec2 }[]> = {
-  "left-box": [
-    { label: "Far goal-line corner", pitch: [0, MID_Y - BOX_HALF], start: [0.12, 0.34] },
-    { label: "Far front corner", pitch: [BOX_DEPTH, MID_Y - BOX_HALF], start: [0.42, 0.34] },
-    { label: "Near front corner", pitch: [BOX_DEPTH, MID_Y + BOX_HALF], start: [0.58, 0.76] },
-    { label: "Near goal-line corner", pitch: [0, MID_Y + BOX_HALF], start: [0.06, 0.76] },
-  ],
-  "right-box": [
-    { label: "Far goal-line corner", pitch: [PITCH_LENGTH, MID_Y - BOX_HALF], start: [0.88, 0.34] },
-    { label: "Far front corner", pitch: [PITCH_LENGTH - BOX_DEPTH, MID_Y - BOX_HALF], start: [0.58, 0.34] },
-    { label: "Near front corner", pitch: [PITCH_LENGTH - BOX_DEPTH, MID_Y + BOX_HALF], start: [0.42, 0.76] },
-    { label: "Near goal-line corner", pitch: [PITCH_LENGTH, MID_Y + BOX_HALF], start: [0.94, 0.76] },
-  ],
-  "left-goal-area": [
-    { label: "Far goal-line corner", pitch: [0, MID_Y - GOAL_AREA_HALF], start: [0.12, 0.42] },
-    { label: "Far front corner", pitch: [GOAL_AREA_DEPTH, MID_Y - GOAL_AREA_HALF], start: [0.3, 0.42] },
-    { label: "Near front corner", pitch: [GOAL_AREA_DEPTH, MID_Y + GOAL_AREA_HALF], start: [0.3, 0.64] },
-    { label: "Near goal-line corner", pitch: [0, MID_Y + GOAL_AREA_HALF], start: [0.08, 0.64] },
-  ],
-  "right-goal-area": [
-    { label: "Far goal-line corner", pitch: [PITCH_LENGTH, MID_Y - GOAL_AREA_HALF], start: [0.88, 0.42] },
-    { label: "Far front corner", pitch: [PITCH_LENGTH - GOAL_AREA_DEPTH, MID_Y - GOAL_AREA_HALF], start: [0.7, 0.42] },
-    { label: "Near front corner", pitch: [PITCH_LENGTH - GOAL_AREA_DEPTH, MID_Y + GOAL_AREA_HALF], start: [0.7, 0.64] },
-    { label: "Near goal-line corner", pitch: [PITCH_LENGTH, MID_Y + GOAL_AREA_HALF], start: [0.92, 0.64] },
-  ],
-};
-
 export const PRESET_LABEL: Record<PitchPreset, string> = {
   "left-box": "Left penalty box",
   "right-box": "Right penalty box",
   "left-goal-area": "Left goal area",
   "right-goal-area": "Right goal area",
   custom: "Custom points",
+  camera: "Lined up on the footage",
 };
-
-/** A fresh calibration of a preset, at the preset's starting positions. */
-export const starterCalibration = (preset: Exclude<PitchPreset, "custom">): PitchCalibration => ({
-  preset,
-  points: PRESET_POINTS[preset].map(({ pitch, start }) => ({ image: [start[0], start[1]], pitch: [pitch[0], pitch[1]] })),
-});
-
-/** The marking names of a calibration's points (custom points are numbered). */
-export const pointLabels = (calibration: PitchCalibration): string[] =>
-  calibration.preset === "custom"
-    ? calibration.points.map((point, index) => `Point ${index + 1} (${round2(point.pitch[0])} m, ${round2(point.pitch[1])} m)`)
-    : PRESET_POINTS[calibration.preset].map((point) => point.label);
-
-const round2 = (value: number): number => Math.round(value * 100) / 100;
 
 // ---------- linear algebra ----------
 
@@ -338,12 +337,19 @@ export const pitchMarkings = (): Vec2[][] => {
   return lines;
 };
 
+/** The centre spot and both penalty spots (metres). */
+export const PITCH_SPOTS: readonly Vec2[] = [
+  [PITCH_LENGTH / 2, MID_Y],
+  [11, MID_Y],
+  [PITCH_LENGTH - 11, MID_Y],
+];
+
 /**
- * The pitch's painted markings and a faint 5-metre grid, projected into the
+ * The pitch's painted markings (spots as single points) and a faint 5-metre grid, projected into the
  * picture (image polylines) - the editor draws them over the frame so the
  * analyst can see whether the calibration sits on the real lines.
  */
-export const pitchGuides = (mapping: PitchMapping): { markings: Vec2[][]; grid: Vec2[][] } => {
+export const pitchGuides = (mapping: PitchMapping): { markings: Vec2[][]; grid: Vec2[][]; spots: Vec2[] } => {
   const L = PITCH_LENGTH;
   const W = PITCH_WIDTH;
   const markings: Vec2[][] = [];
@@ -352,5 +358,9 @@ export const pitchGuides = (mapping: PitchMapping): { markings: Vec2[][]; grid: 
   const grid: Vec2[][] = [];
   for (let gx = 5; gx < L; gx += 5) add([[gx, 0], [gx, W]], grid, 16);
   for (let gy = 4; gy < W; gy += 5) add([[0, gy], [L, gy]], grid, 24);
-  return { markings, grid };
+  const spots = PITCH_SPOTS.flatMap((spot) => {
+    const at = project(mapping.toImage, spot);
+    return at === null ? [] : [at];
+  });
+  return { markings, grid, spots };
 };

@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { cameraAt, clampCamera, FULL_FRAME, pointsAt, round4, type CameraRect, type ClipEdit, type EditItem, type Point, type Style } from "../../shared/clip-edit";
-import { calibrationProblem, pitchGuides, pitchMapping, pointLabels, type PitchCalibration, type Vec2 } from "../../shared/clip-pitch";
+import { pitchGuides, pitchMapping, project, type PitchCalibration, type PitchCamera, type Vec2 } from "../../shared/clip-pitch";
+import { cameraProject, cameraRay, nudge, PIN_POINTS, solvePins, turnTowards, zoomAt, zoomKeeping, type Pin, type Vec3 } from "../../shared/clip-pitch-camera";
 import { renderScene, type Lens } from "../../shared/clip-scene";
 import type { Timeline } from "../../shared/clip-timeline";
 import { Moments3d } from "../scene3d/runtime";
 import { ensureSceneFont, Scene3dView } from "../scene3d/view";
 import type { EditorClock } from "./clock";
-import { calibrationOf, createItem, setPointsAt, stampCalibration, updateItem, withCalibration, type Selection } from "./editState";
+import { calibrationCamera, withCamera, type CalibrationUi } from "./calibrate";
+import { calibrationOf, createItem, setPointsAt, updateItem, type Selection } from "./editState";
 import type { Tool } from "./tools";
 
 /**
@@ -19,10 +21,14 @@ import type { Tool } from "./tools";
  * through the camera rect into frame units, so a drawing lands where it
  * was drawn.
  *
- * With a camera key selected, or the pitch calibration (its four draggable
- * points over the projected pitch markings and a faint 5 m grid), the
- * stage shows the whole uncropped frame instead, so the zoom or the fit
- * can be placed.
+ * With a camera key selected, or the pitch calibration, the stage shows
+ * the whole uncropped frame instead, so the zoom or the fit can be placed.
+ * Calibrating (ticket scl-45d.5) draws the whole pitch - markings, spots
+ * and a faint 5 m grid - as the calibration's camera sees it, and every
+ * pointer gesture moves that camera: drag pans and tilts it (what was
+ * under the pointer stays under it), scroll or pinch zooms about the
+ * pointer, Alt + arrows and Alt + -/= nudge, and in pin mode a marking
+ * point is dragged onto the footage while the other pins hold.
  *
  * Inside a 3D moment the 3D picture (src/scene3d/view.ts, the same drawing
  * the render uses) lies over all of that at the clip's own size, scaled to
@@ -46,7 +52,9 @@ type Drag =
   | { type: "radius"; id: string; key: string }
   | { type: "camera-move"; index: number; start: Point; base: { x: number; y: number; w: number }; key: string }
   | { type: "camera-size"; index: number; base: { x: number; y: number; w: number }; key: string }
-  | { type: "pitch-point"; index: number; key: string }
+  | { type: "cal-pan"; camera: PitchCamera; direction: Vec3; key: string }
+  | { type: "cal-pin"; camera: PitchCamera; pin: number; held: Pin[]; key: string }
+  | { type: "cal-pinch"; camera: PitchCamera; direction: Vec3; distance: number; key: string }
   | { type: "draw"; points: Point[] }
   | { type: "pen"; points: Point[] };
 
@@ -77,6 +85,9 @@ type Props = {
   moments3d: Moments3d;
   /** The clip's own pixel size: the 3D picture is drawn at it. */
   clipSize: Size;
+  /** The calibration tool's pin mode and pins. */
+  calibrationUi: CalibrationUi;
+  setCalibrationUi: (ui: CalibrationUi) => void;
 };
 
 const HANDLE_R = 6;
@@ -105,6 +116,8 @@ export const Stage = ({
   videoRef,
   moments3d,
   clipSize,
+  calibrationUi,
+  setCalibrationUi,
 }: Props) => {
   const threeRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -113,6 +126,8 @@ export const Stage = ({
   const lensesRef = useRef<HTMLDivElement>(null);
   const video = useRef<HTMLVideoElement | null>(null);
   const drag = useRef<Drag | null>(null);
+  // The pointers down on the stage while calibrating (two make a pinch), in frame units.
+  const pointers = useRef(new Map<number, Point>());
   // Multi-point drafts (connected line, zone): the clicked points and the pointer.
   const [multi, setMulti] = useState<{ points: Point[]; hover: Point | null } | null>(null);
   // Drag drafts are drawn through the shared renderer too, so they look final.
@@ -122,8 +137,9 @@ export const Stage = ({
   const fullFrame = selection?.kind === "camera" || selection?.kind === "pitch";
   // Inside a 3D moment, paused, editing on the footage: the 3D steps aside for the footage frame of its instant.
   const footageIn3d = !playing && (tool.gesture !== "none" || fullFrame);
-  const live = useRef({ doc, timeline, selection, size, moments3d, clipSize, fullFrame, footageIn3d, playing });
-  live.current = { doc, timeline, selection, size, moments3d, clipSize, fullFrame, footageIn3d, playing };
+  const aspect = clipSize.width / clipSize.height;
+  const live = useRef({ doc, timeline, selection, size, moments3d, clipSize, fullFrame, footageIn3d, playing, change, seal, aspect });
+  live.current = { doc, timeline, selection, size, moments3d, clipSize, fullFrame, footageIn3d, playing, change, seal, aspect };
 
   // The picture, every frame.
   useEffect(() => {
@@ -186,6 +202,8 @@ export const Stage = ({
   const threeShown = inThree && !footageIn3d;
   const editing = !threeShown;
   const selectedItem = selection?.kind === "item" ? (doc.items.find((item) => item.id === selection.id) ?? null) : null;
+  // The calibration being lined up (only while it can be edited: paused, on the footage).
+  const calibrating = editing && selection?.kind === "pitch" ? (calibrationOf(doc, selection.ref) ?? null) : null;
 
   /** The part of the frame on screen: the camera crop at the playhead, or the whole frame. */
   const view: CameraRect = fullFrame ? FULL_FRAME : cameraAt(doc, now);
@@ -237,10 +255,26 @@ export const Stage = ({
       capture();
       return;
     }
-    const pitchHandle = target.closest("[data-pitch]");
-    if (pitchHandle !== null && selection?.kind === "pitch" && calibrationOf(doc, selection.ref) !== undefined) {
-      drag.current = { type: "pitch-point", index: Number(pitchHandle.getAttribute("data-pitch")), key };
+    if (calibrating !== null) {
+      // Calibrating: every gesture on the stage moves the calibration's camera.
+      pointers.current.set(event.pointerId, point);
       capture();
+      const camera = calibrationCamera(calibrating, aspect).camera;
+      if (pointers.current.size >= 2) {
+        const [a, b] = [...pointers.current.values()] as [Point, Point];
+        const middle: Point = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+        drag.current = { type: "cal-pinch", camera, direction: cameraRay(camera, middle), distance: Math.max(1e-4, spread(a, b, aspect)), key };
+        return;
+      }
+      const pinTarget = calibrationUi.pinMode ? target.closest("[data-pin]") : null;
+      if (pinTarget !== null) {
+        const pin = Number(pinTarget.getAttribute("data-pin"));
+        const held = heldPins(camera, calibrationUi.pins.filter((index) => index !== pin));
+        if (!calibrationUi.pins.includes(pin)) setCalibrationUi({ ...calibrationUi, pins: [...calibrationUi.pins, pin] });
+        drag.current = { type: "cal-pin", camera, pin, held, key };
+        return;
+      }
+      drag.current = { type: "cal-pan", camera, direction: cameraRay(camera, point), key };
       return;
     }
     const cameraHandle = target.closest("[data-camera]");
@@ -310,9 +344,29 @@ export const Stage = ({
     const now = clock.moment().source;
     const point = toFrame(event);
     if (multi !== null) setMulti({ ...multi, hover: point });
+    if (pointers.current.has(event.pointerId)) pointers.current.set(event.pointerId, point);
     const current = drag.current;
     if (current === null) return;
+    const lineUp = (camera: PitchCamera, key: string) => {
+      if (selection?.kind !== "pitch") return;
+      // A camera that sees too little of the pitch to store is refused: the pitch stays where it was.
+      const next = withCamera(doc, selection.ref, camera, now);
+      if (next !== null) change(next, { coalesce: key });
+    };
     switch (current.type) {
+      case "cal-pan":
+        lineUp(turnTowards(current.camera, current.direction, point), current.key);
+        return;
+      case "cal-pin":
+        lineUp(solvePins(current.camera, [{ pitch: PIN_POINTS[current.pin]!.pitch, image: point }, ...current.held]), current.key);
+        return;
+      case "cal-pinch": {
+        if (pointers.current.size < 2) return;
+        const [a, b] = [...pointers.current.values()] as [Point, Point];
+        const middle: Point = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+        lineUp(zoomKeeping(current.camera, spread(a, b, aspect) / current.distance, current.direction, middle), current.key);
+        return;
+      }
       case "draw":
         current.points = [current.points[0]!, point];
         setDraft([...current.points]);
@@ -356,22 +410,6 @@ export const Stage = ({
         change(updateItem(doc, current.id, (candidate) => ({ ...candidate, radius: round4(radius) })), { coalesce: current.key });
         return;
       }
-      case "pitch-point": {
-        if (selection?.kind !== "pitch") return;
-        const ref = selection.ref;
-        const pitch = calibrationOf(doc, ref);
-        if (pitch === undefined) return;
-        const image: Vec2 = [Math.min(1.5, Math.max(-0.5, point[0])), Math.min(1.5, Math.max(-0.5, point[1]))];
-        const next: PitchCalibration = {
-          ...pitch,
-          points: pitch.points.map((entry, index) => (index === current.index ? { ...entry, image } : entry)),
-        };
-        // A point dragged across another (a mirrored or folded shape) cannot be a pitch: it stays put.
-        if (calibrationProblem(next) !== null) return;
-        // The points now match the frame on screen: the calibration is stamped with this moment.
-        change(withCalibration(doc, ref, stampCalibration(doc, ref, next, now)), { coalesce: current.key });
-        return;
-      }
       case "camera-move":
       case "camera-size": {
         const next =
@@ -392,8 +430,18 @@ export const Stage = ({
     }
   };
 
-  const onPointerUp = () => {
+  const onPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
     const current = drag.current;
+    pointers.current.delete(event.pointerId);
+    // A pinch that lost one finger carries on as a drag with the other, from where the pitch is now.
+    if (current?.type === "cal-pinch" && pointers.current.size === 1 && calibrating !== null) {
+      const [rest] = [...pointers.current.values()] as [Point];
+      const camera = calibrationCamera(calibrating, aspect).camera;
+      seal();
+      drag.current = { type: "cal-pan", camera, direction: cameraRay(camera, rest), key: `drag-${++dragSerial}` };
+      return;
+    }
+    if (pointers.current.size > 0 && current?.type.startsWith("cal-")) return;
     drag.current = null;
     if (current === null) return;
     const now = clock.moment().source;
@@ -439,6 +487,70 @@ export const Stage = ({
     return () => window.removeEventListener("keydown", onKey, true);
   });
 
+  // Calibrating: scroll zooms about the pointer, Alt + arrows move the pitch (Shift: ten times as far), Alt + - / = zoom.
+  // A burst of wheel steps or key presses is one undo step; each step builds on the last one's camera (React may not have re-rendered between them).
+  const calibratingRef = calibrating === null || selection?.kind !== "pitch" ? null : selection.ref;
+  // Pointers left over from another selection would turn the next press into a pinch.
+  useEffect(() => pointers.current.clear(), [calibratingRef]);
+  useEffect(() => {
+    const element = stageRef.current;
+    if (calibratingRef === null || element === null) return;
+    let burst: { key: string; camera: PitchCamera } | null = null;
+    let timer = 0;
+    const step = (update: (camera: PitchCamera) => PitchCamera) => {
+      const { doc: current, change: commit, seal: close, aspect: currentAspect } = live.current;
+      const calibration = calibrationOf(current, calibratingRef);
+      if (calibration === undefined) return;
+      clock.pause();
+      const start = burst?.camera ?? calibrationCamera(calibration, currentAspect).camera;
+      const key = burst?.key ?? `burst-${++dragSerial}`;
+      const camera = update(start);
+      const next = withCamera(current, calibratingRef, camera, clock.moment().source);
+      if (next !== null) {
+        commit(next, { coalesce: key });
+        burst = { key, camera };
+      }
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        burst = null;
+        close();
+      }, 450);
+    };
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      const rect = element.getBoundingClientRect();
+      if (rect.width === 0) return;
+      const point: Vec2 = [(event.clientX - rect.left) / rect.width, (event.clientY - rect.top) / rect.height];
+      const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1);
+      // A trackpad pinch arrives as a wheel with Ctrl held, in small steps.
+      const factor = Math.exp(-delta * (event.ctrlKey ? 0.01 : 0.0015));
+      step((camera) => zoomAt(camera, factor, point));
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (!event.altKey || event.metaKey || event.ctrlKey) return;
+      const target = event.target as HTMLElement | null;
+      if (target !== null && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) return;
+      // One pixel of a 1280-wide picture (ten with Shift).
+      const px = (event.shiftKey ? 10 : 1) / 1280;
+      const moves: Record<string, Vec2> = { ArrowLeft: [-px, 0], ArrowRight: [px, 0], ArrowUp: [0, -px * live.current.aspect], ArrowDown: [0, px * live.current.aspect] };
+      const move = moves[event.code];
+      const zoom = event.code === "Equal" || event.code === "NumpadAdd" ? 1 : event.code === "Minus" || event.code === "NumpadSubtract" ? -1 : 0;
+      if (move === undefined && zoom === 0) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (move !== undefined) step((camera) => nudge(camera, move));
+      else step((camera) => zoomAt(camera, (event.shiftKey ? 1.1 : 1.01) ** zoom, [0.5, 0.5]));
+    };
+    element.addEventListener("wheel", onWheel, { passive: false });
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      element.removeEventListener("wheel", onWheel);
+      window.removeEventListener("keydown", onKey, true);
+      window.clearTimeout(timer);
+      if (burst !== null) live.current.seal();
+    };
+  }, [calibratingRef, clock]);
+
   // A tool change abandons a half-drawn shape.
   useEffect(() => {
     setMulti(null);
@@ -472,13 +584,12 @@ export const Stage = ({
 
   const selectedPoints = selectedItem !== null ? pointsAt(selectedItem, now).map(toPx) : [];
   const cameraKey = selection?.kind === "camera" ? doc.camera[selection.index] : undefined;
-  const calibrating = selection?.kind === "pitch" ? (calibrationOf(doc, selection.ref) ?? null) : null;
   const showHandles = editing && !playing;
 
   return (
     <div
       ref={stageRef}
-      className={`ce-stage${tool.gesture !== "none" && editing ? " is-drawing" : ""}`}
+      className={`ce-stage${calibrating !== null ? " is-calibrating" : tool.gesture !== "none" && editing ? " is-drawing" : ""}`}
       style={{ width: size.width, height: size.height }}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
@@ -528,7 +639,7 @@ export const Stage = ({
               />
             </g>
           ) : null}
-          {calibrating !== null ? <PitchHandles calibration={calibrating} size={size} /> : null}
+          {calibrating !== null ? <PitchGuides calibration={calibrating} size={size} ui={calibrationUi} /> : null}
           {selectedItem !== null && selectedPoints.length > 0 ? (
             <g>
               <SelectionBox points={selectedPoints} />
@@ -552,35 +663,58 @@ export const Stage = ({
   );
 };
 
-/** The calibration's four points over the projected pitch: markings, a faint 5 m grid, numbered handles. */
-const PitchHandles = ({ calibration, size }: { calibration: PitchCalibration; size: Size }) => {
+/** Picture-height distance between two frame points (x scaled by the aspect), for a pinch. */
+const spread = (a: Point, b: Point, aspect: number): number => Math.hypot((a[0] - b[0]) * aspect, a[1] - b[1]);
+
+/** Pins held during a pin drag: each pinned marking point where the camera shows it now. */
+const heldPins = (camera: PitchCamera, pins: number[]): Pin[] =>
+  pins.flatMap((index) => {
+    const pitch = PIN_POINTS[index]?.pitch;
+    if (pitch === undefined) return [];
+    const image = cameraProject(camera, pitch);
+    return image === null ? [] : [{ pitch, image }];
+  });
+
+/**
+ * The calibration as the camera sees it: the pitch's markings, spots and a
+ * faint 5 m grid, running past the frame's edges where the pitch carries
+ * on; in pin mode the marking points that can be pinned (filled when
+ * pinned).
+ */
+const PitchGuides = ({ calibration, size, ui }: { calibration: PitchCalibration; size: Size; ui: CalibrationUi }) => {
   const mapping = pitchMapping(calibration);
   const guides = mapping === null ? null : pitchGuides(mapping);
   const path = (lines: Vec2[][]) => lines.map((line) => line.map(([x, y], index) => `${index === 0 ? "M" : "L"}${(x * size.width).toFixed(1)} ${(y * size.height).toFixed(1)}`).join(" ")).join(" ");
-  const labels = pointLabels(calibration);
   return (
     <g className="ce-pitch">
       {guides !== null ? (
         <>
           <path className="ce-pitch-grid" d={path(guides.grid)} />
           <path className="ce-pitch-lines" d={path(guides.markings)} />
+          {guides.spots.map(([x, y], index) => (
+            <circle key={index} className="ce-pitch-spot" cx={x * size.width} cy={y * size.height} r={2.5} />
+          ))}
         </>
       ) : null}
-      {calibration.points.map((point, index) => {
-        const x = point.image[0] * size.width;
-        const y = point.image[1] * size.height;
-        return (
-          <g key={index} data-pitch={index} className="ce-pitch-point">
-            <circle className="ce-handle is-pitch" cx={x} cy={y} r={9} />
-            <text x={x} y={y + 4} textAnchor="middle">
-              {index + 1}
-            </text>
-            <text className="ce-pitch-label" x={x} y={y - 15} textAnchor="middle">
-              {labels[index]}
-            </text>
-          </g>
-        );
-      })}
+      {ui.pinMode && mapping !== null
+        ? PIN_POINTS.map((point, index) => {
+            const at = project(mapping.toImage, point.pitch);
+            if (at === null || at[0] < -0.01 || at[0] > 1.01 || at[1] < -0.01 || at[1] > 1.01) return null;
+            const pinned = ui.pins.includes(index);
+            const x = at[0] * size.width;
+            const y = at[1] * size.height;
+            return (
+              <g key={index} data-pin={index} className={`ce-pin${pinned ? " is-pinned" : ""}`} aria-label={point.label}>
+                <circle className="ce-pin-hit" cx={x} cy={y} r={12} />
+                <circle className="ce-pin-dot" cx={x} cy={y} r={pinned ? 6 : 5} />
+                {/* Named on hover (and while dragged, the pointer stays on it); kept inside the frame near its edges. */}
+                <text x={x} y={y < 24 ? y + 22 : y - 12} textAnchor={x < 140 ? "start" : x > size.width - 140 ? "end" : "middle"}>
+                  {point.label}
+                </text>
+              </g>
+            );
+          })
+        : null}
     </g>
   );
 };

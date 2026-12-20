@@ -21,16 +21,9 @@ import {
   type SlowRate,
   type Style,
 } from "../../shared/clip-edit";
-import {
-  calibrationProblem,
-  PITCH_PRESETS,
-  pointLabels,
-  PRESET_LABEL,
-  PRESET_POINTS,
-  starterCalibration,
-  type PitchCalibration,
-  type PitchPreset,
-} from "../../shared/clip-pitch";
+import { PRESET_LABEL, type PitchCalibration, type PitchCamera } from "../../shared/clip-pitch";
+import { moveAround, PIN_POINTS, rollBy, stanceOf, startingCamera, STARTING_VIEW_LABEL, STARTING_VIEWS, zoomAt, type StartingView } from "../../shared/clip-pitch-camera";
+import { calibrationCamera, withCamera, type CalibrationUi } from "./calibrate";
 import {
   addCalibrationAt,
   addKeyframeAt,
@@ -45,7 +38,6 @@ import {
   followersOf,
   moveFreeze,
   updateItem,
-  withCalibration,
   withoutCalibration,
   type Selection,
 } from "./editState";
@@ -80,6 +72,11 @@ type Props = {
   onTracked: () => void;
   /** The director agent saved a moment's scene entry: the scene (and tracking) reload. */
   onDirected: () => void;
+  /** The clip picture's width over its height (the calibration's camera is lined up on it). */
+  aspect: number;
+  /** The calibration tool's pin mode and pins. */
+  calibrationUi: CalibrationUi;
+  setCalibrationUi: (ui: CalibrationUi) => void;
 };
 
 const FILLABLE = new Set(["ellipse", "rect", "zone", "chain", "spotlight"]);
@@ -217,7 +214,7 @@ const PanelHead = ({ title, onDelete, extra }: { title: string; onDelete?: () =>
   </header>
 );
 
-const ItemPanel = ({ doc, item, now, duration, focusText, change, select, seal, seek, actions }: Props & { item: EditItem }) => {
+const ItemPanel = ({ doc, item, now, duration, focusText, change, select, seal, seek, actions, aspect }: Props & { item: EditItem }) => {
   const textRef = useRef<HTMLTextAreaElement & HTMLInputElement>(null);
   useEffect(() => {
     if (focusText > 0) {
@@ -332,7 +329,7 @@ const ItemPanel = ({ doc, item, now, duration, focusText, change, select, seal, 
           label="On pitch"
           hint={
             doc.pitch === undefined
-              ? "Calibrate the pitch first: four points on the pitch markings."
+              ? "Calibrate the pitch first: line its markings up with the footage."
               : item.plane === "pitch"
                 ? "Lies flat on the grass, in perspective."
                 : "Drawn flat on the picture."
@@ -349,7 +346,7 @@ const ItemPanel = ({ doc, item, now, duration, focusText, change, select, seal, 
               type="button"
               className="ce-mini"
               onClick={() => {
-                const added = addCalibrationAt(doc, now);
+                const added = addCalibrationAt(doc, now, aspect);
                 if (added !== null) change(added.doc, { selection: { kind: "pitch", ref: added.ref } });
               }}
             >
@@ -914,18 +911,35 @@ const NotePanel = ({ doc, index, duration, focusText, change, seal, actions }: P
   );
 };
 
-const PitchPanel = ({ doc, calibration, calRef, now, change, select, seek }: Props & { calibration: PitchCalibration; calRef: number }) => {
-  const labels = pointLabels(calibration);
+/**
+ * The calibration panel (ticket scl-45d.5): how to line the pitch up, when
+ * it was set, starting views, the camera controls for fine work, pins and
+ * Reset. Every control moves the calibration's camera and stores it back
+ * as four points, stamped with the moment on screen.
+ */
+const PitchPanel = ({ doc, calibration, calRef, now, change, select, seek, aspect, calibrationUi, setCalibrationUi }: Props & { calibration: PitchCalibration; calRef: number }) => {
   const onPitch = doc.items.filter((item) => item.plane === "pitch").length;
   const all = calibrationRefs(doc);
   const position = all.findIndex((entry) => entry.ref === calRef) + 1;
-  const setPreset = (preset: Exclude<PitchPreset, "custom">) => {
-    const pitch = PRESET_POINTS[preset].map((point) => point.pitch);
-    const kept: PitchCalibration = { ...calibration, preset, points: calibration.points.map((point, index) => ({ image: point.image, pitch: [pitch[index]![0], pitch[index]![1]] })) };
-    // The dragged points stay where they are when they still make a pitch; otherwise the preset starts fresh.
-    const fresh: PitchCalibration = calibration.at === undefined ? starterCalibration(preset) : { ...starterCalibration(preset), at: calibration.at };
-    change(withCalibration(doc, calRef, calibrationProblem(kept) === null ? kept : fresh));
+  const previous = position >= 2 ? all[position - 2]!.calibration : null;
+  const [lastStart, setLastStart] = useState<StartingView>("centre-circle");
+  const current = calibrationCamera(calibration, aspect);
+  const stance = stanceOf(current.camera);
+  /** Lines the calibration up with `camera`; false when the camera sees too little of the pitch to store. */
+  const apply = (camera: PitchCamera | null, coalesce?: string): boolean => {
+    if (camera === null) return false;
+    const next = withCamera(doc, calRef, camera, now);
+    if (next === null) return false;
+    change(next, coalesce === undefined ? {} : { coalesce });
+    return true;
   };
+  const start = (view: StartingView) => {
+    setLastStart(view);
+    setCalibrationUi({ ...calibrationUi, pins: [] });
+    apply(startingCamera(view, aspect));
+  };
+  const previousCamera = previous === null ? null : calibrationCamera(previous, aspect);
+  const pinned = calibrationUi.pins.filter((index) => PIN_POINTS[index] !== undefined);
   return (
     <div className="ce-panel">
       <PanelHead
@@ -938,11 +952,22 @@ const PitchPanel = ({ doc, calibration, calRef, now, change, select, seek }: Pro
         }
       />
       <p className="ce-help">
-        Drag the four numbered points onto the pitch markings they name, on the frame shown. The yellow lines are the pitch as the calibration sees it: when they
-        sit on the painted lines, drawings switched to On pitch lie flat on the grass. Moving a point sets this calibration to the moment on screen. When the
-        camera pans, zooms or cuts away, add another calibration where the view has changed: each one applies from its moment until the next.
+        Drag the pitch so its lines sit on the painted lines; scroll or pinch to zoom. Start from the view closest to the footage, then use the camera controls or pins
+        for the last few pixels. When the yellow lines sit on the painted ones, drawings switched to On pitch lie flat on the grass. Where the camera pans, zooms or
+        cuts away, add another calibration: each one applies from its moment until the next.
       </p>
-      <Field label="Set at" hint={calibration.at === undefined ? "No moment yet: move a point to set it to the playhead." : undefined}>
+      {current.source === "fitted" ? (
+        <p className="ce-help">
+          Set with four points by the earlier tool: it shows exactly as before, and moving it continues from the camera that matches it
+          {current.gapPx >= 0.5 ? ` (within ${current.gapPx.toFixed(1)} px)` : ""}.
+        </p>
+      ) : current.source === "unfit" ? (
+        <p className="ce-help is-warning">
+          These four points do not match any real camera, so a move cannot continue from where the pitch is drawn: the first move starts from the centre circle view.
+          Pick the starting view closest to the footage first.
+        </p>
+      ) : null}
+      <Field label="Set at" hint={calibration.at === undefined ? "No moment yet: moving the pitch sets it to the playhead." : undefined}>
         {calibration.at === undefined ? (
           <span className="ce-stat">Clip start</span>
         ) : (
@@ -956,29 +981,101 @@ const PitchPanel = ({ doc, calibration, calRef, now, change, select, seek }: Pro
           </button>
         ) : null}
       </Field>
-      <Field label="Markings">
-        <select
-          value={calibration.preset}
-          onChange={(event) => {
-            const preset = event.target.value as PitchPreset;
-            if (preset !== "custom") setPreset(preset);
-          }}
-        >
-          {PITCH_PRESETS.filter((preset) => preset !== "custom" || calibration.preset === "custom").map((preset) => (
-            <option key={preset} value={preset}>
-              {PRESET_LABEL[preset]}
-            </option>
-          ))}
-        </select>
-      </Field>
-      <ol className="ce-pitch-list">
-        {labels.map((label, index) => (
-          <li key={index}>
-            <span className="ce-pitch-num">{index + 1}</span>
-            {label}
-          </li>
+      <h3 className="ce-subhead">Start from</h3>
+      <div className="ce-add-grid">
+        {STARTING_VIEWS.map((view) => (
+          <button key={view} type="button" onClick={() => start(view)}>
+            {STARTING_VIEW_LABEL[view]}
+          </button>
         ))}
-      </ol>
+        {previous !== null && previousCamera !== null ? (
+          <button
+            type="button"
+            disabled={previousCamera.source === "unfit"}
+            title={previousCamera.source === "unfit" ? "The previous calibration does not match a camera" : "The previous calibration's view"}
+            onClick={() => {
+              setCalibrationUi({ ...calibrationUi, pins: [] });
+              apply(previousCamera.camera);
+            }}
+          >
+            Previous calibration
+          </button>
+        ) : null}
+      </div>
+      <h3 className="ce-subhead">Camera</h3>
+      <CameraControl
+        label="Zoom"
+        value={`${lensOf(current.camera.fov)} mm`}
+        hint="Lens length, as on a full-frame camera: longer is closer"
+        step={0.05}
+        perPixel={0.004}
+        apply={(amount, key) => apply(zoomAt(current.camera, Math.exp(amount), [0.5, 0.5]), key)}
+      />
+      <CameraControl
+        label="Steepness"
+        value={stance === null ? "-" : `${degrees(stance.steepness)}°`}
+        hint="How steeply the camera looks down"
+        step={1}
+        perPixel={0.1}
+        disabled={stance === null}
+        apply={(amount, key) => apply(moveAround(current.camera, { steepness: amount }), key)}
+      />
+      <CameraControl
+        label="Side"
+        value={stance === null ? "-" : `${degrees(stance.turn)}°`}
+        hint="Which way round the pitch the camera stands (the lines turn)"
+        step={2}
+        perPixel={0.2}
+        disabled={stance === null}
+        apply={(amount, key) => apply(moveAround(current.camera, { turn: amount }), key)}
+      />
+      <CameraControl
+        label="Distance"
+        value={stance === null ? "-" : `${stance.distance.toFixed(0)} m`}
+        hint="Further away flattens the perspective (the picture keeps its size)"
+        step={0.05}
+        perPixel={0.003}
+        disabled={stance === null}
+        apply={(amount, key) => apply(moveAround(current.camera, { distance: Math.exp(amount) }), key)}
+      />
+      <CameraControl
+        label="Roll"
+        value={`${degrees(current.camera.roll)}°`}
+        hint="Turns the picture round its middle"
+        step={0.5}
+        perPixel={0.05}
+        apply={(amount, key) => apply(rollBy(current.camera, amount), key)}
+      />
+      <p className="ce-field-hint">Drag a value sideways, press − and +, or focus it and use the arrow keys (Shift: more). On the picture: Alt + arrows move the pitch, Alt + − and = zoom.</p>
+      <h3 className="ce-subhead">Pins</h3>
+      <Field label="Pin points">
+        <Toggle label="Pin points" on={calibrationUi.pinMode} onChange={(on) => setCalibrationUi({ ...calibrationUi, pinMode: on })} />
+      </Field>
+      <p className="ce-help">
+        {calibrationUi.pinMode
+          ? "The pitch's corners, spots and box corners show as dots. Drag a dot onto that point in the footage: pinned dots hold while you place the next. Two pins also fix the zoom and roll, three or more the whole camera."
+          : "For fine alignment: pin marking points you can see onto the footage, and the rest of the pitch follows."}
+      </p>
+      {pinned.length > 0 ? (
+        <ul className="ce-pins">
+          {pinned.map((index) => (
+            <li key={index}>
+              <span>{PIN_POINTS[index]!.label}</span>
+              <button
+                type="button"
+                className="ce-mini"
+                aria-label={`Unpin ${PIN_POINTS[index]!.label}`}
+                onClick={() => setCalibrationUi({ ...calibrationUi, pins: calibrationUi.pins.filter((pin) => pin !== index) })}
+              >
+                Unpin
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      <button type="button" className="ce-wide" onClick={() => start(lastStart)}>
+        Reset to the {STARTING_VIEW_LABEL[lastStart].toLowerCase()} view
+      </button>
       <p className="ce-stat">
         {onPitch === 0 ? "No drawing is on the pitch yet: select one and switch On pitch." : `${onPitch} drawing${onPitch === 1 ? "" : "s"} on the pitch.`}
       </p>
@@ -986,7 +1083,88 @@ const PitchPanel = ({ doc, calibration, calRef, now, change, select, seek }: Pro
   );
 };
 
-const EditPanel = ({ doc, now, duration, outputDuration, tool, change, select, seal, seek, actions }: Props) => {
+/** An angle to one decimal, never "-0.0". */
+const degrees = (value: number): string => (Math.abs(value) < 0.05 ? 0 : value).toFixed(1);
+
+/** The full-frame lens length (24 mm picture height) giving a vertical field of view, so Zoom reads bigger as it gets closer. */
+const lensOf = (fov: number): string => {
+  const mm = 12 / Math.tan((fov * Math.PI) / 360);
+  return mm < 100 ? mm.toFixed(1) : mm.toFixed(0);
+};
+
+let controlSerial = 0;
+
+/**
+ * One camera value for fine work: drag it sideways (one undo step per
+ * drag), press − or +, or focus it and use the arrow keys (one undo step
+ * while focused). `apply` gets the change from the value at the start of
+ * the gesture and returns false when the result cannot be stored.
+ */
+const CameraControl = ({
+  label,
+  value,
+  hint,
+  step,
+  perPixel,
+  disabled = false,
+  apply,
+}: {
+  label: string;
+  value: string;
+  hint: string;
+  step: number;
+  perPixel: number;
+  disabled?: boolean;
+  apply: (amount: number, key?: string) => boolean;
+}) => {
+  // A drag applies its whole movement to the camera as it was when the drag began.
+  const scrub = useRef<{ x: number; key: string; apply: (amount: number, key?: string) => boolean } | null>(null);
+  const focusKey = useRef<string | null>(null);
+  return (
+    <div className={`ce-cam-control${disabled ? " is-disabled" : ""}`} title={hint}>
+      <span className="ce-field-label">{label}</span>
+      <button type="button" className="ce-mini" disabled={disabled} aria-label={`${label} less`} onClick={() => apply(-step)}>
+        −
+      </button>
+      <span
+        className="ce-cam-value"
+        role="slider"
+        tabIndex={disabled ? -1 : 0}
+        aria-label={label}
+        aria-valuetext={value}
+        aria-disabled={disabled}
+        onPointerDown={(event) => {
+          if (disabled || event.button !== 0) return;
+          event.currentTarget.setPointerCapture(event.pointerId);
+          scrub.current = { x: event.clientX, key: `control-${++controlSerial}`, apply };
+        }}
+        onPointerMove={(event) => {
+          const current = scrub.current;
+          if (current === null) return;
+          current.apply((event.clientX - current.x) * perPixel, current.key);
+        }}
+        onPointerUp={() => (scrub.current = null)}
+        onPointerCancel={() => (scrub.current = null)}
+        onFocus={() => (focusKey.current = `control-${++controlSerial}`)}
+        onBlur={() => (focusKey.current = null)}
+        onKeyDown={(event) => {
+          if (disabled) return;
+          const direction = event.key === "ArrowRight" || event.key === "ArrowUp" ? 1 : event.key === "ArrowLeft" || event.key === "ArrowDown" ? -1 : 0;
+          if (direction === 0) return;
+          event.preventDefault();
+          apply(direction * (event.shiftKey ? step : step / 5), focusKey.current ?? undefined);
+        }}
+      >
+        {value}
+      </span>
+      <button type="button" className="ce-mini" disabled={disabled} aria-label={`${label} more`} onClick={() => apply(step)}>
+        +
+      </button>
+    </div>
+  );
+};
+
+const EditPanel = ({ doc, now, duration, outputDuration, tool, change, select, seal, seek, actions, aspect }: Props) => {
   const setTrim = (field: "start" | "end", value: number) => {
     const trim = field === "start" ? { ...doc.trim, start: Math.min(value, doc.trim.end - MIN_TRIM_SECONDS) } : { ...doc.trim, end: Math.max(value, doc.trim.start + MIN_TRIM_SECONDS) };
     change({ ...doc, trim: { start: round3(Math.max(0, trim.start)), end: round3(Math.min(duration, trim.end)) } }, { coalesce: `trim-${field}` });
@@ -1031,7 +1209,7 @@ const EditPanel = ({ doc, now, duration, outputDuration, tool, change, select, s
       </div>
       <h3 className="ce-subhead">Pitch</h3>
       {doc.pitch === undefined ? (
-        <p className="ce-help">Mark four points on the pitch markings, and rings, zones and arrows can lie flat on the grass in perspective.</p>
+        <p className="ce-help">Line the pitch's markings up with the footage, and rings, zones and arrows can lie flat on the grass in perspective.</p>
       ) : (
         <>
           <p className="ce-help">
@@ -1062,7 +1240,7 @@ const EditPanel = ({ doc, now, duration, outputDuration, tool, change, select, s
         className="ce-wide"
         disabled={calibrationRefs(doc).some((entry) => entry.calibration.at !== undefined && Math.abs(entry.calibration.at - now) < 0.0005)}
         onClick={() => {
-          const added = addCalibrationAt(doc, now);
+          const added = addCalibrationAt(doc, now, aspect);
           if (added !== null) change(added.doc, { selection: { kind: "pitch", ref: added.ref } });
         }}
       >
