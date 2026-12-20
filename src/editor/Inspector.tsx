@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { sceneFor, type Scene3d } from "../../shared/clip-scene3d";
+import { sceneFor, type MomentStyle, type PlayerStyle, type Scene3d, type SceneLook } from "../../shared/clip-scene3d";
 import { fetchDirectStatus, fetchTrackStatus, startDirect, startTrack, tracksCover, type DirectStatus, type TrackStatus } from "../api/scene3d";
 import { browsePath } from "../lib/router";
 import {
@@ -72,6 +72,8 @@ type Props = {
   onTracked: () => void;
   /** The director agent saved a moment's scene entry: the scene (and tracking) reload. */
   onDirected: () => void;
+  /** Sets a 3D moment's look or players in its scene entry (made when missing); answers why it did not save, or null. */
+  styleMoment: (moment: { from: number; to: number }, style: MomentStyle) => Promise<string | null>;
   /** The clip picture's width over its height (the calibration's camera is lined up on it). */
   aspect: number;
   /** The calibration tool's pin mode and pins. */
@@ -137,8 +139,22 @@ const Seconds = ({ value, onChange, onDone, min = 0, max }: { value: number; onC
   />
 );
 
-const Segmented = <T extends string | number>({ value, options, onChange }: { value: T; options: readonly { value: T; label: string }[]; onChange: (value: T) => void }) => (
-  <span className="ce-segmented" role="radiogroup">
+const Segmented = <T extends string | number>({
+  value,
+  options,
+  onChange,
+  fill = false,
+  label,
+}: {
+  value: T;
+  options: readonly { value: T; label: string }[];
+  onChange: (value: T) => void;
+  /** Spans the whole panel width, the options sharing it equally. */
+  fill?: boolean;
+  /** The group's accessible name when no visible field label names it. */
+  label?: string;
+}) => (
+  <span className={fill ? "ce-segmented is-fill" : "ce-segmented"} role="radiogroup" aria-label={label}>
     {options.map((option) => (
       <button
         key={String(option.value)}
@@ -699,10 +715,31 @@ const DirectorSection = ({ clipId, from, to, notes, onDirected }: { clipId: stri
   );
 };
 
-const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, scene, onTracked, onDirected }: Props & { index: number }) => {
+const LOOK_OPTIONS: readonly { value: SceneLook; label: string }[] = [
+  { value: "grey", label: "Dark grey" },
+  { value: "grass", label: "Real grass" },
+  { value: "studio", label: "Studio" },
+];
+
+const PLAYER_OPTIONS: readonly { value: PlayerStyle; label: string }[] = [
+  { value: "solid", label: "Solid" },
+  { value: "stick", label: "Stick" },
+];
+
+/** The fields of an entry that only style the moment (the Look and Players pickers write an entry holding nothing else). */
+const STYLE_ONLY = new Set(["from", "to", "look", "players", "grass"]);
+
+const LOOK_HELP: Record<SceneLook, string> = {
+  grey: "A dark-grey analysis pitch, so the cut from the footage clearly reads as entering the 3D analysis.",
+  grass: "Real grass in this clip's own colours and mowing stripes, measured from the footage.",
+  studio: "The earlier dark-navy dashboard world.",
+};
+
+const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, scene, onTracked, onDirected, styleMoment }: Props & { index: number }) => {
   const effect = doc.time[index]!;
   const [status, setStatus] = useState<TrackStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [styleError, setStyleError] = useState<string | null>(null);
   const running = status?.state === "running";
   useEffect(() => {
     let cancelled = false;
@@ -736,6 +773,12 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
     else setError(started.message);
   };
   const percent = running ? Math.round(status.progress * 100) : 0;
+  const look = entry?.look ?? "grey";
+  const players = entry?.players ?? "solid";
+  const style = (next: MomentStyle) => {
+    setStyleError(null);
+    void styleMoment({ from: effect.from, to: effect.to }, next).then(setStyleError);
+  };
   return (
     <div className="ce-panel">
       <PanelHead title="3D moment" onDelete={actions.remove} />
@@ -750,6 +793,17 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
       <Field label="To">
         <Seconds value={effect.to} min={effect.from + 1} max={duration} onChange={(value) => replace("to", { ...effect, to: round3(value) })} onDone={seal} />
       </Field>
+      <h3 className="ce-subhead">Look</h3>
+      <Segmented<SceneLook> fill label="Pitch look" value={look} options={LOOK_OPTIONS} onChange={(value) => style({ look: value })} />
+      <p className="ce-help">{LOOK_HELP[look]}</p>
+      <Field label="Players">
+        <Segmented<PlayerStyle> value={players} options={PLAYER_OPTIONS} onChange={(value) => style({ players: value })} />
+      </Field>
+      {styleError !== null ? (
+        <p className="ce-help is-error" role="alert">
+          {styleError}
+        </p>
+      ) : null}
       <h3 className="ce-subhead">Tracking</h3>
       {running ? (
         <p className="ce-stat" role="status" aria-live="polite">
@@ -777,8 +831,8 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
       </button>
       <h3 className="ce-subhead">Scene</h3>
       <p className="ce-help">
-        {entry === undefined
-          ? "No scene entry: drawn with defaults (every tracked player, the ball and a default camera). Callouts, events and measurements come from the clip's 3D scene (docs/clip-scene3d-format.md)."
+        {entry === undefined || Object.keys(entry).every((key) => STYLE_ONLY.has(key))
+          ? "No scene story yet: drawn with defaults (every tracked player, the ball and a default camera). Callouts, events and measurements come from the clip's 3D scene (docs/clip-scene3d-format.md)."
           : `Scene entry${entry.title !== undefined ? ` "${entry.title}"` : ""}: ${entry.callouts?.length ?? 0} callouts, ${entry.events?.length ?? 0} events, ${entry.measurements?.length ?? 0} measurements.`}
       </p>
       <DirectorSection

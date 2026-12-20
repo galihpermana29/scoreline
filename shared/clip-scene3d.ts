@@ -211,9 +211,10 @@ export type MomentScene = {
   /** The original footage as a small inset; default true. */
   inset?: boolean;
   /**
-   * How the 3D world looks: `grass` (default) a real-grass pitch in the
-   * clip's own colours under soft light; `studio` the earlier dark-navy
-   * dashboard world.
+   * How the 3D world looks: `grey` (default) a dark-grey analysis pitch,
+   * so the cut from the broadcast reads as entering the analysis; `grass`
+   * a real-grass pitch in the clip's own colours under soft light;
+   * `studio` the earlier dark-navy dashboard world.
    */
   look?: SceneLook;
   /** How the players are drawn: `solid` (default) or `stick`. */
@@ -229,11 +230,27 @@ export type MomentScene = {
   transition?: { fade?: number; fly?: number; out?: ShotTransition };
 };
 
-export const SCENE_LOOKS = ["grass", "studio"] as const;
+export const SCENE_LOOKS = ["grey", "grass", "studio"] as const;
 export type SceneLook = (typeof SCENE_LOOKS)[number];
 export type GrassOverride = { base?: string; stripe?: string; axis?: StripeAxis; width?: number; phase?: number };
 
 export type Scene3d = { version: typeof SCENE3D_VERSION; clipId: string; moments: MomentScene[] };
+
+/** How a person styles one 3D moment from the editor: its world and how its players are drawn. */
+export type MomentStyle = { look?: SceneLook; players?: PlayerStyle };
+
+/**
+ * The scene with one 3D moment's look and players set (the editor's Look
+ * and Players pickers): written into the moment's entry (`sceneFor`), or
+ * into a new entry spanning just the moment, with nothing else in it, when
+ * the moment has none yet. Every other entry and field stays as it was.
+ */
+export const withMomentStyle = (scene: Scene3d, moment: Pick<Moment3d, "from" | "to">, style: MomentStyle): Scene3d => {
+  const entry = sceneFor(scene, moment);
+  if (entry !== undefined) return { ...scene, moments: scene.moments.map((candidate) => (candidate === entry ? { ...entry, ...style } : candidate)) };
+  const created: MomentScene = { from: moment.from, to: moment.to, ...style };
+  return { ...scene, moments: [...scene.moments, created].sort((a, b) => a.from - b.from) };
+};
 
 export const emptyScene3d = (clipId: string): Scene3d => ({ version: SCENE3D_VERSION, clipId, moments: [] });
 

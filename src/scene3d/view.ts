@@ -7,7 +7,7 @@ import { pitchMarkings, PITCH_LENGTH, PITCH_WIDTH, type Vec2 } from "../../share
 import { CLIP_FONT_FAMILY, CLIP_FONT_FILE } from "../../shared/clip-scene";
 import type { SceneLook } from "../../shared/clip-scene3d";
 import { insetRect, STYLE, type DrawnMark, type Figure, type PitchLook, type SceneState } from "../../shared/clip-scene3d-state";
-import { GRASS_SKY, GrassWorld, LIGHT_FROM } from "./grass-world";
+import { GRASS_SKY, GREY_SKY, GrassWorld, LIGHT_FROM } from "./grass-world";
 import { ensurePlayerModel, PlayerCrowd, playerModelReady } from "./players";
 
 /**
@@ -55,7 +55,7 @@ export class Scene3dView {
   private readonly materials: LineMaterial[] = [];
   /** The earlier dark-navy dashboard world (`look: "studio"`). */
   private readonly studio = new THREE.Group();
-  /** The real-grass world (the default look). */
+  /** The daylight world: the dark-grey analysis pitch (the default look) or the real grass. */
   private readonly grass: GrassWorld;
   /** The solid players, drawn in their own pass between the grass graphics and the labels. */
   private readonly crowd: PlayerCrowd;
@@ -83,13 +83,13 @@ export class Scene3dView {
     ensurePlayerModel().catch((error: unknown) => console.error("3D players: the player model did not load", error));
   }
 
-  /** Shows the world of a look: the studio, or the grass in the moment's own colours. */
+  /** Shows the world of a look: the dark-grey analysis pitch, the grass in the moment's own colours, or the studio. */
   private applyLook(look: PitchLook): void {
-    const grass = look.style === "grass";
-    this.studio.visible = !grass;
-    this.grass.group.visible = grass;
-    if (grass) this.grass.setGrass(look.grass);
-    (this.scene.background as THREE.Color).set(grass ? GRASS_SKY : STYLE.background);
+    const daylight = look.style !== "studio";
+    this.studio.visible = !daylight;
+    this.grass.group.visible = daylight;
+    if (look.style !== "studio") this.grass.setLook(look.style, look.grass);
+    (this.scene.background as THREE.Color).set(look.style === "grey" ? GREY_SKY : look.style === "grass" ? GRASS_SKY : STYLE.background);
   }
 
   resize(width: number, height: number): void {
@@ -261,11 +261,12 @@ export class Scene3dView {
     ctx.drawImage(this.gl.domElement, 0, 0, this.width, this.height);
     const solid = state.players === "solid" && playerModelReady();
     const draw = new Overlay(ctx, this.width, this.height, pose, state.look.style, solid);
-    // The studio darkens its edges; the grass stays as even as the footage it fades from.
+    // The studio darkens its edges; the grass and the grey stay even.
     if (state.look.style === "studio") draw.vignette();
     // The grass graphics, the players standing on them, then what is written over the players.
     draw.ground(state);
     if (solid) {
+      this.crowd.setLight(state.look.style === "grey");
       this.crowd.render(state.figures, this.camera);
       ctx.globalAlpha = 1;
       ctx.drawImage(this.crowd.canvas, 0, 0, this.width, this.height);
@@ -331,21 +332,37 @@ const withAlpha = (hex: string, alpha: number): string => {
 
 type CalloutLayout = { callout: SceneState["callouts"][number]; anchor: Px; box: Box; colour: string; nameW: number; action: string; numberBox: number };
 
+/**
+ * The tints of the daylight overlay (the grass and dark-grey looks), as
+ * "r, g, b": the outline round graphics, the soft ground shadows, the HUD
+ * card, the header strip and the light text. Grass keeps its faint green;
+ * the dark-grey analysis pitch gets the same values without the tint.
+ */
+const DAYLIGHT_TONES = {
+  grass: { ink: "8, 14, 8", shade: "4, 10, 4", card: "10, 16, 12", strip: "4, 8, 6", paper: "236, 241, 236" },
+  grey: { ink: "10, 11, 12", shade: "6, 7, 8", card: "14, 15, 16", strip: "8, 9, 10", paper: "240, 241, 242" },
+} as const;
+
 /** The 2D layer: the world's crisp parts through the camera, then the flat overlay. */
 class Overlay {
   private readonly k: number;
   private readonly aspect: number;
+  /** The grass and dark-grey looks share the lighter daylight overlay; the studio keeps its dashboard. */
+  private readonly daylight: boolean;
+  private readonly tone: (typeof DAYLIGHT_TONES)[keyof typeof DAYLIGHT_TONES];
   constructor(
     private readonly ctx: CanvasRenderingContext2D,
     private readonly width: number,
     private readonly height: number,
     private readonly pose: CameraPose,
-    private readonly look: SceneLook = "grass",
+    look: SceneLook = "grey",
     /** Solid players are drawn by the 3D pass: the overlay draws only their shadows and labels. */
     private readonly solid = false,
   ) {
     this.k = height / 720;
     this.aspect = width / height;
+    this.daylight = look !== "studio";
+    this.tone = DAYLIGHT_TONES[look === "grass" ? "grass" : "grey"];
   }
 
   private px(point: Vec3): Px | null {
@@ -458,7 +475,7 @@ class Overlay {
 
   /** On grass: a soft dark shadow under what is drawn next (cleared by the caller's restore). */
   private shadow(strength = 1): void {
-    if (this.look !== "grass") return;
+    if (!this.daylight) return;
     const ctx = this.ctx;
     ctx.shadowColor = `rgba(0, 0, 0, ${0.42 * strength})`;
     ctx.shadowBlur = 5 * this.k;
@@ -468,11 +485,11 @@ class Overlay {
 
   private stroke(points: Vec3[], colour: string, width: number, dash: number[] = []): void {
     const ctx = this.ctx;
-    if (this.look === "grass") {
+    if (this.daylight) {
       // A thin dark outline with a soft ground shadow under the colour, so it reads on green.
       ctx.save();
       this.shadow();
-      this.strokeRuns(points, "rgba(8, 14, 8, 0.6)", width + 2.4, dash);
+      this.strokeRuns(points, `rgba(${this.tone.ink}, 0.6)`, width + 2.4, dash);
       ctx.restore();
     }
     this.strokeRuns(points, colour, width, dash);
@@ -527,9 +544,9 @@ class Overlay {
       ctx.save();
       ctx.transform(a[0] - c[0], a[1] - c[1], b[0] - c[0], b[1] - c[1], c[0], c[1]);
       const gradient = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
-      gradient.addColorStop(0, `rgba(4, 10, 4, ${alpha})`);
-      gradient.addColorStop(0.55, `rgba(4, 10, 4, ${alpha * 0.55})`);
-      gradient.addColorStop(1, "rgba(4, 10, 4, 0)");
+      gradient.addColorStop(0, `rgba(${this.tone.shade}, ${alpha})`);
+      gradient.addColorStop(0.55, `rgba(${this.tone.shade}, ${alpha * 0.55})`);
+      gradient.addColorStop(1, `rgba(${this.tone.shade}, 0)`);
       ctx.fillStyle = gradient;
       ctx.beginPath();
       ctx.arc(0, 0, 1, 0, Math.PI * 2);
@@ -565,7 +582,7 @@ class Overlay {
     const figures = this.sorted(state);
 
     // Shadows under everyone first.
-    if (this.look === "grass") for (const figure of figures) this.groundShadow(this.standing(figure));
+    if (this.daylight) for (const figure of figures) this.groundShadow(this.standing(figure));
     else for (const figure of figures) {
       const stand = this.standing(figure);
       const runs = this.polyline(this.groundCircle([stand[0], 0.01, stand[2]], 0.55, 24));
@@ -580,7 +597,7 @@ class Overlay {
       const circle = this.groundCircle(ring.centre, ring.radius);
       const runs = this.polyline(circle);
       ctx.save();
-      ctx.fillStyle = `${ring.colour}${this.look === "grass" ? "38" : "1f"}`;
+      ctx.fillStyle = `${ring.colour}${this.daylight ? "38" : "1f"}`;
       for (const run of runs) {
         ctx.beginPath();
         run.forEach(([x, y], index) => (index === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
@@ -686,10 +703,10 @@ class Overlay {
     }
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
-    const grass = this.look === "grass";
+    const grass = this.daylight;
     for (const pass of [
       // On grass the outline is darker and thinner and casts a soft shadow on the ground.
-      { colour: grass ? "rgba(8, 14, 8, 0.6)" : "rgba(0, 0, 0, 0.35)", w: width + (grass ? 2.4 : 3), dash: grass && mark.dashed, shadow: grass },
+      { colour: grass ? `rgba(${this.tone.ink}, 0.6)` : "rgba(0, 0, 0, 0.35)", w: width + (grass ? 2.4 : 3), dash: grass && mark.dashed, shadow: grass },
       { colour: mark.colour, w: width, dash: mark.dashed, shadow: false },
     ]) {
       ctx.save();
@@ -705,7 +722,7 @@ class Overlay {
       ctx.save();
       this.shadow();
       ctx.fillStyle = mark.colour;
-      ctx.strokeStyle = grass ? "rgba(8, 14, 8, 0.6)" : "rgba(0, 0, 0, 0.35)";
+      ctx.strokeStyle = grass ? `rgba(${this.tone.ink}, 0.6)` : "rgba(0, 0, 0, 0.35)";
       ctx.lineWidth = 1.5 * k;
       ctx.beginPath();
       head.forEach(([x, y], index) => (index === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
@@ -745,7 +762,7 @@ class Overlay {
     const x = at[0] - w / 2;
     const y = at[1] - lift - tip - h;
     ctx.fillStyle = mark.colour;
-    ctx.strokeStyle = this.look === "grass" ? "rgba(8, 14, 8, 0.55)" : "rgba(0, 0, 0, 0.25)";
+    ctx.strokeStyle = this.daylight ? `rgba(${this.tone.ink}, 0.55)` : "rgba(0, 0, 0, 0.25)";
     ctx.lineWidth = k;
     ctx.beginPath();
     ctx.roundRect(x, y, w, h, size * 0.28);
@@ -852,7 +869,7 @@ class Overlay {
     if (!chips.some((chip) => intersects(chip, box))) {
       ctx.lineWidth = 3 * this.k;
       ctx.lineJoin = "round";
-      ctx.strokeStyle = "rgba(8, 14, 8, 0.7)";
+      ctx.strokeStyle = `rgba(${this.tone.ink}, 0.7)`;
       ctx.strokeText(figure.label, x, y);
       ctx.fillStyle = figure.focus ? STYLE.focus : "#ffffff";
       ctx.fillText(figure.label, x, y);
@@ -973,11 +990,11 @@ class Overlay {
 
     // The header on a soft strip fading into the picture.
     const strip = ctx.createLinearGradient(0, 0, 0, 60 * k);
-    strip.addColorStop(0, "rgba(4, 8, 6, 0.55)");
-    strip.addColorStop(1, "rgba(4, 8, 6, 0)");
+    strip.addColorStop(0, `rgba(${this.tone.strip}, 0.55)`);
+    strip.addColorStop(1, `rgba(${this.tone.strip}, 0)`);
     ctx.fillStyle = strip;
     ctx.fillRect(0, 0, W, 60 * k);
-    ctx.fillStyle = "rgba(236, 241, 236, 0.8)";
+    ctx.fillStyle = `rgba(${this.tone.paper}, 0.8)`;
     let x = 40 * k;
     for (const stat of state.header.stats) {
       this.spaced(stat, x, 24 * k, 11, 2);
@@ -1002,7 +1019,7 @@ class Overlay {
 
     // The inset: its caption, the footage, a thin frame, a soft shadow.
     if (showInset) {
-      ctx.fillStyle = "rgba(236, 241, 236, 0.85)";
+      ctx.fillStyle = `rgba(${this.tone.paper}, 0.85)`;
       ctx.save();
       this.shadow(0.8);
       this.spaced(state.inset.label.toUpperCase(), rect.x, rect.y - 12 * k, 10.5, 1.6);
@@ -1018,7 +1035,7 @@ class Overlay {
     // The card.
     ctx.save();
     this.shadow(0.8);
-    ctx.fillStyle = "rgba(10, 16, 12, 0.68)";
+    ctx.fillStyle = `rgba(${this.tone.card}, 0.68)`;
     ctx.beginPath();
     ctx.roundRect(x0, y0, right - x0, h, 6 * k);
     ctx.fill();
@@ -1042,18 +1059,18 @@ class Overlay {
     const barRight = right - pad - speedW - 20 * k;
     const span = Math.max(0.001, tl.to - tl.from);
     const xAt = (t: number) => barLeft + (Math.max(0, Math.min(1, (t - tl.from) / span)) * (barRight - barLeft));
-    ctx.fillStyle = "rgba(236, 241, 236, 0.2)";
+    ctx.fillStyle = `rgba(${this.tone.paper}, 0.2)`;
     ctx.fillRect(barLeft, rowY - 0.75 * k, barRight - barLeft, 1.5 * k);
     ctx.fillStyle = STYLE.green;
     ctx.fillRect(barLeft, rowY - 1.25 * k, Math.max(0, xAt(tl.now) - barLeft), 2.5 * k);
     for (const tick of tl.ticks) {
       const past = tick.t <= tl.now + 1e-6;
-      ctx.fillStyle = tick.tone === "mistake" ? STYLE.red : past ? STYLE.green : "rgba(236, 241, 236, 0.45)";
+      ctx.fillStyle = tick.tone === "mistake" ? STYLE.red : past ? STYLE.green : `rgba(${this.tone.paper}, 0.45)`;
       ctx.fillRect(xAt(tick.t) - 1 * k, rowY - 6 * k, 2 * k, 7 * k);
     }
     ctx.fillStyle = "#ffffff";
     ctx.fillRect(xAt(tl.now) - 1.2 * k, rowY - 9 * k, 2.4 * k, 18 * k);
-    ctx.fillStyle = "rgba(236, 241, 236, 0.7)";
+    ctx.fillStyle = `rgba(${this.tone.paper}, 0.7)`;
     this.spaced(tl.speed, right - pad, rowY + 1, 11, 2, "right");
 
     if (hasMetric || hasLog) {
@@ -1078,7 +1095,7 @@ class Overlay {
         ctx.fillText(metric.unit, x0 + pad + valueW + 4 * k, valueY);
       }
       ctx.textBaseline = "middle";
-      ctx.fillStyle = "rgba(236, 241, 236, 0.85)";
+      ctx.fillStyle = `rgba(${this.tone.paper}, 0.85)`;
       // The caption wraps into two lines when it is long, each cut to the column.
       ctx.font = this.font(11);
       const words = metric.label.toUpperCase().split(/\s+/);
@@ -1100,9 +1117,9 @@ class Overlay {
     if (hasLog) {
       const logRight = right - pad;
       const headY = y0 + rowH + 17 * k;
-      ctx.fillStyle = "rgba(236, 241, 236, 0.9)";
+      ctx.fillStyle = `rgba(${this.tone.paper}, 0.9)`;
       this.spaced("EVENT LOG", logLeft, headY, 11, 2);
-      ctx.fillStyle = "rgba(236, 241, 236, 0.6)";
+      ctx.fillStyle = `rgba(${this.tone.paper}, 0.6)`;
       this.spaced(`${Math.max(0, state.log.current + 1)} / ${state.log.total}`, logRight, headY, 11, 1.5, "right");
       const rowStep = 21 * k;
       const firstY = headY + 22 * k;
@@ -1123,7 +1140,7 @@ class Overlay {
           ctx.fillRect(logLeft - 6 * k, y - 10 * k, 2.5 * k, 20 * k);
         }
         ctx.font = this.font(13.5);
-        ctx.fillStyle = current ? "#ffffff" : future ? "rgba(236, 241, 236, 0.4)" : "rgba(236, 241, 236, 0.75)";
+        ctx.fillStyle = current ? "#ffffff" : future ? `rgba(${this.tone.paper}, 0.4)` : `rgba(${this.tone.paper}, 0.75)`;
         ctx.textAlign = "left";
         ctx.fillText(this.fit(row.label, whoX - logLeft - 10 * k), logLeft, y);
         ctx.fillText(this.fit(row.who, logRight - clockW - whoX - 8 * k), whoX, y);
@@ -1136,7 +1153,7 @@ class Overlay {
   }
 
   hud(state: SceneState, inset: CanvasImageSource | null): void {
-    if (this.look === "grass") {
+    if (this.daylight) {
       this.hudCard(state, inset);
       return;
     }

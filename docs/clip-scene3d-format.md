@@ -84,9 +84,9 @@ Entries must not overlap each other.
 | `marks` | list | Arrows, lines, zones, circles and labels on the grass (below). |
 | `hideDrawings` | list of ids | Clip-edit drawings (their item `id`) not to draw inside this moment (below). |
 | `inset` | true or false | The original footage as a small picture-in-picture bottom left. Default true. |
-| `look` | `"grass"` or `"studio"` | The 3D world (below). Default `"grass"`: the pitch in the clip's own grass. `"studio"`: the earlier dark-navy dashboard world. |
-| `players` | `"solid"` or `"stick"` | How the players are drawn (below). Default `"solid"`: rigged 3D footballers in their kits. `"stick"`: the earlier stick figures from the tracked skeletons. |
-| `grass` | `{base, stripe, axis, width, phase}` | Overrides of the grass measured from the footage (below); any field, the rest stays measured. Leave it out unless the measured grass is wrong. |
+| `look` | `"grey"`, `"grass"` or `"studio"` | The 3D world (below). Default `"grey"`: a dark-grey analysis pitch. `"grass"`: the pitch in the clip's own grass. `"studio"`: the earlier dark-navy dashboard world. The editor's Look picker on each 3D moment writes it. |
+| `players` | `"solid"` or `"stick"` | How the players are drawn (below). Default `"solid"`: rigged 3D footballers in their kits. `"stick"`: the earlier stick figures from the tracked skeletons. The editor's Players picker on each 3D moment writes it. |
+| `grass` | `{base, stripe, axis, width, phase}` | Overrides of the grass measured from the footage (below); any field, the rest stays measured. Only the `"grass"` look draws it. Leave it out unless the measured grass is wrong. |
 | `transition` | `{fade, fly, out}` | `fade`: seconds of the cross-fade (0.1 to 2, default 0.5). `fly`: seconds of the moves from and back to the broadcast camera (0.3 to 5; default by the move, see Camera). `out`: how the camera returns to the broadcast camera (`fly`, `whip`, `zoom-blur`, `cut`, `dissolve`; default `whip` from behind a goal, else `fly`). |
 
 ### Teams
@@ -330,7 +330,14 @@ The speed caption on the timeline bar follows the pacing: "REAL TIME", "0.5× SP
 
 ### The look
 
-With `look: "grass"` (the default) the 3D pitch is real-looking grass in the clip's own colours, so the cross-fade from the broadcast picture reads as the same pitch.
+With no `look` (or `look: "grey"`) the 3D pitch is a dark-grey analysis pitch: an even `#6e7072` ground with no mowing stripes, white lines, lighter grey stands and sky (no dark band round the pitch), and a neutral white light, so the cut from the broadcast picture clearly reads as entering the analysis and red, white, black and yellow kits all stand out.
+Its graphics, shadows and overlay are the grass look's (below), in neutral tones instead of the grass's faint green.
+An entry written before the grey look existed and without a `look` now draws grey; one that names `"grass"` or `"studio"` keeps it.
+
+In the editor, each 3D moment's panel has a Look picker (Dark grey, Real grass, Studio) and a Players picker (Solid, Stick).
+A pick writes `look` or `players` into that moment's entry, or into a new entry holding only `from`, `to` and the pick when the moment has none; the preview, `/clips/<id>/3d` and the render all follow it, and the director agent keeps it.
+
+With `look: "grass"` the 3D pitch is real-looking grass in the clip's own colours, so the cross-fade from the broadcast picture reads as the same pitch.
 The colours and the mowing stripes are measured from the footage at the moment's two cross-fades (`shared/clip-grass.ts`, `server/clip-grass.ts`): every grass-coloured pixel inside the calibrated pitch, seen through the broadcast camera the 3D lines up on, is a sample; white lines, kits, crowd and score bug drop out by colour.
 A square wave fitted to the samples' brightness along the pitch's length and across it finds the stripes; when it explains too little, the pitch keeps the measured colour with a faint stripe along the length.
 `GET /api/clips/<id>/grass?from=&to=` answers what was measured (`{grass: {base, stripe, axis, width, phase, measured}}`, or `{grass: null}` when the frames show too little grass); the editor, `/clips/<id>/3d` and the render all draw from it.

@@ -457,6 +457,16 @@ const drawingLines = (brief: DrawingsBrief): string[] => {
 const describeNote = (note: ClipEdit["notes"][number]): string => `- at ${note.t} s: "${note.text}"${note.tags.length > 0 ? ` (tags: ${note.tags.join(", ")})` : ""}`;
 
 /** The brief the agent starts from: the clip, the moment, the person's notes, the API. */
+/** The brief's reminder of the look and players the person picked in the editor, which the new entry must carry unchanged. */
+const keptStyle = (entry: MomentScene): string => {
+  const picked = [
+    ...(entry.look !== undefined ? [`\`"look": "${entry.look}"\``] : []),
+    ...(entry.players !== undefined ? [`\`"players": "${entry.players}"\``] : []),
+    ...(entry.grass !== undefined ? [`\`"grass"\` exactly as below`] : []),
+  ];
+  return picked.length === 0 ? "" : ` The person picked ${picked.join(" and ")}: your entry must carry ${picked.length === 1 ? "it" : "them"} unchanged.`;
+};
+
 export const writeBrief = (args: {
   clip: ClipDescription;
   edit: ClipEdit;
@@ -519,7 +529,7 @@ export const writeBrief = (args: {
     "",
     existing === undefined
       ? "- No scene entry for this moment yet: it plays with defaults (every tracked person, the ball, a default camera)."
-      : `- A scene entry already exists for this moment (below). Replace it with a better one; keep what is right in it.\n\n\`\`\`json\n${JSON.stringify(existing, null, 1)}\n\`\`\``,
+      : `- A scene entry already exists for this moment (below). Replace it with a better one; keep what is right in it.${keptStyle(existing)}\n\n\`\`\`json\n${JSON.stringify(existing, null, 1)}\n\`\`\``,
     "",
     "## Files here",
     "",

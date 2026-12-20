@@ -245,7 +245,7 @@ export type SceneState = {
   log: { rows: { label: string; who: string; t: number; tone: Tone }[]; current: number; total: number };
   header: { stats: string[]; title: string };
   inset: { show: boolean; label: string };
-  /** The 3D world's look: the real-grass pitch in the clip's colours, or the dark studio. */
+  /** The 3D world's look: the dark-grey analysis pitch, the real-grass pitch in the clip's colours, or the dark studio. */
   look: PitchLook;
   /** How the players are drawn: solid footballers in their kits, or stick figures. */
   players: PlayerStyle;
@@ -253,9 +253,9 @@ export type SceneState = {
 
 export type PitchLook = { style: SceneLook; grass: GrassLook };
 
-/** The look of a moment: the entry's style (default grass) and its grass, measured with the entry's overrides on top. */
+/** The look of a moment: the entry's style (default the dark-grey pitch) and its grass, measured with the entry's overrides on top. */
 export const pitchLookOf = (input: Pick<MomentInput, "entry" | "grass">): PitchLook => ({
-  style: input.entry?.look ?? "grass",
+  style: input.entry?.look ?? "grey",
   grass: grassWith(input.grass ?? null, input.entry?.grass),
 });
 

@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { cameraAt, MOMENT3D_SECONDS, round3, round4, SLOW_RATES, type CameraKeyframe, type ClipEdit, type Freeze, type Style, type TimeEffect } from "../../shared/clip-edit";
-import type { Scene3d } from "../../shared/clip-scene3d";
+import { emptyScene3d, withMomentStyle, type MomentStyle, type Scene3d } from "../../shared/clip-scene3d";
 import { buildTimeline, playheadSource } from "../../shared/clip-timeline";
 import { saveClipEdit } from "../api/clipEdit";
-import { fetchGrass, fetchScene3d, fetchTrackingSlice } from "../api/scene3d";
+import { fetchGrass, fetchScene3d, fetchTrackingSlice, saveScene3d } from "../api/scene3d";
 import { Moments3d } from "../scene3d/runtime";
 import { clipTitle, clipVideoUrl, type LibraryClip } from "../api/clips";
 import { Icon } from "../components/icons";
@@ -77,6 +77,35 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
     setSceneTick((value) => value + 1);
     setTrackedTick((value) => value + 1);
   }, []);
+  // A 3D moment's Look or Players picker: the preview takes the choice at once, then it is written into the
+  // latest saved scene (so an agent's or another tab's entries are kept), one save at a time in click order.
+  const styleQueue = useRef<Promise<unknown>>(Promise.resolve());
+  const styleMoment = useCallback(
+    (moment: { from: number; to: number }, style: MomentStyle): Promise<string | null> => {
+      setScene3d((current) => withMomentStyle(current ?? emptyScene3d(clip.id), moment, style));
+      const run = styleQueue.current.then(async (): Promise<string | null> => {
+        try {
+          const next = withMomentStyle(await fetchScene3d(clip.id), moment, style);
+          const outcome = await saveScene3d(next);
+          if (outcome.kind === "saved") {
+            // The render status and the grass refresh as after an edit save (a finished render is now stale).
+            setSavedTick((value) => value + 1);
+            return null;
+          }
+          setSceneTick((value) => value + 1);
+          return outcome.kind === "invalid"
+            ? `Not saved: ${outcome.problems[0]?.path ?? ""} ${outcome.problems[0]?.message ?? "is not valid"}`.trim()
+            : `Not saved: ${outcome.message}`;
+        } catch (error) {
+          setSceneTick((value) => value + 1);
+          return `Not saved: ${error instanceof Error ? error.message : String(error)}`;
+        }
+      });
+      styleQueue.current = run;
+      return run;
+    },
+    [clip.id],
+  );
   const pieces3d = timeline.pieces.flatMap((piece) => (piece.kind === "3d" ? [`${piece.from}|${piece.to}`] : [])).join(",");
   useEffect(() => {
     let cancelled = false;
@@ -547,6 +576,7 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
           scene={scene3d}
           onTracked={onTracked}
           onDirected={onDirected}
+          styleMoment={styleMoment}
           aspect={clipSize.width / clipSize.height}
           calibrationUi={calibrationUi}
           setCalibrationUi={setCalibrationUi}

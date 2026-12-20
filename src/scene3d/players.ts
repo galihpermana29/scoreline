@@ -239,11 +239,24 @@ export class PlayerCrowd {
     this.gl.setSize(width, height, false);
     this.gl.setClearColor(0x000000, 0);
     this.gl.outputColorSpace = THREE.SRGBColorSpace;
-    // The grass world's daylight, brighter on the players so a kit's measured colour reads as itself.
-    this.scene.add(new THREE.HemisphereLight("#f3eee4", "#4a6a40", 2.3));
-    const sun = new THREE.DirectionalLight("#fff0d8", 2.5);
-    sun.position.set(LIGHT_FROM[0] * 100, LIGHT_FROM[1] * 100, LIGHT_FROM[2] * 100);
-    this.scene.add(sun);
+    // The world's daylight, brighter on the players so a kit's measured colour reads as itself.
+    this.scene.add(this.hemisphere);
+    this.sun.position.set(LIGHT_FROM[0] * 100, LIGHT_FROM[1] * 100, LIGHT_FROM[2] * 100);
+    this.scene.add(this.sun);
+  }
+
+  private readonly hemisphere = new THREE.HemisphereLight("#f3eee4", "#4a6a40", 2.3);
+  private readonly sun = new THREE.DirectionalLight("#fff0d8", 2.5);
+
+  /**
+   * The light the players stand in: on the dark-grey pitch a neutral white
+   * light with a grey bounce from below, so no green tint creeps into the
+   * kits; elsewhere the warm grass daylight with its green bounce.
+   */
+  setLight(neutral: boolean): void {
+    this.hemisphere.color.set(neutral ? "#f6f6f6" : "#f3eee4");
+    this.hemisphere.groundColor.set(neutral ? "#606264" : "#4a6a40");
+    this.sun.color.set(neutral ? "#ffffff" : "#fff0d8");
   }
 
   resize(width: number, height: number): void {

@@ -7,7 +7,8 @@ import { parseHex, type GrassLook } from "../../shared/clip-grass";
 import { pitchMarkings, PITCH_LENGTH, PITCH_WIDTH, type Vec2 } from "../../shared/clip-pitch";
 
 /**
- * The real-grass world of a 3D moment (ticket scl-7rb.2): the pitch in the
+ * The daylight worlds of a 3D moment: the real grass (ticket scl-7rb.2)
+ * and the dark-grey analysis pitch (scl-7rb.4, below). The real-grass world: the pitch in the
  * clip's own grass colours with its mowing stripes (shared/clip-grass.ts),
  * the painted markings as 12 cm white ribbons on the ground (true width, so
  * they thin out with distance exactly like the broadcast's), goals with
@@ -22,11 +23,41 @@ const GOAL_HEIGHT = 2.44;
 const GOAL_DEPTH = 2;
 /** A painted line is 12 cm wide (the Laws allow up to 12). */
 const LINE_WIDTH = 0.12;
-const LINE_COLOUR = "#eef1ea";
 /** Grass round the lines before the stands: beside the touchlines and behind the goal lines. */
 const SIDE_RUNOFF = 9;
 const END_RUNOFF = 11;
 export const GRASS_SKY = "#262c33";
+
+/**
+ * The dark-grey analysis pitch (`look: "grey"`, the default since ticket
+ * scl-7rb.4): the same world as the grass with every colour neutral - an
+ * even grey ground without mowing stripes, white lines, stands and sky in
+ * lighter greys (no dark band round the pitch), and a white key light, so
+ * the cut from the broadcast clearly reads as entering the analysis and
+ * red, white, black and yellow kits all stand out.
+ */
+export const GREY_GROUND = "#6e7072";
+export const GREY_SKY = "#9a9c9e";
+
+/** The two daylight worlds: the grass in the clip's colours, and the dark-grey analysis pitch. */
+export type DaylightStyle = "grass" | "grey";
+
+type Palette = {
+  line: string;
+  mottle: number;
+  /** The stands' foot wall, their lowest tier and their top tier. */
+  stands: [string, string, string];
+  hemisphere: [string, string, number];
+  sun: [string, number];
+};
+
+const PALETTES: Record<DaylightStyle, Palette> = {
+  grass: { line: "#eef1ea", mottle: 0.06, stands: ["#2b3035", "#1e2226", "#363b41"], hemisphere: ["#f3eee4", "#3a5a32", 1.6], sun: ["#fff0d8", 2.2] },
+  grey: { line: "#f4f4f4", mottle: 0.025, stands: ["#5e6062", "#727476", "#8a8c8e"], hemisphere: ["#f4f4f4", "#5a5c5e", 1.7], sun: ["#ffffff", 2.1] },
+};
+
+/** The grey ground: one tone, no stripes. */
+const GREY_GRASS: GrassLook = { base: GREY_GROUND, stripe: GREY_GROUND, axis: "none", width: 10, phase: 0, measured: false };
 /** The direction the key light comes from (world, towards the light), shared with the 2D shadows. */
 export const LIGHT_FROM: Vec3 = [0.55, 0.75, 0.37];
 
@@ -45,6 +76,7 @@ uniform vec3 uStripe;
 uniform float uAxis;
 uniform float uWidth;
 uniform float uPhase;
+uniform float uMottle;
 varying vec2 vPitch;
 
 float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
@@ -74,7 +106,7 @@ void main() {
   // Mottled grass: broad patches plus a fine grain that fades out before it can alias.
   float fine = 1.0 - smoothstep(0.04, 0.16, fwidth(vPitch.x));
   float n = noise(vPitch * 0.31) * 0.5 + noise(vPitch * 1.3) * 0.3 + noise(vPitch * 7.0) * 0.2 * fine + 0.1 * (1.0 - fine);
-  colour *= 0.97 + 0.06 * n;
+  colour *= 1.0 - uMottle * 0.5 + uMottle * n;
   gl_FragColor = vec4(colour, 1.0);
 }
 `;
@@ -106,6 +138,11 @@ export class GrassWorld {
   readonly group = new THREE.Group();
   private readonly ground: THREE.ShaderMaterial;
   private key = "";
+  private style: DaylightStyle = "grass";
+  private readonly lineMaterial: THREE.MeshBasicMaterial;
+  private readonly stands: Record<DaylightStyle, THREE.Mesh>;
+  private readonly hemisphere: THREE.HemisphereLight;
+  private readonly sun: THREE.DirectionalLight;
 
   constructor(private readonly materials: LineMaterial[], width: number, height: number) {
     this.ground = new THREE.ShaderMaterial({
@@ -117,6 +154,7 @@ export class GrassWorld {
         uAxis: { value: 1 },
         uWidth: { value: PITCH_LENGTH / 18 },
         uPhase: { value: 0 },
+        uMottle: { value: PALETTES.grass.mottle },
       },
       // The ground's colours are the footage's sRGB values: no tone mapping, no fog, no conversion.
       toneMapped: false,
@@ -125,18 +163,37 @@ export class GrassWorld {
     const plane = new THREE.Mesh(new THREE.PlaneGeometry(PITCH_LENGTH + 2 * (END_RUNOFF + 4), PITCH_WIDTH + 2 * (SIDE_RUNOFF + 4)), this.ground);
     plane.rotation.x = -Math.PI / 2;
     this.group.add(plane);
-    this.buildLines();
+    this.lineMaterial = this.buildLines();
     this.buildGoals(width, height);
-    this.buildStands();
-    const hemisphere = new THREE.HemisphereLight("#f3eee4", "#3a5a32", 1.6);
-    this.group.add(hemisphere);
-    const sun = new THREE.DirectionalLight("#fff0d8", 2.2);
-    sun.position.set(LIGHT_FROM[0] * 100, LIGHT_FROM[1] * 100, LIGHT_FROM[2] * 100);
-    this.group.add(sun);
+    this.stands = { grass: this.buildStands(PALETTES.grass.stands), grey: this.buildStands(PALETTES.grey.stands) };
+    this.stands.grey.visible = false;
+    this.hemisphere = new THREE.HemisphereLight(...PALETTES.grass.hemisphere);
+    this.group.add(this.hemisphere);
+    this.sun = new THREE.DirectionalLight(...PALETTES.grass.sun);
+    this.sun.position.set(LIGHT_FROM[0] * 100, LIGHT_FROM[1] * 100, LIGHT_FROM[2] * 100);
+    this.group.add(this.sun);
   }
 
-  /** Puts a moment's grass on the ground (cheap when unchanged). */
-  setGrass(grass: GrassLook): void {
+  /** Shows a daylight world: the grass in the moment's own colours, or the dark-grey pitch (cheap when unchanged). */
+  setLook(style: DaylightStyle, grass: GrassLook): void {
+    if (style !== this.style) {
+      this.style = style;
+      const palette = PALETTES[style];
+      this.lineMaterial.color.set(palette.line);
+      this.ground.uniforms["uMottle"]!.value = palette.mottle;
+      this.stands.grass.visible = style === "grass";
+      this.stands.grey.visible = style === "grey";
+      this.hemisphere.color.set(palette.hemisphere[0]);
+      this.hemisphere.groundColor.set(palette.hemisphere[1]);
+      this.hemisphere.intensity = palette.hemisphere[2];
+      this.sun.color.set(palette.sun[0]);
+      this.sun.intensity = palette.sun[1];
+    }
+    this.setGrass(style === "grey" ? GREY_GRASS : grass);
+  }
+
+  /** Puts a ground colouring on the pitch (cheap when unchanged). */
+  private setGrass(grass: GrassLook): void {
     const key = JSON.stringify(grass);
     if (key === this.key) return;
     this.key = key;
@@ -148,7 +205,7 @@ export class GrassWorld {
     u["uPhase"]!.value = grass.phase;
   }
 
-  private buildLines(): void {
+  private buildLines(): THREE.MeshBasicMaterial {
     const positions: number[] = [];
     for (const line of pitchMarkings()) ribbon(line, LINE_WIDTH, positions);
     // Ribbon ends and bends get a disc so the corners and arcs stay closed.
@@ -173,8 +230,9 @@ export class GrassWorld {
     for (const point of spots) disc(point, 0.11);
     for (let index = 1; index < positions.length; index += 3) positions[index] = 0.004;
     geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
-    const material = new THREE.MeshBasicMaterial({ color: LINE_COLOUR, side: THREE.DoubleSide, toneMapped: false, fog: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4 });
+    const material = new THREE.MeshBasicMaterial({ color: PALETTES.grass.line, side: THREE.DoubleSide, toneMapped: false, fog: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4 });
     this.group.add(new THREE.Mesh(geometry, material));
+    return material;
   }
 
   private buildGoals(width: number, height: number): void {
@@ -234,12 +292,12 @@ export class GrassWorld {
    * the tiers rising away from the pitch, darker at the bottom. No crowd, no
    * boards: they only frame the pitch.
    */
-  private buildStands(): void {
+  private buildStands([wallTone, bottomTone, topTone]: [string, string, string]): THREE.Mesh {
     const positions: number[] = [];
     const colours: number[] = [];
-    const bottom = new THREE.Color("#1e2226");
-    const wall = new THREE.Color("#2b3035");
-    const top = new THREE.Color("#363b41");
+    const bottom = new THREE.Color(bottomTone);
+    const wall = new THREE.Color(wallTone);
+    const top = new THREE.Color(topTone);
     // One-sided, facing the pitch: a broadcast camera sits in or behind the near stand and must see through it.
     const quad = (corners: Vec3[], tones: THREE.Color[]) => {
       const [a, b, c] = [corners[0]!, corners[1]!, corners[2]!];
@@ -274,6 +332,8 @@ export class GrassWorld {
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
     geometry.setAttribute("color", new THREE.Float32BufferAttribute(colours, 3));
-    this.group.add(new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.FrontSide, fog: false })));
+    const mesh = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.FrontSide, fog: false }));
+    this.group.add(mesh);
+    return mesh;
   }
 }
