@@ -96,6 +96,25 @@ When video spins: check the container logs for the `/mp` route - if segment fetc
 `4xx`, the egress is being refused (wrong network, or the source rotated something); the
 triage runbook lives in the deployment's homeserver notes.
 
+### Track on the Mac
+
+Track (measuring a 3D moment's players and ball) takes about 23 minutes on the home server's two cores.
+A faster machine on the same LAN, such as the Mac, can take that work over while the clips stay on the server.
+In a checkout on the Mac (with `npm ci` done, ffmpeg installed, and the models in `models/` or downloaded on first use), start the worker:
+
+```bash
+npm run track:worker -- --server http://<server-ip>:5188
+```
+
+It connects out to the server and waits; the server never needs the Mac's address.
+While it runs, each 3D moment's Tracking section in the clip editor offers "Run on: Server / Mac", with Mac picked by default.
+The worker downloads the clip video, tracks it, streams progress to the editor's bar and uploads the result; the server stores it exactly as its own Track would.
+"Stop tracking" in the editor reaches the worker within a few seconds.
+If the worker stops, crashes or the Mac sleeps mid-job, the job fails within about 30 seconds with nothing written, and one click runs it on the server instead.
+Ctrl-C stops the worker; a job in progress is reported failed at once.
+Keep the Mac's checkout on the same commit as the server: the server refuses a tracking document of another format version.
+Render and the director agent always run on the server.
+
 ## How to contribute
 
 Read [AGENTS.md](AGENTS.md) first, especially "The one rule that outranks everything else".

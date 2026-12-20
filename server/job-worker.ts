@@ -1,15 +1,18 @@
 /**
  * The job process (ticket scl-eyt.1, server/job-process.ts): runs one Track
- * or one edited-video render for the web server and exits. The request
+ * or one edited-video render for the web server, or one measure for the Mac
+ * track worker (ticket scl-7rb.10), and exits. The request
  * arrives as the first IPC message; progress, then the outcome, go back the
  * same way. SIGTERM (or the server going away) cancels the job: Track stops
  * at its next frame, the render kills its ffmpeg and closes its Chromium.
  */
 
+import { writeFile } from "node:fs/promises";
 import { createClipLibrary } from "./clip-library.js";
 import { renderEditedVideo, type RenderControl } from "./clip-render.js";
 import { runTracking } from "./clip-track.js";
 import type { JobMessage, JobRequest } from "./job-process.js";
+import { trackClip } from "./tracking/pipeline.js";
 
 /** Progress messages at most this often (the last one always goes). */
 const PROGRESS_EVERY_MS = 250;
@@ -39,6 +42,22 @@ const run = async (request: JobRequest, control: RenderControl): Promise<unknown
       log: (line) => console.log(`${new Date().toISOString()} track ${request.id}: ${line}`),
       ...(request.range !== null ? { range: request.range } : {}),
     });
+  }
+  if (request.kind === "measure") {
+    const measured = await trackClip({
+      ffmpeg: request.config.ffmpeg,
+      ffprobe: request.config.ffprobe,
+      modelsDir: request.config.modelsDir,
+      clipId: request.clipId,
+      video: request.video,
+      edit: request.edit,
+      onProgress: progress,
+      isCancelled: () => control.cancelled,
+      log: (line) => console.log(`${new Date().toISOString()} track ${request.clipId}: ${line}`),
+      ...(request.range !== null ? { range: request.range } : {}),
+    });
+    await writeFile(request.output, JSON.stringify(measured));
+    return { seconds: measured.analysis.seconds, framesPerSecond: measured.analysis.framesPerSecond, frames: measured.analysis.frames, tracks: measured.tracks.length };
   }
   return renderEditedVideo(request.config, library, request.id, control, (value) => progress(value, "rendering"));
 };

@@ -1,6 +1,17 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { sceneFor, type MomentStyle, type PlayerStyle, type Scene3d, type SceneLook } from "../../shared/clip-scene3d";
-import { fetchDirectStatus, fetchTrackStatus, startDirect, startTrack, tracksCover, type DirectStatus, type TrackStatus } from "../api/scene3d";
+import {
+  fetchDirectStatus,
+  fetchTrackStatus,
+  startDirect,
+  startTrack,
+  stopTrack,
+  tracksCover,
+  type DirectStatus,
+  type MacWorker,
+  type TrackStatus,
+  type TrackWhere,
+} from "../api/scene3d";
 import { browsePath } from "../lib/router";
 import {
   attachedAt,
@@ -147,7 +158,7 @@ const Segmented = <T extends string | number>({
   label,
 }: {
   value: T;
-  options: readonly { value: T; label: string }[];
+  options: readonly { value: T; label: string; disabled?: boolean; title?: string }[];
   onChange: (value: T) => void;
   /** Spans the whole panel width, the options sharing it equally. */
   fill?: boolean;
@@ -162,6 +173,8 @@ const Segmented = <T extends string | number>({
         role="radio"
         aria-checked={option.value === value}
         className={option.value === value ? "is-on" : ""}
+        disabled={option.disabled}
+        title={option.title}
         onClick={() => onChange(option.value)}
       >
         {option.label}
@@ -738,6 +751,9 @@ const LOOK_HELP: Record<SceneLook, string> = {
 const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, scene, onTracked, onDirected, styleMoment }: Props & { index: number }) => {
   const effect = doc.time[index]!;
   const [status, setStatus] = useState<TrackStatus | null>(null);
+  const [mac, setMac] = useState<MacWorker>({ connected: false, name: null });
+  /** The person's "Run on" pick; null = the default (the Mac while a worker is connected, else the server). */
+  const [runOnPick, setRunOnPick] = useState<TrackWhere | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [styleError, setStyleError] = useState<string | null>(null);
   const running = status?.state === "running";
@@ -746,9 +762,10 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
     let wasRunning = false;
     const poll = () =>
       fetchTrackStatus(clipId).then(
-        (next) => {
+        ({ status: next, mac: worker }) => {
           if (cancelled) return;
           setStatus(next);
+          setMac(worker);
           if (wasRunning && next.state !== "running") onTracked();
           wasRunning = next.state === "running";
         },
@@ -766,11 +783,17 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
     change({ ...doc, time: doc.time.map((candidate, effectIndex) => (effectIndex === index ? next : candidate)) }, { coalesce: `time-${index}-${field}` });
   const entry = sceneFor(scene, effect);
   const covered = status?.state === "done" && tracksCover(status.ranges, effect.from, effect.to);
-  const track = async () => {
+  // Mac only while a worker is connected: a pick of Mac falls back to Server when it goes away.
+  const runOn: TrackWhere = runOnPick === "mac" ? (mac.connected ? "mac" : "server") : (runOnPick ?? (mac.connected ? "mac" : "server"));
+  const track = async (where: TrackWhere = runOn) => {
     setError(null);
-    const started = await startTrack(clipId, { from: effect.from, to: effect.to });
+    const started = await startTrack(clipId, { from: effect.from, to: effect.to }, where);
     if (started.ok) setStatus(started.status);
     else setError(started.message);
+  };
+  const stop = async () => {
+    setError(null);
+    await stopTrack(clipId).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : String(reason)));
   };
   const percent = running ? Math.round(status.progress * 100) : 0;
   const look = entry?.look ?? "grey";
@@ -813,11 +836,11 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
           Tracking {percent}% · {status.stage}
         </p>
       ) : (
-        <p className="ce-help">
-          {covered
-            ? `Tracked${status?.state === "done" && status.stale ? " (the pitch calibration changed since)" : ""}: the players and ball of this moment are measured.`
-            : status?.state === "failed"
-              ? `The last tracking failed: ${status.message}`
+        <p className={status?.state === "failed" ? "ce-help is-error" : "ce-help"} role={status?.state === "failed" ? "alert" : undefined}>
+          {status?.state === "failed"
+            ? `The last tracking failed: ${status.message}`
+            : covered
+              ? `Tracked${status?.state === "done" && status.stale ? " (the pitch calibration changed since)" : ""}: the players and ball of this moment are measured.`
               : "Not tracked yet: the 3D picture shows the pitch only until this moment is tracked (about a second of work per frame)."}
         </p>
       )}
@@ -826,9 +849,45 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
           {error}
         </p>
       ) : null}
-      <button type="button" className="ce-wide" disabled={running} onClick={() => void track()}>
-        {running ? "Tracking..." : covered ? "Track this moment again" : "Track this moment"}
-      </button>
+      {running ? null : (
+        <>
+          <Field label="Run on">
+            <Segmented<TrackWhere>
+              value={runOn}
+              options={[
+                { value: "server", label: "Server" },
+                {
+                  value: "mac",
+                  label: "Mac",
+                  disabled: !mac.connected,
+                  title: mac.connected ? `The Mac track worker on ${mac.name ?? "the Mac"}` : "No Mac track worker is connected",
+                },
+              ]}
+              onChange={setRunOnPick}
+            />
+          </Field>
+          <p className="ce-help">
+            {mac.connected
+              ? `The Mac (${mac.name ?? "worker"}) is connected and much faster; the clip stays on the server.`
+              : "Mac unavailable: no Mac track worker is connected. Start one on the Mac with npm run track:worker (the README's \"Track on the Mac\")."}
+          </p>
+        </>
+      )}
+      {running ? (
+        <button type="button" className="ce-wide" onClick={() => void stop()}>
+          Stop tracking
+        </button>
+      ) : (
+        <button type="button" className="ce-wide" onClick={() => void track()}>
+          {covered ? "Track this moment again" : "Track this moment"}
+          {runOn === "mac" ? " on the Mac" : " on the server"}
+        </button>
+      )}
+      {!running && status?.state === "failed" && status.where === "mac" && runOn === "mac" ? (
+        <button type="button" className="ce-wide" onClick={() => void track("server")}>
+          Track on the server instead
+        </button>
+      ) : null}
       <h3 className="ce-subhead">Scene</h3>
       <p className="ce-help">
         {entry === undefined || Object.keys(entry).every((key) => STYLE_ONLY.has(key))

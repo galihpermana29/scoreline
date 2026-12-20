@@ -23,6 +23,7 @@ import type { ClipEdit } from "../shared/clip-edit.js";
 import type { ClipTracking } from "../shared/clip-tracking.js";
 import { mergeTracking } from "./tracking/merge.js";
 import { startJobProcess, type JobProcess } from "./job-process.js";
+import type { TrackWorkerHub } from "./track-remote.js";
 import { trackClip } from "./tracking/pipeline.js";
 
 /** A stretch of source seconds to track; the whole clip when absent. */
@@ -31,9 +32,12 @@ export type TrackRange = { from: number; to: number };
 /** Seconds tracked beyond each side of a 3D moment. */
 export const MOMENT_MARGIN = 1;
 
+/** Where a Track runs: in a job process on this server, or on the Mac worker (server/track-remote.ts). */
+export type TrackWhere = "server" | "mac";
+
 export type TrackStatus =
   | { state: "idle" }
-  | { state: "running"; progress: number; stage: string; startedAt: string; range: TrackRange | null }
+  | { state: "running"; progress: number; stage: string; startedAt: string; range: TrackRange | null; where: TrackWhere }
   | {
       state: "done";
       trackedAt: string;
@@ -46,9 +50,14 @@ export type TrackStatus =
       /** The stretches tracked (source seconds); null = the whole clip. */
       ranges: TrackRange[] | null;
     }
-  | { state: "failed"; message: string; finishedAt: string };
+  | { state: "failed"; message: string; finishedAt: string; where: TrackWhere };
 
-export type TrackStart = { kind: "started"; status: TrackStatus } | { kind: "busy"; status: TrackStatus; clipId: string } | { kind: "no-clip" };
+export type TrackStart =
+  | { kind: "started"; status: TrackStatus }
+  | { kind: "busy"; status: TrackStatus; clipId: string }
+  | { kind: "no-clip" }
+  /** "mac" was asked for while no Mac worker is connected. */
+  | { kind: "no-worker" };
 
 export type TrackLibrary = {
   readEdit: (id: string) => Promise<{ edit: ClipEdit; saved: boolean } | null>;
@@ -59,7 +68,7 @@ export type TrackLibrary = {
 
 export type TrackerConfig = { ffmpeg: string; ffprobe: string; modelsDir: string; libraryDir: string };
 
-type Job = { status: TrackStatus; process: JobProcess<TrackResult> | null };
+type Job = { status: TrackStatus; process: Pick<JobProcess<TrackResult>, "result" | "kill" | "killed" | "pid"> | null };
 
 /**
  * Tracks one clip to its tracking document: the shared body of the job and
@@ -70,34 +79,23 @@ export type TrackResult = { seconds: number; framesPerSecond: number; frames: nu
 /** The hidden part file a tracking run in process `pid` writes before it is renamed into place. */
 export const trackingPartPath = (libraryDir: string, id: string, pid: number): string => join(libraryDir, `.${id}.tracking.${pid}.part`);
 
-export const runTracking = async (
+/**
+ * Stores a measured tracking as the clip's `<id>.tracking.json`, exactly as
+ * every Track does whichever machine measured it: a stretch is merged into
+ * the clip's existing tracking, the document is written as a hidden part
+ * file and renamed into place, so a reader never sees half a document.
+ */
+export const storeTracking = async (
   config: TrackerConfig,
   library: TrackLibrary,
   id: string,
-  hooks: {
-    onProgress?: (progress: number, stage: string) => void;
-    isCancelled?: () => boolean;
-    log?: (line: string) => void;
-    limitSeconds?: number;
-    /** Track this stretch only and merge it into the clip's tracking. */
-    range?: TrackRange;
-  } = {},
+  measured: ClipTracking,
+  range: TrackRange | undefined,
 ): Promise<TrackResult> => {
-  const found = await library.readEdit(id);
-  if (found === null) throw new Error("No such clip.");
   const part = trackingPartPath(config.libraryDir, id, process.pid);
   try {
-    const measured = await trackClip({
-      ffmpeg: config.ffmpeg,
-      ffprobe: config.ffprobe,
-      modelsDir: config.modelsDir,
-      clipId: id,
-      video: library.videoPath(id),
-      edit: found.saved ? found.edit : null,
-      ...hooks,
-    });
     let tracking = measured;
-    if (hooks.range !== undefined) {
+    if (range !== undefined) {
       const old = await readFile(library.trackingPath(id), "utf8").then(
         (text) => JSON.parse(text) as ClipTracking,
         () => null,
@@ -120,7 +118,34 @@ export const runTracking = async (
   }
 };
 
-export const createTrackingJobs = (config: TrackerConfig, library: TrackLibrary) => {
+export const runTracking = async (
+  config: TrackerConfig,
+  library: TrackLibrary,
+  id: string,
+  hooks: {
+    onProgress?: (progress: number, stage: string) => void;
+    isCancelled?: () => boolean;
+    log?: (line: string) => void;
+    limitSeconds?: number;
+    /** Track this stretch only and merge it into the clip's tracking. */
+    range?: TrackRange;
+  } = {},
+): Promise<TrackResult> => {
+  const found = await library.readEdit(id);
+  if (found === null) throw new Error("No such clip.");
+  const measured = await trackClip({
+    ffmpeg: config.ffmpeg,
+    ffprobe: config.ffprobe,
+    modelsDir: config.modelsDir,
+    clipId: id,
+    video: library.videoPath(id),
+    edit: found.saved ? found.edit : null,
+    ...hooks,
+  });
+  return storeTracking(config, library, id, measured, hooks.range);
+};
+
+export const createTrackingJobs = (config: TrackerConfig, library: TrackLibrary, macWorkers: TrackWorkerHub<TrackResult> | null = null) => {
   const jobs = new Map<string, Job>();
   const finished = new Map<string, { seconds: number; framesPerSecond: number }>();
 
@@ -154,27 +179,40 @@ export const createTrackingJobs = (config: TrackerConfig, library: TrackLibrary)
     return { state: "idle" };
   };
 
-  const start = async (id: string, range?: TrackRange): Promise<TrackStart> => {
+  /** Whether a Mac worker is connected right now (the editor offers "Run on: Mac" only then). */
+  const macWorker = () => macWorkers?.presence() ?? { connected: false, name: null };
+
+  const start = async (id: string, range?: TrackRange, where: TrackWhere = "server"): Promise<TrackStart> => {
     const busy = running();
     if (busy !== null) return { kind: "busy", status: busy[1].status, clipId: busy[0] };
-    if ((await library.readEdit(id)) === null) return { kind: "no-clip" };
+    if (where === "mac" && (macWorkers === null || !macWorkers.presence().connected)) return { kind: "no-worker" };
+    const found = await library.readEdit(id);
+    if (found === null) return { kind: "no-clip" };
     const raced = running();
     if (raced !== null) return { kind: "busy", status: raced[1].status, clipId: raced[0] };
     const startedAt = new Date().toISOString();
-    const job: Job = { status: { state: "running", progress: 0, stage: "starting", startedAt, range: range ?? null }, process: null };
+    const job: Job = { status: { state: "running", progress: 0, stage: "starting", startedAt, range: range ?? null, where }, process: null };
     jobs.set(id, job);
-    const child = startJobProcess<TrackResult>({ kind: "track", config, id, range: range ?? null }, (message) => {
-      if (message.type === "progress" && job.status.state === "running") {
-        job.status = { state: "running", progress: Math.round(message.progress * 1000) / 1000, stage: message.stage, startedAt, range: range ?? null };
+    const progress = (value: number, stage: string): void => {
+      if (job.status.state === "running") {
+        job.status = { state: "running", progress: Math.round(value * 1000) / 1000, stage, startedAt, range: range ?? null, where };
       }
-    });
+    };
+    const child =
+      where === "mac" && macWorkers !== null
+        ? macWorkers.dispatch({ clipId: id, range: range ?? null, edit: found.saved ? found.edit : null }, progress, (measured) =>
+            storeTracking(config, library, id, measured, range),
+          )
+        : startJobProcess<TrackResult>({ kind: "track", config, id, range: range ?? null }, (message) => {
+            if (message.type === "progress") progress(message.progress, message.stage);
+          });
     job.process = child;
     child.result.then(
       (result) => {
         if (jobs.get(id) !== job) return;
         finished.set(id, { seconds: result.seconds, framesPerSecond: result.framesPerSecond });
         console.log(
-          `${new Date().toISOString()} tracked ${id}: ${result.frames} frames in ${result.seconds}s (${result.framesPerSecond} fps), ${result.tracks} tracks, ball in ${result.ballFrames} frames, cuts ${result.cuts.join(", ") || "none"}`,
+          `${new Date().toISOString()} tracked ${id} on the ${where === "mac" ? "Mac" : "server"}: ${result.frames} frames in ${result.seconds}s (${result.framesPerSecond} fps), ${result.tracks} tracks, ball in ${result.ballFrames} frames, cuts ${result.cuts.join(", ") || "none"}`,
         );
         jobs.delete(id);
       },
@@ -187,7 +225,7 @@ export const createTrackingJobs = (config: TrackerConfig, library: TrackLibrary)
         }
         const message = error instanceof Error ? error.message : String(error);
         console.error(`${new Date().toISOString()} tracking failed for ${id}: ${message}`);
-        job.status = { state: "failed", message, finishedAt: new Date().toISOString() };
+        job.status = { state: "failed", message, finishedAt: new Date().toISOString(), where };
       },
     );
     return { kind: "started", status: job.status };
@@ -200,7 +238,7 @@ export const createTrackingJobs = (config: TrackerConfig, library: TrackLibrary)
     job?.process?.kill();
     finished.delete(id);
   };
-  return { start, status, cancel };
+  return { start, status, cancel, macWorker };
 };
 
 export type TrackingJobs = ReturnType<typeof createTrackingJobs>;

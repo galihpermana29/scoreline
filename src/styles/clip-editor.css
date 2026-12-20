@@ -175,6 +175,11 @@
   color: var(--label);
 }
 
+.ce-segmented button:disabled {
+  color: var(--label-3);
+  cursor: not-allowed;
+}
+
 /* ---------- tool rail ---------- */
 
 .ce-rail {

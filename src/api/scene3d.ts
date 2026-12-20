@@ -60,29 +60,47 @@ export const fetchGrass = async (id: string, from: number, to: number): Promise<
 
 export type TrackRange = { from: number; to: number };
 
+/** Where a Track runs: the home server, or the Mac track worker (ticket scl-7rb.10, server/track-remote.ts). */
+export type TrackWhere = "server" | "mac";
+
 export type TrackStatus =
   | { state: "idle" }
-  | { state: "running"; progress: number; stage: string; startedAt: string; range: TrackRange | null }
+  | { state: "running"; progress: number; stage: string; startedAt: string; range: TrackRange | null; where: TrackWhere }
   | { state: "done"; trackedAt: string; seconds: number | null; stale: boolean; ranges: TrackRange[] | null }
-  | { state: "failed"; message: string; finishedAt: string };
+  | { state: "failed"; message: string; finishedAt: string; where: TrackWhere };
 
-export const fetchTrackStatus = async (id: string): Promise<TrackStatus> => {
+/** Whether a Mac track worker is connected to the server right now, and its machine name. */
+export type MacWorker = { connected: boolean; name: string | null };
+
+export const fetchTrackStatus = async (id: string): Promise<{ status: TrackStatus; mac: MacWorker }> => {
   const response = await fetch(clipUrl(id, "track"), { cache: "no-store" });
   if (!response.ok) throw new Error(`The clip library answered ${response.status}.`);
-  return (await response.json()) as TrackStatus;
+  const body = (await response.json()) as TrackStatus & { mac?: MacWorker };
+  const { mac, ...status } = body;
+  return { status: status as TrackStatus, mac: mac ?? { connected: false, name: null } };
 };
 
-/** Starts tracking one 3D moment (the server adds a second each side); answers the job's status or why it could not start. */
-export const startTrack = async (id: string, range: TrackRange): Promise<{ ok: true; status: TrackStatus } | { ok: false; message: string }> => {
+/** Starts tracking one 3D moment (the server adds a second each side) on the server or the Mac; answers the job's status or why it could not start. */
+export const startTrack = async (
+  id: string,
+  range: TrackRange,
+  where: TrackWhere = "server",
+): Promise<{ ok: true; status: TrackStatus } | { ok: false; message: string }> => {
   const response = await fetch(clipUrl(id, "track"), {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify(range),
+    body: JSON.stringify({ ...range, where }),
     cache: "no-store",
   });
   const body = (await response.json().catch(() => ({}))) as TrackStatus & { message?: string };
   if (response.status === 202) return { ok: true, status: body };
   return { ok: false, message: body.message ?? `The clip library answered ${response.status}.` };
+};
+
+/** Stops the clip's running Track (on the Mac, its worker hears it within a few seconds). */
+export const stopTrack = async (id: string): Promise<void> => {
+  const response = await fetch(clipUrl(id, "track"), { method: "DELETE", cache: "no-store" });
+  if (!response.ok) throw new Error(`The clip library answered ${response.status}.`);
 };
 
 /** Whether a tracking covers the whole of [from, to]. */

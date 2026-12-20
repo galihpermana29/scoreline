@@ -44,7 +44,10 @@
  *     GET /api/clips/<id>/tracking answers the document itself
  *     (`?from=&to=` a slice of it: one 3D moment's frames and samples);
  *     a POST body `{from, to}` tracks only that 3D moment plus a second
- *     each side and merges it in (ticket scl-99s.2);
+ *     each side and merges it in (ticket scl-99s.2); `where: "mac"` runs it
+ *     on the Mac track worker, DELETE stops it, and GET adds `mac`
+ *     `{connected, name}` (ticket scl-7rb.10, server/track-remote.ts: the
+ *     worker connects out through `/api/track-worker/...`);
  *   - the 3D grass (ticket scl-7rb.2, server/clip-grass.ts): GET
  *     /api/clips/<id>/grass?from=&to= answers `{grass}`, the colours and
  *     mowing stripes the 3D moment's pitch takes from its footage (null
@@ -93,7 +96,8 @@ import { workerRouter } from "./media-worker.js";
 import { createRecorder, recorderConfigFrom, type ClipOutcome, type ClipRequest } from "./recorder.js";
 import { createClipLibrary, isPackageId, safeDownloadName } from "./clip-library.js";
 import { createRenderer } from "./clip-render.js";
-import { createTrackingJobs, modelsDirFrom, MOMENT_MARGIN } from "./clip-track.js";
+import { createTrackingJobs, modelsDirFrom, MOMENT_MARGIN, type TrackResult } from "./clip-track.js";
+import { createTrackWorkerHub } from "./track-remote.js";
 import { sliceTracking, type ClipTracking } from "../shared/clip-tracking.js";
 import { createDirectorJobs, directorConfigFrom, type EnsureTracking } from "./clip-direct.js";
 import { drawTrackingOverlay } from "./tracking-overlay.js";
@@ -130,10 +134,14 @@ const renderer = createRenderer(
   library,
 );
 
+/** Track on the Mac (ticket scl-7rb.10, server/track-remote.ts): a worker on the LAN connects out to this server and takes Track jobs. */
+const macWorkers = createTrackWorkerHub<TrackResult>();
+
 /** The tracking job (ticket scl-99s.1, server/clip-track.ts): `<id>.tracking.json` next to the clip. */
 const tracking = createTrackingJobs(
   { ffmpeg: recorderConfig.ffmpeg, ffprobe: recorderConfig.ffprobe, modelsDir: modelsDirFrom(process.env, REPO_ROOT), libraryDir: recorderConfig.libraryDir },
   library,
+  macWorkers,
 );
 
 /**
@@ -147,6 +155,7 @@ const ensureTracking: EnsureTracking = async (id, range, onProgress, isCancelled
     if (isCancelled()) return;
     const started = await tracking.start(id, range);
     if (started.kind === "no-clip") throw new Error("No such clip.");
+    if (started.kind === "no-worker") throw new Error("No Mac track worker is connected.");
     if (started.kind === "started") break;
     onProgress(0, `waiting for clip ${started.clipId}'s tracking`);
     await sleep(2000);
@@ -543,12 +552,13 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
       else json(res, 202, started.status);
       return;
     }
+    if (await macWorkers.route(req, res, pathname)) return;
     const trackRoute = CLIP_TRACK_ROUTE.exec(pathname);
     if (trackRoute !== null) {
       const id = trackRoute[1] ?? "";
-      if (req.method !== "GET" && req.method !== "POST") {
-        res.setHeader("allow", "GET, POST");
-        json(res, 405, { message: "GET or POST only." });
+      if (req.method !== "GET" && req.method !== "POST" && req.method !== "DELETE") {
+        res.setHeader("allow", "GET, POST, DELETE");
+        json(res, 405, { message: "GET, POST or DELETE only." });
         return;
       }
       if (!isPackageId(id) || (await library.describe(id)) === null) {
@@ -556,14 +566,30 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
         return;
       }
       if (req.method === "GET") {
-        json(res, 200, await tracking.status(id));
+        // `mac`: whether a Mac track worker is connected (the editor's "Run on" choice).
+        json(res, 200, { ...(await tracking.status(id)), mac: tracking.macWorker() });
         return;
       }
-      // An optional body {from, to}: track that 3D moment only (plus a second each side), merged into the clip's tracking.
+      if (req.method === "DELETE") {
+        // Stops this clip's running Track, on the server or on the Mac (whose worker hears it at its next heartbeat).
+        tracking.cancel(id);
+        json(res, 200, { cancelled: id });
+        return;
+      }
+      // An optional body {from, to, where}: track that 3D moment only (plus a second each side), merged into the
+      // clip's tracking; `where` "mac" runs it on the connected Mac worker, "server" (the default) here.
       const body = await readJsonBody(req, 4096);
       let range: { from: number; to: number } | undefined;
+      let where: "server" | "mac" = "server";
       if (body.ok && typeof body.value === "object" && body.value !== null) {
-        const { from, to } = body.value as { from?: unknown; to?: unknown };
+        const { from, to, where: asked } = body.value as { from?: unknown; to?: unknown; where?: unknown };
+        if (asked !== undefined) {
+          if (asked !== "server" && asked !== "mac") {
+            json(res, 422, { message: 'where must be "server" or "mac".', problems: [{ path: "where", message: 'must be "server" or "mac"' }] });
+            return;
+          }
+          where = asked;
+        }
         if (from !== undefined || to !== undefined) {
           if (typeof from !== "number" || typeof to !== "number" || !Number.isFinite(from) || !Number.isFinite(to) || from < 0 || to - from < 0.1) {
             json(res, 422, { message: "from and to must be source seconds with to after from.", problems: [{ path: "from", message: "must be a number of seconds before to" }] });
@@ -572,8 +598,9 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
           range = { from: Math.max(0, from - MOMENT_MARGIN), to: to + MOMENT_MARGIN };
         }
       }
-      const started = await tracking.start(id, range);
+      const started = await tracking.start(id, range, where);
       if (started.kind === "no-clip") json(res, 404, { message: "No such clip." });
+      else if (started.kind === "no-worker") json(res, 409, { message: "No Mac track worker is connected: start it on the Mac (npm run track:worker), or run Track on the server." });
       else if (started.kind === "busy") {
         const message = started.clipId === id ? "This clip is already being tracked." : `Clip ${started.clipId} is being tracked; one tracking runs at a time.`;
         json(res, 409, { message, clipId: started.clipId, ...started.status });
