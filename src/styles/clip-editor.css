@@ -346,7 +346,7 @@
   cursor: move;
 }
 
-.ce-preview-flag,
+.ce-stage-flag,
 .ce-notice {
   position: absolute;
   top: 12px;
@@ -400,6 +400,11 @@
 
 .ce-clock span {
   color: rgba(255, 255, 255, 0.55);
+}
+
+.ce-clock .ce-clock-source {
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.45);
 }
 
 .ce-transport-hint {

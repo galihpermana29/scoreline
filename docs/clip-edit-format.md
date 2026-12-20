@@ -115,7 +115,11 @@ Drawings follow the picture through a zoom (they stay on the same players) but k
 
 Effects outside the trim are ignored; a slow stretch crossing a trim edge is cut at that edge.
 
-A 3D moment sets its own pace (its 3D scene's slow motion, freezes and replays), so no freeze, slow stretch or other 3D moment may fall inside it: the save answers 422 naming the clashing entry (`time[1].at`: "is inside the 3D moment time[3]").
+A 3D moment sets its own pace (its 3D scene's slow motion, freezes and replays), so no slow stretch or other 3D moment may overlap it: the save answers 422 naming the clashing entry (`time[1]`: "overlaps the 3D moment time[3]...").
+Freezes may (ticket scl-45d.4):
+- A freeze exactly at a 3D moment's `from` holds the footage first ("freeze into 3D"): the picture stops for its hold with its attached drawings, then the 3D fades in on that same frozen instant and flies to its analysis camera with the scene clock held there - the attached drawings stay on the 3D grass at full opacity the whole time - and leave as the 3D play starts running. A freeze exactly at `to` holds the footage after the 3D fades out.
+- A freeze strictly inside a 3D moment holds the 3D play at its instant for its hold (as if the 3D scene's `pacing` had a freeze there), and its attached drawings show on the 3D grass during it. Where the 3D scene's `pacing` also has a freeze at that instant (within 0.0015 s), the clip edit's freeze wins: its hold, never the two added up (the pacing freeze's caption is kept).
+Documents saved before this rule (which could not hold a freeze at or inside a 3D moment) load and render unchanged.
 Drawings on screen inside a 3D moment are not drawn over the footage there: the 3D draws them on its grass instead, at the same pitch places and for the same times (see "The person's drawings in 3D" in `docs/clip-scene3d-format.md`).
 A 3D moment crossing a trim edge is cut at that edge, and dropped when less than half a second of it is left.
 Its tracking runs per moment: the editor's Track button (or `POST /api/clips/<id>/track` with `{from, to}`) measures the moment plus a second each side.
@@ -248,7 +252,7 @@ This is how a spotlight follows a player, or a defensive line shifts with the de
 ### Style
 
 ```json
-{ "color": "#ffd60a", "width": 6, "dash": false, "fill": null, "fillOpacity": 0.3, "opacity": 1, "fade": 0.3 }
+{ "color": "#ffd60a", "width": 6, "dash": false, "fill": null, "fillOpacity": 0.3, "opacity": 1, "fade": 0 }
 ```
 
 | Field | Meaning |
@@ -259,17 +263,17 @@ This is how a spotlight follows a player, or a defensive line shifts with the de
 | `fill` | Fill colour `#rrggbb` for ellipses, rectangles, zones, closed chains and spotlight rings, or `null` for none. Zones and closed chains fill with `color` when `fill` is null; a spotlight ring with `fill` null gets a faint wash of `color`. |
 | `fillOpacity` | Opacity of the fill alone, 0 to 1. Around 0.3 reads well on grass. |
 | `opacity` | Opacity of the whole drawing, 0 to 1. |
-| `fade` | Seconds of fade in after `from` and fade out before `to`, 0 to 5, measured in the edited video's own time. |
+| `fade` | Seconds of fade in after `from` and fade out before `to`, 0 to 5, measured in the edited video's own time. New drawings get `0`: they appear and disappear instantly (ticket scl-45d.4); saved documents keep whatever they hold. Inside a 3D moment the same value fades the drawing on the 3D grass (in the scene's own seconds). |
 
 Football telestration habits that read well: yellow or white for the attacking team, red for threats and spaces, dashed for runs, solid for passes, fills around 30%.
 
 ## The output timeline
 
-The edited video is built from the document by one rule set, the same in the editor's Preview and in the render (`shared/clip-timeline.ts`):
+The edited video is built from the document by one rule set, the same in the editor (whose one view plays the output timeline) and in the render (`shared/clip-timeline.ts`):
 
 1. Only `trim.start` to `trim.end` plays.
 2. Inside it, slow stretches play at their rate and freezes insert their hold.
-3. Each 3D moment replaces its stretch with its beats (fade in, fly in, the 3D play with its own pacing, fly out, fade out; see "How a 3D moment plays" in `docs/clip-scene3d-format.md`), so it lasts `2 x fade + 2 x fly + (to - from)` plus its own slow motion, freezes and replays.
+3. Each 3D moment replaces its stretch with its beats (fade in, fly in, the 3D play with its own pacing, fly out, fade out; see "How a 3D moment plays" in `docs/clip-scene3d-format.md`), so it lasts `2 x fade + 2 x fly + (to - from)` plus its own slow motion, freezes (its pacing's and this document's freezes inside it) and replays.
 4. The edited video's length is therefore `trim.end - trim.start`, plus every hold, plus the extra time of every slow stretch and every 3D moment.
 
 During a 3D moment the drawings of this document are not drawn: the 3D scene tells that stretch.
@@ -309,7 +313,7 @@ The edited video is H.264 (yuv420p, BT.709 tags for HD clips) at the clip's own 
 Frames are drawn by the same scene code as the editor (`shared/clip-scene.ts`) and rasterised on the server; the font is the same Barlow SemiBold.
 A 42-second 720p60 clip with every kind of drawing renders in about 30 seconds on an Apple M4.
 
-3D moments are drawn by the app's own 3D page (`/scene3d.html`, the same drawing as the editor's Preview) in headless Chromium, one frame at a time, and stitched into the same encode: the 3D picture replaces the footage, cross-fades over it at the moment's edges, and gets the moment's footage pasted into its inset.
+3D moments are drawn by the app's own 3D page (`/scene3d.html`, the same drawing as the editor's stage) in headless Chromium, one frame at a time, and stitched into the same encode: the 3D picture replaces the footage, cross-fades over it at the moment's edges, and gets the moment's footage pasted into its inset.
 The Chromium is the newest one Playwright cached (`~/Library/Caches/ms-playwright` or `~/.cache/ms-playwright`, or `PLAYWRIGHT_BROWSERS_PATH`); `SCORELINE_CHROMIUM` names another executable.
 It draws with SwiftShader (software WebGL), so the same document renders the same frames every time.
 A render with no 3D moment never starts a browser.
@@ -325,7 +329,7 @@ The sound follows the picture:
 ## How the picture is put together
 
 For every frame of the edited video: the clip's picture cropped to the camera rectangle and scaled to the output size, then each magnifier's enlarged spot, then every drawing in document order.
-The editor and the render use the same drawing code (`shared/clip-scene.ts`), so what the Preview shows is what the edited video shows.
+The editor and the render use the same drawing code (`shared/clip-scene.ts`), so what the editor shows is what the edited video shows.
 All text uses one font shipped with the app (Barlow SemiBold, `public/font/clip-edit/`).
 
 ## A full example

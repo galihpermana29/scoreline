@@ -1,27 +1,37 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { clampCamera, pointsAt, round4, type ClipEdit, type EditItem, type Point, type Style } from "../../shared/clip-edit";
+import { cameraAt, clampCamera, FULL_FRAME, pointsAt, round4, type CameraRect, type ClipEdit, type EditItem, type Point, type Style } from "../../shared/clip-edit";
 import { calibrationProblem, pitchGuides, pitchMapping, pointLabels, type PitchCalibration, type Vec2 } from "../../shared/clip-pitch";
 import { renderScene, type Lens } from "../../shared/clip-scene";
-import { momentAtSource, type Timeline } from "../../shared/clip-timeline";
+import type { Timeline } from "../../shared/clip-timeline";
 import { Moments3d } from "../scene3d/runtime";
 import { ensureSceneFont, Scene3dView } from "../scene3d/view";
-import type { EditorClock, View } from "./clock";
+import type { EditorClock } from "./clock";
 import { calibrationOf, createItem, setPointsAt, stampCalibration, updateItem, withCalibration, type Selection } from "./editState";
 import type { Tool } from "./tools";
 
 /**
- * The editor's picture: the clip's <video>, the camera crop, the
- * magnifier lenses and the overlay - the SVG of the shared scene renderer
- * (shared/clip-scene.ts), the same string the server render rasterises -
- * plus, in the edit view, the selection handles and the drawing gestures,
- * and - while the pitch calibration is selected - its four draggable
- * points over the projected pitch markings and a faint 5 m grid, so the
- * fit can be checked against the real lines.
+ * The editor's picture, one view (ticket scl-45d.4): exactly the edited
+ * video's frame at the playhead - the clip's <video> under the camera crop,
+ * the magnifier lenses and the overlay (the SVG of the shared scene
+ * renderer, shared/clip-scene.ts, the same string the server render
+ * rasterises) - plus, while paused, the selection handles and the drawing
+ * gestures, worked THROUGH the camera crop: pointer positions map back
+ * through the camera rect into frame units, so a drawing lands where it
+ * was drawn.
  *
- * Inside a 3D moment (preview only) the 3D picture (src/scene3d/view.ts,
- * the same drawing the render uses) lies over all of that at the clip's
- * own size, scaled to the stage, faded in and out by its cross-fade, with
- * the playing <video> as its inset.
+ * With a camera key selected, or the pitch calibration (its four draggable
+ * points over the projected pitch markings and a faint 5 m grid), the
+ * stage shows the whole uncropped frame instead, so the zoom or the fit
+ * can be placed.
+ *
+ * Inside a 3D moment the 3D picture (src/scene3d/view.ts, the same drawing
+ * the render uses) lies over all of that at the clip's own size, scaled to
+ * the stage, faded in and out by its cross-fade, with the <video> as its
+ * inset. Paused there with a drawing tool (or a camera key or the
+ * calibration selected), the stage shows the footage frame of the 3D
+ * clock's instant instead - the frame the inset shows - so the drawing is
+ * made on the footage; placing it returns to the 3D (ClipEditor switches
+ * back to Select).
  *
  * The picture updates on every animation frame straight from the clock,
  * without React renders; React only re-renders for document, selection
@@ -44,10 +54,11 @@ type Props = {
   doc: ClipEdit;
   timeline: Timeline;
   clock: EditorClock;
-  view: View;
   playing: boolean;
   /** The playhead in source seconds (throttled while playing). */
   now: number;
+  /** The playhead stands inside a 3D moment (throttled while playing). */
+  inThree: boolean;
   duration: number;
   size: Size;
   src: string;
@@ -59,8 +70,10 @@ type Props = {
   seal: () => void;
   /** A tag or text callout was just placed: the panel focuses its words. */
   onPlacedText: (id: string) => void;
+  /** Any new drawing was just placed. */
+  onPlaced: () => void;
   videoRef: (video: HTMLVideoElement | null) => void;
-  /** The clip's 3D moments, drawn in the preview. */
+  /** The clip's 3D moments, drawn on the stage while the playhead is inside one. */
   moments3d: Moments3d;
   /** The clip's own pixel size: the 3D picture is drawn at it. */
   clipSize: Size;
@@ -75,9 +88,9 @@ export const Stage = ({
   doc,
   timeline,
   clock,
-  view,
   playing,
   now,
+  inThree,
   duration,
   size,
   src,
@@ -88,6 +101,7 @@ export const Stage = ({
   select,
   seal,
   onPlacedText,
+  onPlaced,
   videoRef,
   moments3d,
   clipSize,
@@ -104,8 +118,12 @@ export const Stage = ({
   // Drag drafts are drawn through the shared renderer too, so they look final.
   const [draft, setDraft] = useState<Point[] | null>(null);
 
-  const live = useRef({ doc, timeline, view, selection, size, moments3d, clipSize });
-  live.current = { doc, timeline, view, selection, size, moments3d, clipSize };
+  // The whole uncropped frame: while placing the camera zoom or fitting the pitch calibration.
+  const fullFrame = selection?.kind === "camera" || selection?.kind === "pitch";
+  // Inside a 3D moment, paused, editing on the footage: the 3D steps aside for the footage frame of its instant.
+  const footageIn3d = !playing && (tool.gesture !== "none" || fullFrame);
+  const live = useRef({ doc, timeline, selection, size, moments3d, clipSize, fullFrame, footageIn3d, playing });
+  live.current = { doc, timeline, selection, size, moments3d, clipSize, fullFrame, footageIn3d, playing };
 
   // The picture, every frame.
   useEffect(() => {
@@ -118,13 +136,12 @@ export const Stage = ({
     void ensureSceneFont();
     const loop = (time: number) => {
       clock.tick(time);
-      const { doc: current, timeline: currentTimeline, view: currentView, selection: currentSelection, size: currentSize } = live.current;
+      const { doc: current, timeline: currentTimeline, selection: currentSelection, size: currentSize } = live.current;
       const moment = clock.moment();
       const scene = renderScene(current, currentTimeline, moment, currentSize, {
-        fullFrame: currentView === "edit",
-        hitAreas: currentView === "edit",
-        fades: currentView !== "edit",
-        ghost: currentView === "edit" && currentSelection?.kind === "item" ? new Set([currentSelection.id]) : undefined,
+        fullFrame: live.current.fullFrame,
+        hitAreas: true,
+        ghost: !live.current.playing && currentSelection?.kind === "item" ? new Set([currentSelection.id]) : undefined,
       });
       if (scene.svg !== lastSvg && sceneRef.current !== null) {
         sceneRef.current.innerHTML = scene.svg;
@@ -137,8 +154,8 @@ export const Stage = ({
         lastTransform = transform;
       }
       drawLenses(scene.lenses, canvases, lensesRef.current, video.current);
-      // The 3D picture, inside a 3D moment of the preview.
-      const state = currentView === "edit" ? null : live.current.moments3d.stateAt(moment);
+      // The 3D picture, inside a 3D moment (unless the person is editing on its footage).
+      const state = live.current.footageIn3d ? null : live.current.moments3d.stateAt(moment);
       const holder = threeRef.current;
       if (state !== null && holder !== null) {
         const { width, height } = live.current.clipSize;
@@ -165,22 +182,30 @@ export const Stage = ({
     };
   }, [clock]);
 
-  const editing = view === "edit";
+  // The 3D picture covers the stage: nothing on it is editable in 2D.
+  const threeShown = inThree && !footageIn3d;
+  const editing = !threeShown;
   const selectedItem = selection?.kind === "item" ? (doc.items.find((item) => item.id === selection.id) ?? null) : null;
 
+  /** The part of the frame on screen: the camera crop at the playhead, or the whole frame. */
+  const view: CameraRect = fullFrame ? FULL_FRAME : cameraAt(doc, now);
   const toFrame = (event: { clientX: number; clientY: number }): Point => {
     const rect = stageRef.current?.getBoundingClientRect();
     if (rect === undefined || rect.width === 0) return [0, 0];
-    return [round4((event.clientX - rect.left) / rect.width), round4((event.clientY - rect.top) / rect.height)];
+    const u = (event.clientX - rect.left) / rect.width;
+    const v = (event.clientY - rect.top) / rect.height;
+    // The crop of the frame on screen right now (the throttled `now` may lag a frame behind a pause).
+    const shown = fullFrame ? FULL_FRAME : cameraAt(doc, clock.moment().source);
+    return [round4(shown.x + u * shown.w), round4(shown.y + v * shown.h)];
   };
-  const toPx = ([x, y]: Point): Point => [x * size.width, y * size.height];
+  const toPx = ([x, y]: Point): Point => [((x - view.x) / view.w) * size.width, ((y - view.y) / view.h) * size.height];
 
   const finishMulti = (points: Point[], closed: boolean) => {
     setMulti(null);
     const kind = tool.kind;
     if (kind !== "chain" && kind !== "zone") return;
     if (points.length < (kind === "zone" || closed ? 3 : 2)) return;
-    const item = createItem(doc, kind, points, now, duration, kind === "chain" && closed ? { closed: true } : {});
+    const item = createItem(doc, kind, points, clock.moment().source, duration, kind === "chain" && closed ? { closed: true } : {});
     commitNew(item);
   };
 
@@ -189,11 +214,14 @@ export const Stage = ({
     if (styled.kind === "zone" || (styled.kind === "chain" && styled.closed === true)) styled.style.fill = newStyle.color;
     change({ ...doc, items: [...doc.items, styled] }, { selection: { kind: "item", id: styled.id } });
     if (styled.kind === "tag" || styled.kind === "text") onPlacedText(styled.id);
+    onPlaced();
   };
 
   const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (!editing || event.button !== 0) return;
     clock.pause();
+    // The paused frame's own time (the throttled prop may lag a frame behind a pause).
+    const now = clock.moment().source;
     const target = event.target as Element;
     const point = toFrame(event);
     const key = `drag-${++dragSerial}`;
@@ -279,6 +307,7 @@ export const Stage = ({
 
   const onPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (!editing) return;
+    const now = clock.moment().source;
     const point = toFrame(event);
     if (multi !== null) setMulti({ ...multi, hover: point });
     const current = drag.current;
@@ -367,6 +396,7 @@ export const Stage = ({
     const current = drag.current;
     drag.current = null;
     if (current === null) return;
+    const now = clock.moment().source;
     if (current.type === "draw" || current.type === "pen") {
       setDraft(null);
       const kind = tool.kind;
@@ -413,7 +443,7 @@ export const Stage = ({
   useEffect(() => {
     setMulti(null);
     setDraft(null);
-  }, [tool.id, view]);
+  }, [tool.id]);
 
   // Drafts, drawn by the same renderer as everything else.
   const draftSvg = (() => {
@@ -436,8 +466,8 @@ export const Stage = ({
     preview.to = Math.max(duration, 1);
     preview.style = { ...preview.style, color: newStyle.color, dash: newStyle.dash, fade: 0, opacity: 0.85 };
     if (kind === "zone") preview.style.fill = newStyle.color;
-    const draftDoc: ClipEdit = { ...doc, camera: [], items: [preview] };
-    return renderScene(draftDoc, timeline, momentAtSource(timeline, 0), size, { fullFrame: true }).svg;
+    const draftDoc: ClipEdit = { ...doc, items: [preview] };
+    return renderScene(draftDoc, timeline, clock.moment(), size, { fullFrame }).svg;
   })();
 
   const selectedPoints = selectedItem !== null ? pointsAt(selectedItem, now).map(toPx) : [];
@@ -448,7 +478,7 @@ export const Stage = ({
   return (
     <div
       ref={stageRef}
-      className={`ce-stage${editing ? " is-editing" : ""}${tool.gesture !== "none" && editing ? " is-drawing" : ""}`}
+      className={`ce-stage${tool.gesture !== "none" && editing ? " is-drawing" : ""}`}
       style={{ width: size.width, height: size.height }}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
@@ -510,7 +540,7 @@ export const Stage = ({
                 ? (() => {
                     const center = selectedItem.kind === "magnifier" ? selectedPoints[1] : selectedPoints[0];
                     if (center === undefined) return null;
-                    const r = (selectedItem.radius ?? (selectedItem.kind === "magnifier" ? 0.09 : 0.035)) * size.width;
+                    const r = ((selectedItem.radius ?? (selectedItem.kind === "magnifier" ? 0.09 : 0.035)) / view.w) * size.width;
                     return <rect data-handle="radius" className="ce-handle is-square" x={center[0] + r - 6} y={center[1] - 6} width={12} height={12} />;
                   })()
                 : null}

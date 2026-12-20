@@ -15,7 +15,7 @@
  * detector jitter; a missing or unsure joint falls back to a standing pose.
  */
 
-import { calibrationAt, cameraAt, type ClipEdit } from "./clip-edit.js";
+import { calibrationAt, cameraAt, freezesAt, type ClipEdit } from "./clip-edit.js";
 import { pitchMapping, type Mat3, type Vec2 } from "./clip-pitch.js";
 import {
   blendPose,
@@ -27,8 +27,8 @@ import {
   type CameraPose,
   type Vec3,
 } from "./clip-camera3d.js";
-import { arrowPath, groundDrawings, groundPointsAt, toPitchFor, type GroundDrawing, type GroundShape } from "./clip-drawings3d.js";
-import { cameraKeyAt, type BeatMoment, type CameraKey, type Mark, type MomentScene, type Ref, type RingTone, type SceneEvent, type Tone } from "./clip-scene3d.js";
+import { arrowPath, groundDrawingOpacity, groundDrawings, groundPointsAt, toPitchFor, type DrawingTimes, type GroundDrawing, type GroundShape } from "./clip-drawings3d.js";
+import { cameraKeyAt, footageFreezesIn, momentFreezes, SAME_INSTANT, type BeatMoment, type CameraKey, type Mark, type MomentScene, type Ref, type RingTone, type SceneEvent, type Tone } from "./clip-scene3d.js";
 import type { ClipTracking, Track, TrackRole, TrackSample } from "./clip-tracking.js";
 
 // ---------- the house style (the reference video's colours) ----------
@@ -94,8 +94,8 @@ export type Prepared = {
   ballByFrame: Map<number, Vec2>;
   /** The clip edit's drawings inside the moment, on the pitch, minus those the entry hides or a mark replaces. */
   drawings: GroundDrawing[];
-  /** Source times of the entry's 3D freezes. */
-  freezes: number[];
+  /** When the drawings show: the moment, the instants its 3D play holds, whether the footage holds its start (shared/clip-drawings3d.ts). */
+  drawingTimes: DrawingTimes;
 };
 
 // ---------- outputs ----------
@@ -263,7 +263,12 @@ export const prepareMoment = (input: MomentInput): Prepared => {
     ballKeys: [...(entry?.corrections?.ball ?? [])].sort((a, b) => a.t - b.t),
     ballByFrame,
     drawings,
-    freezes: (entry?.pacing ?? []).flatMap((pace) => (pace.kind === "freeze" ? [pace.at] : [])),
+    drawingTimes: {
+      from: range.from,
+      to: range.to,
+      freezes: momentFreezes(range, entry, footageFreezesIn(input.edit.time, range)).map((freeze) => freeze.at),
+      heldStart: freezesAt(input.edit, range.from, SAME_INSTANT).length > 0,
+    },
   };
   prepared.cameraKeys = entry?.camera !== undefined && entry.camera.length > 0 ? entry.camera : defaultCamera(prepared);
   if (prepared.header.length === 0) {
@@ -526,7 +531,7 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
 
   const marks: DrawnMark[] = [];
   for (const drawing of prepared.drawings) {
-    const opacity = drawingOpacity(prepared, drawing, t);
+    const opacity = groundDrawingOpacity(drawing, at, prepared.drawingTimes);
     if (opacity <= 0) continue;
     const mark = drawnShape(drawing.shape, groundPointsAt(drawing, t), drawing.radius, {
       colour: drawing.colour,
@@ -581,31 +586,6 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
 };
 
 // ---------- shapes on the grass ----------
-
-/** A drawing that is a single moment (attached to a freeze, or zero-length) shows this long in the 3D play when no 3D freeze sits at its moment. */
-export const MOMENT_DRAWING_SECONDS = 1;
-const SLACK = 0.0015;
-const DRAWING_FADE = 0.3;
-
-/**
- * How visible a carried drawing is at scene time t, 0..1. A drawing is on
- * screen for the same source times as in 2D. A drawing of a single moment
- * shows while a 3D freeze holds that moment, or - with no 3D freeze there -
- * for MOMENT_DRAWING_SECONDS of the play from it. It fades in and out over
- * DRAWING_FADE seconds of the scene clock, except where it begins or ends
- * on a 3D freeze or at the moment's own edges (the whole 3D fades there).
- */
-const drawingOpacity = (prepared: Prepared, drawing: GroundDrawing, t: number): number => {
-  const { from: momentFrom, to: momentTo } = prepared.input.range;
-  const frozenAt = (at: number) => prepared.freezes.some((freeze) => Math.abs(freeze - at) <= SLACK);
-  const from = drawing.from;
-  let to = drawing.to;
-  if (to - from <= SLACK && !frozenAt(from)) to = Math.min(momentTo, from + MOMENT_DRAWING_SECONDS);
-  if (t < from - SLACK || t > to + SLACK) return 0;
-  const fadeIn = from <= momentFrom + SLACK || frozenAt(from) || to - from < DRAWING_FADE * 2 ? 1 : (t - from) / DRAWING_FADE;
-  const fadeOut = to >= momentTo - SLACK || frozenAt(to) || to - from < DRAWING_FADE * 2 ? 1 : (to - t) / DRAWING_FADE;
-  return Math.max(0, Math.min(1, fadeIn, fadeOut));
-};
 
 type ShapeLook = { colour: string; width: number; dashed: boolean; fill: string | null; fillOpacity: number; opacity: number; markers: boolean; text: string | null };
 

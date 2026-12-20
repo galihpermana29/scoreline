@@ -744,7 +744,8 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
       <PanelHead title="3D moment" onDelete={actions.remove} />
       <p className="ce-help">
         The edited video turns this stretch into a 3D replay: it fades into a 3D pitch with the camera lined up on the picture, flies to an analysis view, plays the moment
-        with its players and ball, then flies back and fades out to the footage. Its sound is silent.
+        with its players and ball, then flies back and fades out to the footage. Its sound is silent. A freeze at its start holds the footage with its drawings first, and the
+        3D then starts on that same frozen instant; a freeze inside it holds the 3D play.
       </p>
       <Field label="From">
         <Seconds value={effect.from} max={effect.to - 1} onChange={(value) => replace("from", { ...effect, from: round3(value) })} onDone={seal} />
@@ -1079,8 +1080,6 @@ const EditPanel = ({ doc, now, duration, outputDuration, tool, change, select, s
         <dd>Duplicate, delete the selection</dd>
         <dt>K</dt>
         <dd>Keyframe the selected drawing</dd>
-        <dt>Tab</dt>
-        <dd>Switch Draw and Preview</dd>
         <dt>Esc</dt>
         <dd>Finish or cancel, then deselect</dd>
       </dl>

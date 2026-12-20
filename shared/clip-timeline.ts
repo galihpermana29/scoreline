@@ -18,10 +18,14 @@
  *   shared/clip-scene3d.ts `momentBeats`); the footage then continues from
  *   `to`. A moment crossing a trim edge is cut there; one shorter than half a
  *   second after the cut plays as footage.
+ * - A freeze strictly inside a 3D moment (ticket scl-45d.4) holds the 3D
+ *   play at its instant for its hold (`footageFreezesIn`); a freeze exactly
+ *   at a moment's `from` holds the footage before the 3D fades in, one at
+ *   its `to` holds the footage after it fades out.
  */
 
 import type { ClipEdit, Moment3d, Slow } from "./clip-edit.js";
-import { beatAt, localAtScene, momentBeats, sceneFor, type BeatMoment, type Beats, type Scene3d } from "./clip-scene3d.js";
+import { beatAt, footageFreezesIn, localAtScene, momentBeats, SAME_INSTANT, sceneFor, type BeatMoment, type Beats, type Scene3d } from "./clip-scene3d.js";
 
 export type TimelinePiece =
   | { kind: "play"; srcFrom: number; srcTo: number; rate: number; outFrom: number; outTo: number }
@@ -35,7 +39,9 @@ export type Timeline = { pieces: TimelinePiece[]; duration: number; trim: { star
 export type ThreeMoment = { index: number; from: number; to: number; beats: Beats; at: BeatMoment };
 
 /**
- * Where the output is at one output time. `held` = seconds into a freeze, 0 while playing.
+ * Where the output is at one output time. `held` = seconds into the hold(s)
+ * at this instant (a footage freeze, or a freeze of a 3D moment's play), 0
+ * while playing and during a 3D moment's fades and flights.
  * `three` is set inside a 3D moment; `source` is then the 3D scene's clock (the footage
  * frame the cross-fades blend with, and the inset's frame).
  */
@@ -58,6 +64,7 @@ export const buildTimeline = (edit: Pick<ClipEdit, "trim" | "time">, scene?: Sce
     .map((slow) => ({ from: Math.max(start, slow.from), to: Math.min(end, slow.to), rate: slow.rate }))
     .filter((slow) => slow.to - slow.from > EPSILON)
     .sort((a, b) => a.from - b.from);
+  // A freeze inside a 3D moment holds its 3D play instead (momentBeats).
   const freezes = edit.time
     .flatMap((effect) => (effect.kind === "freeze" && effect.at >= start - EPSILON && effect.at <= end + EPSILON && !insideMoment(effect.at) ? [effect] : []))
     .map((freeze) => ({ at: Math.min(end, Math.max(start, freeze.at)), hold: freeze.hold }))
@@ -93,7 +100,7 @@ export const buildTimeline = (edit: Pick<ClipEdit, "trim" | "time">, scene?: Sce
     if (next === undefined || next - at <= EPSILON) continue;
     const moment = moments.find((candidate) => Math.abs(candidate.from - at) <= EPSILON);
     if (moment !== undefined) {
-      const beats = momentBeats(moment, moment.entry);
+      const beats = momentBeats(moment, moment.entry, footageFreezesIn(edit.time, moment));
       pieces.push({ kind: "3d", index: moment.index, from: moment.from, to: moment.to, beats, outFrom: out, outTo: out + beats.duration });
       out += beats.duration;
       continue;
@@ -110,15 +117,20 @@ export const buildTimeline = (edit: Pick<ClipEdit, "trim" | "time">, scene?: Sce
 /** The moment at an output time (clamped to the output's length). */
 export const momentAtOutput = (timeline: Timeline, output: number): Moment => {
   const t = Math.min(Math.max(0, output), timeline.duration);
+  let holdsFrom = 0;
+  let previous: TimelinePiece | null = null;
   for (const piece of timeline.pieces) {
+    // Several freezes at one instant follow each other: `held` counts from the first.
+    if (piece.kind === "hold" && !(previous?.kind === "hold" && Math.abs(previous.at - piece.at) <= EPSILON)) holdsFrom = piece.outFrom;
+    previous = piece;
     if (t > piece.outTo + EPSILON) continue;
-    if (piece.kind === "hold") return { source: piece.at, output: t, held: t - piece.outFrom, frozen: true, rate: 0 };
+    if (piece.kind === "hold") return { source: piece.at, output: t, held: t - holdsFrom, frozen: true, rate: 0 };
     if (piece.kind === "3d") {
       const at = beatAt(piece.beats, t - piece.outFrom);
       return {
         source: at.scene,
         output: t,
-        held: at.frozen ? at.local : 0,
+        held: at.beat.kind === "hold" ? at.local - at.beat.outFrom : 0,
         frozen: at.frozen,
         rate: at.rate,
         three: { index: piece.index, from: piece.from, to: piece.to, beats: piece.beats, at },
@@ -172,4 +184,32 @@ export const momentAtSource = (timeline: Timeline, source: number): Moment => {
   const moment = momentAtOutput(timeline, output);
   // Outside the trim the editor still wants the exact source frame.
   return { ...moment, source };
+};
+
+/**
+ * The output time at which the holds at a source instant start: the first
+ * footage freeze there, or the freeze of a 3D moment's play there (the
+ * main play, not a replay); null when nothing holds that instant. The
+ * editor's timeline uses it to walk its playhead through a freeze block.
+ */
+export const holdStartAt = (timeline: Timeline, source: number): number | null => {
+  for (const piece of timeline.pieces) {
+    if (piece.kind === "hold" && Math.abs(piece.at - source) <= SAME_INSTANT) return piece.outFrom;
+    if (piece.kind === "3d" && source > piece.from && source < piece.to) {
+      const hold = piece.beats.beats.find((beat) => beat.kind === "hold" && Math.abs(beat.at - source) <= SAME_INSTANT);
+      if (hold !== undefined) return piece.outFrom + hold.outFrom;
+    }
+  }
+  return null;
+};
+
+/**
+ * The source time the editor's timeline shows for a moment: the moment's
+ * own, except during a 3D moment's replay (which runs the scene back over
+ * seconds already played), where it stays at the moment's end so the
+ * playhead never runs backwards.
+ */
+export const playheadSource = (moment: Moment): number => {
+  const beat = moment.three?.at.beat;
+  return beat?.kind === "play" && beat.replay ? moment.three!.to : moment.source;
 };

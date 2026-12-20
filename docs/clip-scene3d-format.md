@@ -12,7 +12,7 @@ If this page and that file ever disagree, the file is right and this page needs 
 1. The clip edit (`docs/clip-edit-format.md`) marks a stretch of the clip as a 3D moment: `{"kind": "3d", "from": 19, "to": 22.4}` in its `time` list.
 2. The tracking (`docs/clip-tracking-format.md`) measures that stretch: people, skeletons, teams, the ball and the camera.
 3. This document says what the moment means: names, events, callouts, rings, measurements, a headline metric, the camera path and the pacing.
-4. The editor's Preview, the 3D viewer (`/clips/<id>/3d`) and the edited-video render draw the moment from those three with the same code (`src/scene3d/`), so they cannot disagree.
+4. The editor's stage, the 3D viewer (`/clips/<id>/3d`) and the edited-video render draw the moment from those three with the same code (`src/scene3d/`), so they cannot disagree.
 
 A 3D moment without an entry here still plays: every tracked person as a stick figure, the ball with its trail, a default camera move and the transitions, with no callouts.
 The person's drawings inside the moment are drawn on the 3D grass too, with or without an entry (see "The person's drawings in 3D" below).
@@ -208,7 +208,9 @@ Every drawing of the clip edit that is on screen inside the 3D moment's stretch 
 
 - its picture points are carried onto the pitch: a drawing on the pitch plane through the clip edit's pitch calibration, a drawing on the screen through the tracking's measured camera of the frame it was drawn on (each keyframe at its own time, so a camera pan never moves it on the grass);
 - arrows keep their bend and get a head, lines and pen strokes stay lines, chains keep their markers (a closed chain is an area), zones, rectangles and ellipses become translucent areas, spotlights become circles of the same size on the ground, tags and text become chips at the point they point at, each in its own colour, width, dash and opacity;
-- a drawing of a single moment (attached to a freeze in the clip edit, or zero-length) shows while a 3D freeze (`pacing`) holds that moment, or, with no 3D freeze there, for one second of the play from it;
+- a drawing of a single moment (attached to a freeze in the clip edit, or zero-length) shows while the 3D play holds that moment - a `pacing` freeze, or a clip-edit freeze inside the moment - or, with nothing holding it, for one second of the play from it;
+- a drawing attached to a clip-edit freeze exactly at the moment's `from` ("freeze into 3D") stays on the grass at full opacity through the fade in and the fly in (the scene clock is held at that frozen instant), and leaves as the play starts running;
+- each drawing fades in and out over its own `style.fade` (0 = it pops), in the scene's seconds, except where it begins or ends on a 3D freeze or at the moment's edges, where the whole 3D fades;
 - magnifiers are left out (they enlarge the footage, which the 3D replaces), and so is a drawing with a point off the grass (above the touchline, in the stands) or drawn on a picture with no pitch calibration.
 
 `hideDrawings` lists drawings not to draw inside this moment, by their item `id`: for when the footage disagrees with one, or a mark replaces it (a mark's `drawing` hides its drawing by itself).
@@ -252,11 +254,11 @@ The speed caption on the timeline bar follows the pacing: "REAL TIME", "0.5× SP
 
 ## How a 3D moment plays
 
-A 3D moment's output is a sequence of beats (`momentBeats` in `shared/clip-scene3d.ts`), the same in the editor's Preview and the render:
+A 3D moment's output is a sequence of beats (`momentBeats` in `shared/clip-scene3d.ts`), the same in the editor and the render:
 
 1. Fade in: the footage holds on the moment's first frame and the 3D picture, lined up on it, fades in over `transition.fade`.
 2. Fly in: the camera flies from the broadcast view to the analysis camera over `transition.fly`; the overlay (header, timeline, event log, metric, inset) fades in.
-3. The play: the scene clock runs from `from` to `to` with the pacing's slow stretches and freezes, then any replays.
+3. The play: the scene clock runs from `from` to `to` with the pacing's slow stretches and freezes, then any replays. The clip edit's own freezes inside the moment hold the play too; at an instant where both a clip-edit freeze and a `pacing` freeze sit, the clip edit's hold is used, not the sum (`momentFreezes`).
 4. Fly out: the camera flies back to the broadcast view of the last frame; the overlay fades out.
 5. Fade out: the 3D picture fades out over the footage held on the last frame, and the footage plays on.
 

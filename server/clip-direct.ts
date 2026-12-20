@@ -32,10 +32,10 @@ import { spawn } from "node:child_process";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { groundDrawings, groundPointsAt, toPitchFor, type GroundDrawing, type SkippedDrawing } from "../shared/clip-drawings3d.js";
-import { calibrationsOf, clamp, type ClipEdit } from "../shared/clip-edit.js";
+import { describeShows, groundDrawings, groundPointsAt, toPitchFor, type DrawingTimes, type GroundDrawing, type SkippedDrawing } from "../shared/clip-drawings3d.js";
+import { calibrationsOf, clamp, freezesAt, type ClipEdit } from "../shared/clip-edit.js";
 import type { Vec2 } from "../shared/clip-pitch.js";
-import { momentBeats, sceneFor, type MomentScene, type Scene3d } from "../shared/clip-scene3d.js";
+import { footageFreezesIn, momentBeats, momentFreezes, SAME_INSTANT, sceneFor, type MomentScene, type Scene3d } from "../shared/clip-scene3d.js";
 import { sliceTracking, type ClipTracking } from "../shared/clip-tracking.js";
 import { buildTimeline } from "../shared/clip-timeline.js";
 import type { ClipDescription } from "./recorder.js";
@@ -334,7 +334,7 @@ type DrawingsBrief = {
   about: string;
   drawings: (Omit<GroundDrawing, "keys"> & {
     keys: { t: number; points: Vec2[] }[];
-    /** When it shows in the 3D play: its span, or for a single moment the 3D freeze there (else a second from it). */
+    /** When it shows in the 3D play, in words (shared/clip-drawings3d.ts `describeShows`). */
     shows: string;
     /** The tracked people nearest its first point when it appears and its last point when it goes (arrow: tail and tip). */
     start: { at: Vec2; t: number; nearest: NearTrack[] } | null;
@@ -379,7 +379,12 @@ const insidePolygon = (point: Vec2, polygon: readonly Vec2[]): boolean => {
 /** The drawings inside a moment as the 3D carries them, with who they point at, for the agent. */
 export const describeDrawings = (edit: ClipEdit, scene: Scene3d, range: DirectRange, tracking: ClipTracking): DrawingsBrief => {
   const { drawings, skipped } = groundDrawings(edit, range, toPitchFor(edit, tracking));
-  const freezes = (sceneFor(scene, range)?.pacing ?? []).flatMap((pace) => (pace.kind === "freeze" ? [pace.at] : []));
+  const times: DrawingTimes = {
+    from: range.from,
+    to: range.to,
+    freezes: momentFreezes(range, sceneFor(scene, range), footageFreezesIn(edit.time, range)).map((freeze) => freeze.at),
+    heldStart: freezesAt(edit, range.from, SAME_INSTANT).length > 0,
+  };
   return {
     about:
       "The person's drawings inside this 3D moment, carried onto the pitch exactly as the 3D draws them (pitch metres on 105 x 68, x from the left goal line, y from the far touchline; times in source seconds). shape: arrow (points tail, [bend,] tip), line, area (outline), circle (centre + radius m), label (where it points). Drawings with no pitch place are listed under skipped with the reason.",
@@ -397,16 +402,11 @@ export const describeDrawings = (edit: ClipEdit, scene: Scene3d, range: DirectRa
           : drawing.shape === "circle" && first[0] !== undefined
             ? peopleAt(tracking, appear).filter((person) => Math.hypot(person.at[0] - first[0]![0], person.at[1] - first[0]![1]) <= (drawing.radius ?? 0)).map((person) => person.track)
             : [];
-      const freezeHere = single && freezes.some((at) => Math.abs(at - drawing.from) <= 0.0015);
       return {
         ...drawing,
         radius: drawing.radius === null ? null : round(drawing.radius, 1),
         keys: drawing.keys.map((key) => ({ t: key.t, points: key.points.map(pointRound) })),
-        shows: single
-          ? freezeHere
-            ? `during the 3D freeze at ${drawing.from} s`
-            : `at ${drawing.from} s, a single moment${drawing.attached !== null ? " (attached to a freeze in the clip edit)" : ""}: with no 3D freeze there it shows for 1 s of the play; add a 3D freeze at ${drawing.from} s to hold it`
-          : `from ${round(Math.max(drawing.from, range.from))} to ${round(Math.min(drawing.to, range.to))} s`,
+        shows: describeShows(drawing, times),
         start: startPoint === undefined || startPoint === null ? null : { at: pointRound(startPoint), t: round(appear), nearest: nearestTo(tracking, startPoint, appear) },
         end:
           endPoint === undefined || endPoint === null
@@ -475,7 +475,7 @@ export const writeBrief = (args: {
   const existing = sceneFor(scene, range);
   const timeline = buildTimeline(edit, scene);
   const piece = timeline.pieces.find((candidate) => candidate.kind === "3d" && Math.abs(candidate.from - range.from) < 1e-6);
-  const beats = momentBeats(range, existing);
+  const beats = momentBeats(range, existing, footageFreezesIn(edit.time, range));
   const api = (path: string) => `${apiOrigin}/api/clips/${id}${path}`;
   const lines = [
     `# Brief: 3D moment ${range.from}-${range.to} s of clip ${id}`,
@@ -492,6 +492,18 @@ export const writeBrief = (args: {
     piece !== undefined
       ? `- In the edited video it starts at ${round(piece.outFrom)} s and currently lasts ${round(piece.outTo - piece.outFrom)} s (fade ${beats.fade} s + fly ${beats.fly} s in, the play, fly + fade out).`
       : "- It is not inside the clip edit's trim: it does not show in the edited video.",
+    ...(() => {
+      const atStart = freezesAt(edit, range.from, SAME_INSTANT);
+      const inside = footageFreezesIn(edit.time, range);
+      return [
+        ...(atStart.length > 0
+          ? [`- The person froze the footage at its start (${range.from} s, hold ${round(atStart.reduce((sum, entry) => sum + entry.freeze.hold, 0))} s): the footage holds there with their drawings first, then the 3D fades in on that frozen instant.`]
+          : []),
+        ...(inside.length > 0
+          ? [`- The person's own freezes inside it hold the 3D play (theirs win over a \`pacing\` freeze at the same instant, so do not add one there): ${inside.map((freeze) => `${freeze.at} s for ${round(freeze.hold)} s`).join(", ")}.`]
+          : []),
+      ];
+    })(),
     `- The tracking covers it${summary.calibrated !== null ? `, calibrated on the pitch from ${summary.calibrated.from} to ${summary.calibrated.to} s` : " but no frame is calibrated: pitch positions are missing"}${summary.cuts.length > 0 ? `; the picture cuts at ${summary.cuts.join(", ")} s` : ""}.`,
     "",
     "## The brief: the notes inside this moment",

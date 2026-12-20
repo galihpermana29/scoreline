@@ -26,7 +26,7 @@
  * Pure data and pure functions only: imported by the app and the server.
  */
 
-import { applyEase, clamp, EASES, round3, type Ease, type Moment3d } from "./clip-edit.js";
+import { applyEase, clamp, EASES, round3, type Ease, type Moment3d, type TimeEffect } from "./clip-edit.js";
 import type { Vec2 } from "./clip-pitch.js";
 import type { TrackRole } from "./clip-tracking.js";
 
@@ -229,13 +229,60 @@ const EPSILON = 1e-6;
 
 const speedLabel = (rate: number): string => (rate >= 1 ? "REAL TIME" : `${rate}× SPEED`);
 
+/** Two freezes this close (source seconds) are at the same instant: the clip edit's visibility slack. */
+export const SAME_INSTANT = 0.0015;
+
+/** A freeze of the 3D play: the clip edit's own (`owner`) or the scene entry's pacing. */
+export type MomentFreeze = { at: number; hold: number; label?: string; owner: boolean };
+
+/**
+ * The clip edit's footage freezes strictly inside a 3D moment (ticket
+ * scl-45d.4): each holds the 3D play at its instant for its hold, as if the
+ * scene's pacing had a freeze there. Several at one instant add up, as in
+ * the footage. A freeze exactly at the moment's `from` or `to` is not
+ * inside: it holds the footage before or after the 3D.
+ */
+export const footageFreezesIn = (time: readonly TimeEffect[], range: { from: number; to: number }): { at: number; hold: number }[] => {
+  const out: { at: number; hold: number }[] = [];
+  for (const effect of time) {
+    if (effect.kind !== "freeze" || effect.at <= range.from + EPSILON || effect.at >= range.to - EPSILON) continue;
+    const same = out.find((other) => Math.abs(other.at - effect.at) <= SAME_INSTANT);
+    if (same !== undefined) same.hold += effect.hold;
+    else out.push({ at: effect.at, hold: effect.hold });
+  }
+  return out.sort((a, b) => a.at - b.at);
+};
+
+/**
+ * Every freeze of a 3D moment's play, in time order: the scene entry's
+ * pacing freezes plus the clip edit's footage freezes inside it. Where the
+ * clip edit has a freeze at the same instant as a pacing freeze, the clip
+ * edit's wins (the person's hold, not the sum of both).
+ */
+export const momentFreezes = (range: { from: number; to: number }, entry: MomentScene | undefined, footage: readonly { at: number; hold: number }[] = []): MomentFreeze[] => {
+  const from = range.from;
+  const to = Math.max(from, range.to);
+  const allPaced = (entry?.pacing ?? []).flatMap((pace) =>
+    pace.kind === "freeze" && pace.at >= from - EPSILON && pace.at <= to + EPSILON ? [{ at: clamp(pace.at, from, to), hold: pace.hold, label: pace.label, owner: false }] : [],
+  );
+  const same = (a: number, b: number) => Math.abs(a - b) <= SAME_INSTANT;
+  // The person's hold; the scene's caption, when its pacing freezes the same instant.
+  const owned: MomentFreeze[] = footage
+    .filter((freeze) => freeze.at > from + EPSILON && freeze.at < to - EPSILON)
+    .map((freeze) => ({ at: freeze.at, hold: freeze.hold, label: allPaced.find((pace) => same(pace.at, freeze.at))?.label, owner: true }));
+  const paced = allPaced.filter((pace) => !owned.some((freeze) => same(freeze.at, pace.at)));
+  return [...owned, ...paced].sort((a, b) => a.at - b.at);
+};
+
 /**
  * The beats of a 3D moment [from, to] under its scene entry's pacing:
  * fade in and fly in (the scene held at `from`), the play (real time, slow
  * stretches, freezes, then any replays), fly out and fade out (held at
- * `to`). The moment's output length is the sum of its beats.
+ * `to`). The moment's output length is the sum of its beats. `footage`:
+ * the clip edit's freezes inside the moment (`footageFreezesIn`), which hold
+ * the 3D play like pacing freezes (see `momentFreezes`).
  */
-export const momentBeats = (range: { from: number; to: number }, entry?: MomentScene): Beats => {
+export const momentBeats = (range: { from: number; to: number }, entry?: MomentScene, footage: readonly { at: number; hold: number }[] = []): Beats => {
   const from = range.from;
   const to = Math.max(from, range.to);
   const fade = clamp(entry?.transition?.fade ?? DEFAULT_FADE, 0.1, 2);
@@ -245,9 +292,7 @@ export const momentBeats = (range: { from: number; to: number }, entry?: MomentS
     .flatMap((pace) => (pace.kind === "slow" ? [{ from: Math.max(from, pace.from), to: Math.min(to, pace.to), rate: pace.rate, label: pace.label }] : []))
     .filter((slow) => slow.to - slow.from > EPSILON)
     .sort((a, b) => a.from - b.from);
-  const freezes = pacing
-    .flatMap((pace) => (pace.kind === "freeze" && pace.at >= from - EPSILON && pace.at <= to + EPSILON ? [{ at: clamp(pace.at, from, to), hold: pace.hold, label: pace.label }] : []))
-    .sort((a, b) => a.at - b.at);
+  const freezes = momentFreezes(range, entry, footage);
   const replays = pacing.flatMap((pace) =>
     pace.kind === "replay" ? [{ from: Math.max(from, pace.from), to: Math.min(to, pace.to), rate: pace.rate, label: pace.label }] : [],
   );

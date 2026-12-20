@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { cameraAt, round3, round4, SLOW_RATES, type CameraKeyframe, type ClipEdit, type Style } from "../../shared/clip-edit";
+import { cameraAt, MOMENT3D_SECONDS, round3, round4, SLOW_RATES, type CameraKeyframe, type ClipEdit, type Freeze, type Style, type TimeEffect } from "../../shared/clip-edit";
 import type { Scene3d } from "../../shared/clip-scene3d";
-import { buildTimeline } from "../../shared/clip-timeline";
+import { buildTimeline, playheadSource } from "../../shared/clip-timeline";
 import { saveClipEdit } from "../api/clipEdit";
 import { fetchScene3d, fetchTrackingSlice } from "../api/scene3d";
 import { Moments3d } from "../scene3d/runtime";
 import { clipTitle, clipVideoUrl, type LibraryClip } from "../api/clips";
 import { Icon } from "../components/icons";
 import { browsePath, navigate } from "../lib/router";
-import { EditorClock, type View } from "./clock";
+import { EditorClock } from "./clock";
 import { addKeyframeAt, duplicateItem, removeTimeEffect, updateItem, useEditState, withoutCalibration } from "./editState";
 import { Inspector, Swatches } from "./Inspector";
 import { RenderControl } from "./RenderControl";
@@ -22,9 +22,11 @@ import { TOOLS, ToolGlyph, toolById, type ToolId } from "./tools";
  * notes - saved as the clip's clip edit (docs/clip-edit-format.md). One
  * state model (document + selection + undo history, editState.ts), one
  * playback clock (clock.ts), one scene renderer shared with the server
- * render (shared/clip-scene.ts). 3D moments (ticket scl-99s.2) preview
- * through the same 3D drawing as the render (src/scene3d/), from the
- * clip's 3D scene and each moment's tracking. Desktop only.
+ * render (shared/clip-scene.ts). One view (ticket scl-45d.4): playing
+ * plays exactly what the render produces, and pausing leaves the person on
+ * that frame to draw. 3D moments (ticket scl-99s.2) play through the same
+ * 3D drawing as the render (src/scene3d/), from the clip's 3D scene and
+ * each moment's tracking. Desktop only.
  */
 
 type SaveState = { status: "saved" | "pending" | "saving" | "error"; message?: string };
@@ -91,7 +93,6 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
     };
   }, [clip.id, pieces3d, trackedTick, moments3d]);
   const [clock] = useState(() => new EditorClock(timeline, clip.quality.fps));
-  const [view, setView] = useState<View>("edit");
   const [toolId, setToolId] = useState<ToolId>("select");
   const tool = toolById(toolId);
   const [newStyle, setNewStyle] = useState<Pick<Style, "color" | "dash">>({ color: "#ffd60a", dash: false });
@@ -99,17 +100,22 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
   const [notice, setNotice] = useState<string | null>(null);
 
   // The playhead, for React (the picture itself reads the clock every frame).
-  const [now, setNow] = useState({ source: 0, output: 0, playing: false, frozen: false });
+  // `source`: the picture's own source time (the 3D clock's inside a 3D moment); `shown`: where the timeline puts the playhead.
+  const [now, setNow] = useState({ source: 0, shown: 0, output: 0, playing: false, outside: false, inThree: false });
   useEffect(() => {
     const update = () => {
       const moment = clock.moment();
-      setNow({ source: moment.source, output: moment.output, playing: clock.playing, frozen: moment.frozen && moment.three === undefined });
+      const next = { source: moment.source, shown: playheadSource(moment), output: moment.output, playing: clock.playing, outside: clock.outside, inThree: moment.three !== undefined };
+      setNow((current) =>
+        current.source === next.source && current.shown === next.shown && current.output === next.output && current.playing === next.playing && current.outside === next.outside && current.inThree === next.inThree
+          ? current
+          : next,
+      );
     };
     update();
     return clock.subscribe(update);
   }, [clock]);
   useEffect(() => clock.setTimeline(timeline), [clock, timeline]);
-  useEffect(() => clock.setView(view), [clock, view]);
   useEffect(() => () => clock.detach(), [clock]);
   const attachVideo = useCallback(
     (video: HTMLVideoElement | null) => {
@@ -209,7 +215,6 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
     const key: CameraKeyframe = { t: at, x: round4(current.x), y: round4(current.y), w: round4(current.w), ease: "ease" };
     const camera = [...doc.camera.filter((other) => Math.abs(other.t - at) >= 0.02), key].sort((a, b) => a.t - b.t);
     change({ ...doc, camera }, { selection: { kind: "camera", index: camera.indexOf(key) } });
-    if (view === "preview") setView("edit");
   };
   const addFreeze = () => {
     const time = [...doc.time, { kind: "freeze" as const, at, hold: 2 }];
@@ -222,19 +227,33 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
       flash("A slow stretch is already playing here - move the playhead past it.");
       return;
     }
+    setNotice(null);
     const time = [...doc.time, { kind: "slow" as const, from: at, to, rate: SLOW_RATES[0] }];
     change({ ...doc, time }, { selection: { kind: "time", index: time.length - 1 } });
   };
+  /**
+   * A 3D moment from the playhead (ticket scl-45d.4). On a freeze (its
+   * block, or within a frame of its moment) it starts exactly at the
+   * freeze: the footage holds with its drawings, then the 3D fades in on
+   * that instant. Freezes never block it; it fills the gap up to 3 s before
+   * the next slow stretch or 3D moment, or the clip's end.
+   */
   const add3d = () => {
-    const to = round3(Math.min(duration, at + 3));
-    const blocked = doc.time.some((effect) =>
-      effect.kind === "freeze" ? effect.at > at && effect.at < to : effect.from < to && at < effect.to,
-    );
-    if (blocked || to - at < 1) {
-      flash("A 3D moment needs 1 to 30 seconds clear of freezes, slow stretches and other 3D moments - move the playhead.");
+    const frame = clock.frame;
+    const onFreeze = doc.time
+      .flatMap((effect) => (effect.kind === "freeze" && Math.abs(effect.at - now.source) <= frame + 1e-6 ? [effect.at] : []))
+      .sort((a, b) => Math.abs(a - now.source) - Math.abs(b - now.source))[0];
+    const from = onFreeze ?? at;
+    const clashing = doc.time.filter((effect): effect is Exclude<TimeEffect, Freeze> => effect.kind !== "freeze");
+    const inside = clashing.some((effect) => from >= effect.from - 1e-6 && from < effect.to - 1e-6);
+    const next = clashing.reduce((limit, effect) => (effect.from > from + 1e-6 ? Math.min(limit, effect.from) : limit), duration);
+    const to = round3(Math.min(from + 3, next, duration, from + MOMENT3D_SECONDS[1]));
+    if (inside || to - from < MOMENT3D_SECONDS[0] - 1e-6) {
+      flash("No room for a 3D moment here: it needs at least 1 second clear of slow stretches and other 3D moments.");
       return;
     }
-    const time = [...doc.time, { kind: "3d" as const, from: at, to }];
+    setNotice(null);
+    const time = [...doc.time, { kind: "3d" as const, from, to }];
     change({ ...doc, time }, { selection: { kind: "time", index: time.length - 1 } });
   };
   const addNote = () => {
@@ -290,6 +309,19 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
     if (selection?.kind === "item") change(updateItem(doc, selection.id, (item) => ({ ...item, style: { ...item.style, dash } })));
   };
   const seek = useCallback((source: number) => clock.seekSource(source), [clock]);
+  const seekOutput = useCallback((output: number) => clock.seekOutput(output), [clock]);
+  // A drawing placed on the footage inside a 3D moment: back to Select, so the 3D shows again with it on the grass.
+  const onPlaced = useCallback(() => {
+    if (clock.moment().three !== undefined) setToolId("select");
+  }, [clock]);
+  const footageIn3d = now.inThree && !now.playing && (tool.gesture !== "none" || selection?.kind === "camera" || selection?.kind === "pitch");
+  const stageFlag = now.outside
+    ? "Outside the trim · not in the edited video"
+    : footageIn3d
+      ? tool.gesture !== "none"
+        ? `Drawing on the footage at ${formatTime(now.source)} · the 3D shows again once it is placed`
+        : `Editing on the footage at ${formatTime(now.source)} · deselect to see the 3D`
+      : null;
 
   // ---------- keyboard ----------
   const keys = useRef<(event: KeyboardEvent) => void>(() => undefined);
@@ -300,6 +332,8 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
       return;
     }
     if (isTyping(event.target)) return;
+    // A focused slider takes its own arrow keys (they would also step the playhead).
+    if (event.target instanceof HTMLInputElement && event.target.type === "range" && event.key.startsWith("Arrow")) return;
     const mod = event.metaKey || event.ctrlKey;
     const key = event.key.toLowerCase();
     if (mod) {
@@ -329,15 +363,10 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
         if (selection !== null) select(null);
         else setToolId("select");
         break;
-      case "Tab":
-        setView((current) => (current === "edit" ? "preview" : "edit"));
-        break;
       default: {
         const toolHit = TOOLS.find((candidate) => candidate.key === key);
-        if (toolHit !== undefined) {
-          setToolId(toolHit.id);
-          if (view === "preview") setView("edit");
-        } else if (key === "k") keyframeSelected();
+        if (toolHit !== undefined) setToolId(toolHit.id);
+        else if (key === "k") keyframeSelected();
         else if (key === "c") addCamera();
         else if (key === "f") addFreeze();
         else if (key === "w") addSlow();
@@ -383,14 +412,6 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
           </button>
         </span>
         <RenderControl clipId={clip.id} flush={flush} savedTick={savedTick} />
-        <span className="ce-segmented ce-view" role="radiogroup" aria-label="View">
-          <button type="button" role="radio" aria-checked={view === "edit"} className={view === "edit" ? "is-on" : ""} onClick={() => setView("edit")}>
-            Draw
-          </button>
-          <button type="button" role="radio" aria-checked={view === "preview"} className={view === "preview" ? "is-on" : ""} onClick={() => setView("preview")}>
-            Preview
-          </button>
-        </span>
       </header>
 
       <nav className="ce-rail" aria-label="Drawing tools">
@@ -402,7 +423,6 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
             aria-pressed={candidate.id === toolId}
             title={`${candidate.label} (${candidate.key.toUpperCase()})`}
             aria-label={candidate.label}
-            disabled={view === "preview"}
             onClick={() => setToolId(candidate.id)}
           >
             <ToolGlyph id={candidate.id} />
@@ -416,9 +436,9 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
             doc={doc}
             timeline={timeline}
             clock={clock}
-            view={view}
             playing={now.playing}
             now={now.source}
+            inThree={now.inThree}
             duration={duration}
             size={size}
             src={clipVideoUrl(clip.id)}
@@ -429,11 +449,12 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
             select={select}
             seal={seal}
             onPlacedText={() => setFocusText((value) => value + 1)}
+            onPlaced={onPlaced}
             videoRef={attachVideo}
             moments3d={moments3d}
             clipSize={clipSize}
           />
-          {view === "preview" ? <span className="ce-preview-flag">Preview · plays like the edited video</span> : null}
+          {stageFlag !== null ? <span className="ce-stage-flag">{stageFlag}</span> : null}
           {notice !== null ? (
             <span className="ce-notice" role="status">
               {notice}
@@ -450,16 +471,9 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
           <button type="button" className="ce-icon-button" onClick={() => clock.step(1)} title="Forward one frame (→)" aria-label="Forward one frame">
             <Icon name="chevron-right" size={16} />
           </button>
-          <span className="ce-clock">
-            {view === "preview" ? (
-              <>
-                {formatTime(now.output)} <span>/ {formatTime(timeline.duration)} edited</span>
-              </>
-            ) : (
-              <>
-                {formatTime(now.source)} <span>/ {formatTime(duration)}</span>
-              </>
-            )}
+          <span className="ce-clock" title="Edited video time / its length · the clip's own (source) time">
+            {now.outside ? <>--:--.-</> : formatTime(now.output)} <span>/ {formatTime(timeline.duration)} edited</span>
+            <span className="ce-clock-source"> · source {formatTime(now.shown)}</span>
           </span>
           <span className="ce-transport-style" aria-label="Colour and line of new drawings (and of the selected one)">
             <Swatches value={newStyle.color} onChange={pickColor} />
@@ -475,7 +489,7 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
               </svg>
             </button>
           </span>
-          <span className="ce-transport-hint">{view === "edit" ? tool.hint : "Freezes hold, slow stretches slow down and the camera zooms - exactly as the render will."}</span>
+          <span className="ce-transport-hint">{tool.hint}</span>
         </div>
       </main>
 
@@ -504,9 +518,9 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
         <Timeline
           doc={doc}
           duration={duration}
-          now={now.source}
+          now={now.shown}
           output={now.output}
-          frozen={view === "preview" ? now.frozen : false}
+          outside={now.outside}
           playing={now.playing}
           timeline={timeline}
           selection={selection}
@@ -514,6 +528,7 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
           select={select}
           seal={seal}
           seek={seek}
+          seekOutput={seekOutput}
         />
       </section>
     </div>

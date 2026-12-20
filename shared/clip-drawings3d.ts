@@ -31,6 +31,7 @@
 
 import { applyEase, attachedAt, calibrationAt, clamp, type ClipEdit, type Ease, type EditItem, type ItemKind, type Plane, type Point } from "./clip-edit.js";
 import { pitchMapping, project, type Mat3, type Vec2 } from "./clip-pitch.js";
+import type { BeatMoment } from "./clip-scene3d.js";
 import type { ClipTracking } from "./clip-tracking.js";
 
 /** What a drawing becomes on the 3D grass. */
@@ -63,6 +64,8 @@ export type GroundDrawing = {
   fill: string | null;
   fillOpacity: number;
   opacity: number;
+  /** Seconds of its fade in and out (the clip edit's `style.fade`); 0 = it pops in and out. */
+  fade: number;
   /** The drawing's words: a tag's or a text's text, or the optional label of any other kind. */
   text: string | null;
 };
@@ -289,6 +292,7 @@ export const groundDrawings = (
       fill: shape === "area" ? (item.style.fill ?? (item.kind === "zone" || item.kind === "chain" ? item.style.color : null)) : shape === "circle" ? (item.style.fill ?? item.style.color) : null,
       fillOpacity: shape === "circle" && item.style.fill === null ? 0.22 : item.style.fillOpacity,
       opacity: item.style.opacity,
+      fade: item.style.fade,
       text: label === "" ? null : label,
     });
   }
@@ -328,4 +332,71 @@ export const arrowPath = (points: readonly Vec2[], steps = 40): Vec2[] => {
     out.push([u * u * a[0] + 2 * u * t * control[0] + t * t * c[0], u * u * a[1] + 2 * u * t * control[1] + t * t * c[1]]);
   }
   return out;
+};
+
+// ---------- when a carried drawing shows ----------
+
+/** A drawing that is a single moment (attached to a freeze, or zero-length) shows this long in the 3D play when nothing holds its moment. */
+export const MOMENT_DRAWING_SECONDS = 1;
+const SLACK = 0.0015;
+
+/**
+ * What decides when drawings show inside one 3D moment: its range, the
+ * source instants its 3D play holds (`momentFreezes`: the scene's pacing
+ * freezes and the clip edit's freezes inside it), and whether a clip-edit
+ * freeze sits exactly at its `from` (the footage holds there first: "freeze
+ * into 3D").
+ */
+export type DrawingTimes = { from: number; to: number; freezes: readonly number[]; heldStart: boolean };
+
+/**
+ * How visible a carried drawing is at one beat of its 3D moment, 0..1
+ * (ticket scl-45d.4). The rules, shared by the 3D picture and the director
+ * agent's brief:
+ *
+ * - A drawing is on screen for the same source times as in 2D (the scene
+ *   clock against its `from`..`to`).
+ * - A drawing of a single moment at the moment's `from`, where a clip-edit
+ *   freeze holds the footage before the 3D, stays on the grass at full
+ *   opacity through the fade in and the fly in (and any 3D freeze at that
+ *   instant), and leaves as the play starts running.
+ * - Any other drawing of a single moment shows while the 3D play holds its
+ *   moment, or - when nothing holds it - for MOMENT_DRAWING_SECONDS of the
+ *   play from it.
+ * - It fades in and out over its own `fade` (scene seconds; 0 pops), except
+ *   where it begins or ends on a 3D freeze or at the moment's own edges
+ *   (the whole 3D fades there).
+ */
+export const groundDrawingOpacity = (
+  drawing: Pick<GroundDrawing, "from" | "to" | "fade">,
+  at: Pick<BeatMoment, "scene" | "beat">,
+  times: DrawingTimes,
+): number => {
+  const t = at.scene;
+  const frozenAt = (instant: number) => times.freezes.some((freeze) => Math.abs(freeze - instant) <= SLACK);
+  const from = drawing.from;
+  const single = drawing.to - from <= SLACK;
+  if (single && times.heldStart && Math.abs(from - times.from) <= SLACK) {
+    const beat = at.beat;
+    return beat.kind === "fade-in" || beat.kind === "fly-in" || (beat.kind === "hold" && Math.abs(beat.at - from) <= SLACK) ? 1 : 0;
+  }
+  const to = single && !frozenAt(from) ? Math.min(times.to, from + MOMENT_DRAWING_SECONDS) : drawing.to;
+  if (t < from - SLACK || t > to + SLACK) return 0;
+  const fade = drawing.fade;
+  if (fade <= 0 || to - from < fade * 2) return 1;
+  const fadeIn = from <= times.from + SLACK || frozenAt(from) ? 1 : (t - from) / fade;
+  const fadeOut = to >= times.to - SLACK || frozenAt(to) ? 1 : (to - t) / fade;
+  return Math.max(0, Math.min(1, fadeIn, fadeOut));
+};
+
+/** When a carried drawing shows in the 3D play, in words (the director agent's brief); the rule is `groundDrawingOpacity`. */
+export const describeShows = (drawing: Pick<GroundDrawing, "from" | "to" | "attached">, times: DrawingTimes): string => {
+  const round = (value: number) => Math.round(value * 1000) / 1000;
+  const single = drawing.to - drawing.from <= SLACK;
+  if (!single) return `from ${round(Math.max(drawing.from, times.from))} to ${round(Math.min(drawing.to, times.to))} s`;
+  if (times.heldStart && Math.abs(drawing.from - times.from) <= SLACK) {
+    return `attached to the freeze at the moment's start (${drawing.from} s): on the frozen footage, then on the grass through the fade in and the fly in; it leaves as the play starts`;
+  }
+  if (times.freezes.some((freeze) => Math.abs(freeze - drawing.from) <= SLACK)) return `during the 3D freeze at ${drawing.from} s`;
+  return `at ${drawing.from} s, a single moment${drawing.attached !== null ? " (attached to a freeze in the clip edit)" : ""}: with nothing holding that moment it shows for ${MOMENT_DRAWING_SECONDS} s of the play; add a 3D freeze at ${drawing.from} s to hold it`;
 };

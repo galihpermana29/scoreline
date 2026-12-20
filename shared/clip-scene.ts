@@ -70,14 +70,12 @@ export type Lens = { id: string; circle: { cx: number; cy: number; r: number }; 
 export type Scene = { svg: string; camera: CameraRect; lenses: Lens[] };
 
 export type SceneOptions = {
-  /** Ignore the document's camera (the editor's drawing view shows the whole frame). */
+  /** Ignore the document's camera (the editor shows the whole frame while a camera key or the pitch calibration is placed). */
   fullFrame?: boolean;
   /** Add invisible wide strokes so thin drawings are easy to click (editor only, never rendered). */
   hitAreas?: boolean;
   /** Item ids drawn faintly even outside their time (the editor's selected drawing). */
   ghost?: ReadonlySet<string>;
-  /** false: a visible drawing is fully opaque (the editor's drawing view); fades apply by default. */
-  fades?: boolean;
 };
 
 const EPSILON = 1e-6;
@@ -560,7 +558,7 @@ export const renderScene = (edit: ClipEdit, timeline: Timeline, moment: Moment, 
   const groups: string[] = [];
   const lenses: Lens[] = [];
   for (const item of edit.items) {
-    let opacity = options.fades === false ? (isVisibleAt(item, moment.source) ? 1 : 0) : itemOpacity(item, timeline, moment);
+    let opacity = itemOpacity(item, timeline, moment);
     if (opacity <= 0 && options.ghost?.has(item.id) === true) opacity = 0.35;
     if (opacity <= 0) continue;
     const points = pointsAt(item, moment.source);

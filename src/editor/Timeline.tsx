@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { attachedAt, MAX_FREEZE_HOLD, MIN_TRIM_SECONDS, round3, type ClipEdit, type TimeEffect } from "../../shared/clip-edit";
-import type { Timeline as OutputTimeline } from "../../shared/clip-timeline";
+import { holdStartAt, type Timeline as OutputTimeline } from "../../shared/clip-timeline";
 import { moveFreeze, shiftItemTime, type Selection } from "./editState";
 import { Icon } from "../components/icons";
 import { KIND_LABEL } from "./tools";
@@ -31,10 +31,10 @@ type Props = {
   duration: number;
   /** The playhead's source time. */
   now: number;
-  /** The playhead's output time (preview). */
+  /** The playhead's output time. */
   output: number;
-  /** True while the preview stands inside a freeze's hold. */
-  frozen: boolean;
+  /** True while the playhead is parked outside the trim. */
+  outside: boolean;
   playing: boolean;
   timeline: OutputTimeline;
   selection: Selection;
@@ -42,6 +42,8 @@ type Props = {
   select: (selection: Selection) => void;
   seal: () => void;
   seek: (source: number) => void;
+  /** Puts the playhead on an output time (inside a freeze's hold). */
+  seekOutput: (output: number) => void;
 };
 
 type Drag =
@@ -61,6 +63,8 @@ const MAX_PX_PER_SECOND = 900;
 const NOTE_ROW = 22;
 const FOLLOW_PAUSE_MS = 1500;
 const SAME = 0.0005;
+/** The playhead counts as at a freeze's moment within this many source seconds (the clip edit's visibility slack). */
+const HOLD_SLACK = 0.0015;
 let serial = 0;
 
 const formatTime = (seconds: number): string => {
@@ -117,7 +121,7 @@ const tickStep = (pxPerSecond: number): number => [0.1, 0.2, 0.5, 1, 2, 5, 10, 1
 
 const noteLabel = (note: ClipEdit["notes"][number]): string => note.tags[0] ?? (note.text.trim() === "" ? "Note" : note.text.trim().slice(0, 18));
 
-export const Timeline = ({ doc, duration, now, output, frozen, playing, timeline, selection, change, select, seal, seek }: Props) => {
+export const Timeline = ({ doc, duration, now, output, outside, playing, timeline, selection, change, select, seal, seek, seekOutput }: Props) => {
   const scrollRef = useRef<HTMLDivElement>(null);
   const trackRef = useRef<HTMLDivElement>(null);
   const [viewWidth, setViewWidth] = useState(600);
@@ -156,14 +160,31 @@ export const Timeline = ({ doc, duration, now, output, frozen, playing, timeline
   const xl = (t: number) => x(axis.last(t));
 
   // ---------- the playhead on the axis ----------
+  // At a freeze's moment: as far into its block(s) as the output has held there - at the start before
+  // the hold, walking through it during the hold, at the end after it (e.g. while a 3D moment fades in).
   const playheadA = useMemo(() => {
-    if (!frozen) return axis.first(now);
-    // Inside a hold: as far into the freeze block(s) at this moment as the preview has held.
-    const holds = timeline.pieces.filter((piece) => piece.kind === "hold" && Math.abs(piece.at - now) <= SAME);
-    const start = holds[0]?.outFrom ?? output;
-    const total = holds.reduce((sum, piece) => sum + (piece.outTo - piece.outFrom), 0);
-    return axis.first(now) + Math.max(0, Math.min(total, output - start));
-  }, [axis, now, output, frozen, timeline]);
+    const blocks = axis.blocks.filter((block) => Math.abs(block.at - now) <= HOLD_SLACK);
+    const first = blocks[0];
+    if (first === undefined) return axis.first(now);
+    const total = blocks.reduce((sum, block) => sum + block.hold, 0);
+    const start = outside ? null : holdStartAt(timeline, first.at);
+    return first.start + (start === null ? 0 : Math.max(0, Math.min(total, output - start)));
+  }, [axis, now, output, outside, timeline]);
+
+  /** Puts the playhead at an axis position: inside a freeze block, that far into its hold; elsewhere on the source time. */
+  const seekAxis = (a: number) => {
+    const block = axis.blocks.find((candidate) => a >= candidate.start && a <= candidate.end);
+    if (block !== undefined) {
+      const first = axis.blocks.find((candidate) => Math.abs(candidate.at - block.at) <= SAME)!;
+      const total = axis.blocks.reduce((sum, candidate) => (Math.abs(candidate.at - block.at) <= SAME ? sum + candidate.hold : sum), 0);
+      const start = holdStartAt(timeline, block.at);
+      if (start !== null) {
+        seekOutput(start + Math.max(0, Math.min(total, a - first.start)));
+        return;
+      }
+    }
+    seek(round3(axis.source(a)));
+  };
 
   // ---------- zoom ----------
   const setScroll = (value: number) => {
@@ -317,7 +338,7 @@ export const Timeline = ({ doc, duration, now, output, frozen, playing, timeline
       select({ kind: "note", index: Number(note) });
     } else if (target.closest("[data-ruler]") !== null || target.closest("[data-lane-bg]") !== null) {
       drag.current = { type: "scrub" };
-      seek(round3(axis.source(a)));
+      seekAxis(a);
     } else return;
     event.currentTarget.setPointerCapture(event.pointerId);
   };
@@ -328,7 +349,7 @@ export const Timeline = ({ doc, duration, now, output, frozen, playing, timeline
     const a = axisAt(event.clientX);
     switch (current.type) {
       case "scrub":
-        seek(round3(axis.source(a)));
+        seekAxis(a);
         return;
       case "trim": {
         const t = timeAt(event.clientX);
@@ -603,7 +624,8 @@ export const Timeline = ({ doc, duration, now, output, frozen, playing, timeline
                       key={index}
                       data-effect={index}
                       className={`ce-tl-slow is-3d${selected ? " is-selected" : ""}`}
-                      style={{ left: xf(effect.from), width: Math.max(6, xl(effect.to) - xf(effect.from)) }}
+                      // A freeze at its start holds the footage before the 3D, one at its end after it: the bar sits between those blocks.
+                      style={{ left: xl(effect.from), width: Math.max(6, xf(effect.to) - xl(effect.from)) }}
                       title={`3D moment ${formatTime(effect.from)} to ${formatTime(effect.to)}`}
                     >
                       <span className="ce-tl-edge is-from" data-effect={index} data-edge="from" />

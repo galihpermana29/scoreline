@@ -37,7 +37,8 @@ Everything you need is in that folder or behind the server's API.
    Tie an arrow to the run or pass it marks: a `run` measurement or a `pass` event for the same player and times, a callout on that player, a speed or distance that proves the point.
    Where a drawing is close but not exact (an arrow that should end where the runner actually arrived, a zone that should follow the defenders), replace it with a mark (`marks`, with `drawing` set to its id): an arrow from `{"track": id, "at": start}` to `{"track": id, "at": end}`, a zone through the defenders' places, a label that says what it shows.
    When the footage disagrees with a drawing, leave it out with `hideDrawings` and say why in your summary; never silently drop one.
-   A drawing of a single moment shows only while a 3D freeze holds that moment: put a freeze there when it matters.
+   A drawing of a single moment shows only while the 3D play holds that moment (a `pacing` freeze, or the person's own freeze inside the moment, which the brief lists as a 3D freeze): put a freeze there when it matters. A drawing attached to the person's freeze at the moment's start shows through the fade in and fly in and leaves as the play starts; the brief's `shows` line says which rule applies to each drawing.
+   Where the person's own freeze sits inside the moment, do not add a `pacing` freeze at the same instant: theirs wins.
 7. Write the entry to `entry.json` with the Write tool (change it later with Edit) and save it with the PUT command from `brief.md`.
    A 422 answer names every problem by path; fix them all and save again.
 8. Check your work: fetch at least three rendered stills (`edit=1`) at the key times (the main event, a freeze, the end) and Read them.

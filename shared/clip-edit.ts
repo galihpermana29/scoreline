@@ -97,8 +97,10 @@ export type Slow = { kind: "slow"; from: number; to: number; rate: SlowRate };
 /**
  * A 3D moment: inside [from, to] the edited video turns into the 3D scene
  * of that stretch (docs/clip-scene3d-format.md), with a camera move in and
- * out. The 3D scene owns the pacing there, so no freeze or slow stretch may
- * overlap it.
+ * out. The 3D scene owns the pacing there, so no slow stretch or other 3D
+ * moment may overlap it. A freeze inside it holds the 3D play at its
+ * instant; one at its `from` holds the footage before the 3D (ticket
+ * scl-45d.4).
  */
 export type Moment3d = { kind: "3d"; from: number; to: number };
 export type TimeEffect = Freeze | Slow | Moment3d;
@@ -209,7 +211,8 @@ export const defaultStyle = (kind: ItemKind): Style => {
     fill: filled ? "#ffd60a" : null,
     fillOpacity: 0.3,
     opacity: 1,
-    fade: 0.3,
+    // New drawings pop in and out; a fade is opt-in per drawing (ticket scl-45d.4).
+    fade: 0,
   };
 };
 
@@ -569,7 +572,6 @@ export const validateClipEdit = (
 
   const effects = list(ctx, value["time"], "time", 100);
   const slows: { from: number; to: number; index: number }[] = [];
-  const freezes: { at: number; index: number }[] = [];
   const moments: { from: number; to: number; index: number }[] = [];
   effects?.forEach((effect, index) => {
     const path = `time[${index}]`;
@@ -579,9 +581,8 @@ export const validateClipEdit = (
     }
     const kind = oneOf(ctx, effect["kind"], `${path}.kind`, ["freeze", "slow", "3d"] as const);
     if (kind === "freeze") {
-      const at = time(ctx, effect["at"], `${path}.at`);
+      time(ctx, effect["at"], `${path}.at`);
       num(ctx, effect["hold"], `${path}.hold`, 0.1, MAX_FREEZE_HOLD);
-      if (at !== null) freezes.push({ at, index });
     } else if (kind === "slow") {
       const from = time(ctx, effect["from"], `${path}.from`);
       const to = time(ctx, effect["to"], `${path}.to`);
@@ -613,7 +614,7 @@ export const validateClipEdit = (
       ctx.problems.push({ path: `time[${current.index}].from`, message: `overlaps the slow stretch time[${previous.index}]` });
     }
   }
-  // Inside a 3D moment the 3D scene owns the pacing: no freeze, slow stretch or other 3D moment there.
+  // Inside a 3D moment the 3D scene owns the pacing: no slow stretch or other 3D moment there. A freeze may sit inside one: it holds the 3D play (shared/clip-timeline.ts).
   moments.sort((a, b) => a.from - b.from);
   for (let index = 0; index < moments.length; index += 1) {
     const moment = moments[index]!;
@@ -624,11 +625,6 @@ export const validateClipEdit = (
     for (const slow of slows) {
       if (slow.from < moment.to && moment.from < slow.to) {
         ctx.problems.push({ path: `time[${slow.index}]`, message: `overlaps the 3D moment time[${moment.index}]; inside a 3D moment its 3D scene sets the pace` });
-      }
-    }
-    for (const freeze of freezes) {
-      if (freeze.at >= moment.from - 1e-6 && freeze.at <= moment.to + 1e-6) {
-        ctx.problems.push({ path: `time[${freeze.index}].at`, message: `is inside the 3D moment time[${moment.index}]; inside a 3D moment its 3D scene sets the pace` });
       }
     }
   }
