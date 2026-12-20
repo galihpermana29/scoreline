@@ -5,7 +5,9 @@ import { LineSegmentsGeometry } from "three/examples/jsm/lines/LineSegmentsGeome
 import { HALF_LENGTH, HALF_WIDTH, pitchToWorld, projectPoint, type CameraPose, type Vec3 } from "../../shared/clip-camera3d";
 import { pitchMarkings, PITCH_LENGTH, PITCH_WIDTH, type Vec2 } from "../../shared/clip-pitch";
 import { CLIP_FONT_FAMILY, CLIP_FONT_FILE } from "../../shared/clip-scene";
-import { insetRect, STYLE, type DrawnMark, type Figure, type SceneState } from "../../shared/clip-scene3d-state";
+import type { SceneLook } from "../../shared/clip-scene3d";
+import { insetRect, STYLE, type DrawnMark, type Figure, type PitchLook, type SceneState } from "../../shared/clip-scene3d-state";
+import { GRASS_SKY, GrassWorld, LIGHT_FROM } from "./grass-world";
 
 /**
  * The 3D view of a 3D moment (ticket scl-99s.2): draws one SceneState
@@ -50,6 +52,10 @@ export class Scene3dView {
   private readonly scene = new THREE.Scene();
   private readonly camera = new THREE.PerspectiveCamera(30, 16 / 9, 0.3, 3000);
   private readonly materials: LineMaterial[] = [];
+  /** The earlier dark-navy dashboard world (`look: "studio"`). */
+  private readonly studio = new THREE.Group();
+  /** The real-grass world (the default look). */
+  private readonly grass: GrassWorld;
   private width: number;
   private height: number;
 
@@ -66,6 +72,18 @@ export class Scene3dView {
     this.gl.outputColorSpace = THREE.SRGBColorSpace;
     this.scene.background = new THREE.Color(STYLE.background);
     this.buildPitch();
+    this.scene.add(this.studio);
+    this.grass = new GrassWorld(this.materials, width, height);
+    this.scene.add(this.grass.group);
+  }
+
+  /** Shows the world of a look: the studio, or the grass in the moment's own colours. */
+  private applyLook(look: PitchLook): void {
+    const grass = look.style === "grass";
+    this.studio.visible = !grass;
+    this.grass.group.visible = grass;
+    if (grass) this.grass.setGrass(look.grass);
+    (this.scene.background as THREE.Color).set(grass ? GRASS_SKY : STYLE.background);
   }
 
   resize(width: number, height: number): void {
@@ -97,7 +115,7 @@ export class Scene3dView {
     this.materials.push(material);
     const mesh = new LineSegments2(geometry, material);
     mesh.computeLineDistances();
-    this.scene.add(mesh);
+    this.studio.add(mesh);
   }
 
   private buildPitch(): void {
@@ -105,7 +123,7 @@ export class Scene3dView {
     const ground = new THREE.Mesh(new THREE.PlaneGeometry(PITCH_LENGTH + 120, PITCH_WIDTH + 90), new THREE.MeshBasicMaterial({ color: STYLE.background }));
     ground.rotation.x = -Math.PI / 2;
     ground.position.y = -0.02;
-    this.scene.add(ground);
+    this.studio.add(ground);
     const stripes = 14;
     const stripe = PITCH_LENGTH / stripes;
     for (let index = 0; index < stripes; index += 1) {
@@ -115,14 +133,14 @@ export class Scene3dView {
       );
       mesh.rotation.x = -Math.PI / 2;
       mesh.position.set(-HALF_LENGTH + stripe * (index + 0.5), -0.01, 0);
-      this.scene.add(mesh);
+      this.studio.add(mesh);
     }
     const end = new THREE.MeshBasicMaterial({ color: STYLE.pitch });
     for (const side of [-1, 1]) {
       const mesh = new THREE.Mesh(new THREE.PlaneGeometry(4, PITCH_WIDTH + 6), end);
       mesh.rotation.x = -Math.PI / 2;
       mesh.position.set(side * (HALF_LENGTH + 2), -0.01, 0);
-      this.scene.add(mesh);
+      this.studio.add(mesh);
     }
 
     const markings = pitchMarkings().map((line) => {
@@ -209,7 +227,7 @@ export class Scene3dView {
       ctx.globalAlpha = 1;
     } else this.world(ctx, state, state.pose);
     if (effect?.kind === "whip" || effect?.kind === "zoom-blur") this.blur(ctx, effect);
-    const draw = new Overlay(ctx, this.width, this.height, state.pose);
+    const draw = new Overlay(ctx, this.width, this.height, state.pose, state.look.style);
     ctx.globalAlpha = state.hud;
     if (state.hud > 0.001) draw.hud(state, inset);
     ctx.restore();
@@ -229,11 +247,13 @@ export class Scene3dView {
   /** The 3D picture and the world's 2D layer through one camera. */
   private world(ctx: CanvasRenderingContext2D, state: SceneState, pose: CameraPose): void {
     this.place(pose);
+    this.applyLook(state.look);
     this.gl.render(this.scene, this.camera);
     ctx.globalAlpha = 1;
     ctx.drawImage(this.gl.domElement, 0, 0, this.width, this.height);
-    const draw = new Overlay(ctx, this.width, this.height, pose);
-    draw.vignette();
+    const draw = new Overlay(ctx, this.width, this.height, pose, state.look.style);
+    // The studio darkens its edges; the grass stays as even as the footage it fades from.
+    if (state.look.style === "studio") draw.vignette();
     draw.world(state);
   }
 
@@ -304,6 +324,7 @@ class Overlay {
     private readonly width: number,
     private readonly height: number,
     private readonly pose: CameraPose,
+    private readonly look: SceneLook = "grass",
   ) {
     this.k = height / 720;
     this.aspect = width / height;
@@ -347,7 +368,29 @@ class Overlay {
     return runs;
   }
 
+  /** On grass: a soft dark shadow under what is drawn next (cleared by the caller's restore). */
+  private shadow(strength = 1): void {
+    if (this.look !== "grass") return;
+    const ctx = this.ctx;
+    ctx.shadowColor = `rgba(0, 0, 0, ${0.42 * strength})`;
+    ctx.shadowBlur = 5 * this.k;
+    ctx.shadowOffsetX = 1 * this.k;
+    ctx.shadowOffsetY = 2 * this.k;
+  }
+
   private stroke(points: Vec3[], colour: string, width: number, dash: number[] = []): void {
+    const ctx = this.ctx;
+    if (this.look === "grass") {
+      // A thin dark outline with a soft ground shadow under the colour, so it reads on green.
+      ctx.save();
+      this.shadow();
+      this.strokeRuns(points, "rgba(8, 14, 8, 0.6)", width + 2.4, dash);
+      ctx.restore();
+    }
+    this.strokeRuns(points, colour, width, dash);
+  }
+
+  private strokeRuns(points: Vec3[], colour: string, width: number, dash: number[]): void {
     const ctx = this.ctx;
     ctx.save();
     ctx.strokeStyle = colour;
@@ -381,6 +424,39 @@ class Overlay {
     ctx.fillRect(0, 0, this.width, this.height);
   }
 
+  /**
+   * A soft shadow on the grass at a player's feet: a round contact shadow
+   * plus a fainter one cast away from the key light (LIGHT_FROM), each a
+   * radial gradient laid flat on the ground through the camera (the
+   * ground's local axes at the feet, so it foreshortens like the grass).
+   */
+  private groundShadow(foot: Vec3): void {
+    const ctx = this.ctx;
+    const away = Math.hypot(LIGHT_FROM[0], LIGHT_FROM[2]) || 1;
+    const dx = -LIGHT_FROM[0] / away;
+    const dz = -LIGHT_FROM[2] / away;
+    const blob = (centre: Vec3, along: Vec3, across: Vec3, alpha: number) => {
+      const c = this.px(centre);
+      const a = this.px([centre[0] + along[0], centre[1], centre[2] + along[2]]);
+      const b = this.px([centre[0] + across[0], centre[1], centre[2] + across[2]]);
+      if (c === null || a === null || b === null) return;
+      ctx.save();
+      ctx.transform(a[0] - c[0], a[1] - c[1], b[0] - c[0], b[1] - c[1], c[0], c[1]);
+      const gradient = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
+      gradient.addColorStop(0, `rgba(4, 10, 4, ${alpha})`);
+      gradient.addColorStop(0.55, `rgba(4, 10, 4, ${alpha * 0.55})`);
+      gradient.addColorStop(1, "rgba(4, 10, 4, 0)");
+      ctx.fillStyle = gradient;
+      ctx.beginPath();
+      ctx.arc(0, 0, 1, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    };
+    const ground: Vec3 = [foot[0], 0.01, foot[2]];
+    blob([ground[0] + dx * 0.55, 0.01, ground[2] + dz * 0.55], [dx * 0.95, 0, dz * 0.95], [-dz * 0.38, 0, dx * 0.38], 0.26);
+    blob(ground, [0.5, 0, 0], [0, 0, 0.5], 0.45);
+  }
+
   /** How tall a person standing at `foot` is in pixels: the scale of everything drawn at them. */
   private personPx(foot: Vec3): number {
     const a = this.px(foot);
@@ -394,7 +470,8 @@ class Overlay {
     const figures = [...state.figures].filter((figure) => this.px(figure.foot) !== null).sort((a, b) => depth(b.foot) - depth(a.foot));
 
     // Shadows under everyone first.
-    for (const figure of figures) {
+    if (this.look === "grass") for (const figure of figures) this.groundShadow(figure.foot);
+    else for (const figure of figures) {
       const runs = this.polyline(this.groundCircle([figure.foot[0], 0.01, figure.foot[2]], 0.55, 24));
       ctx.fillStyle = "rgba(2, 6, 12, 0.5)";
       for (const run of runs) {
@@ -407,7 +484,7 @@ class Overlay {
       const circle = this.groundCircle(ring.centre, ring.radius);
       const runs = this.polyline(circle);
       ctx.save();
-      ctx.fillStyle = `${ring.colour}1f`;
+      ctx.fillStyle = `${ring.colour}${this.look === "grass" ? "38" : "1f"}`;
       for (const run of runs) {
         ctx.beginPath();
         run.forEach(([x, y], index) => (index === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
@@ -501,10 +578,14 @@ class Overlay {
     }
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
+    const grass = this.look === "grass";
     for (const pass of [
-      { colour: "rgba(0, 0, 0, 0.35)", w: width + 3, dash: false },
-      { colour: mark.colour, w: width, dash: mark.dashed },
+      // On grass the outline is darker and thinner and casts a soft shadow on the ground.
+      { colour: grass ? "rgba(8, 14, 8, 0.6)" : "rgba(0, 0, 0, 0.35)", w: width + (grass ? 2.4 : 3), dash: grass && mark.dashed, shadow: grass },
+      { colour: mark.colour, w: width, dash: mark.dashed, shadow: false },
     ]) {
+      ctx.save();
+      if (pass.shadow) this.shadow();
       ctx.strokeStyle = pass.colour;
       ctx.lineWidth = pass.w * k;
       ctx.setLineDash(pass.dash ? [width * 2.4 * k, width * 1.8 * k] : []);
@@ -514,17 +595,21 @@ class Overlay {
         run.forEach(([x, y], index) => (index === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
         ctx.stroke();
       }
+      ctx.restore();
     }
     ctx.setLineDash([]);
     if (head !== null) {
+      ctx.save();
+      this.shadow();
       ctx.fillStyle = mark.colour;
-      ctx.strokeStyle = "rgba(0, 0, 0, 0.35)";
+      ctx.strokeStyle = grass ? "rgba(8, 14, 8, 0.6)" : "rgba(0, 0, 0, 0.35)";
       ctx.lineWidth = 1.5 * k;
       ctx.beginPath();
       head.forEach(([x, y], index) => (index === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
       ctx.closePath();
       ctx.fill();
       ctx.stroke();
+      ctx.restore();
     }
     for (const marker of mark.markers) {
       const p = this.px(marker);
@@ -557,11 +642,14 @@ class Overlay {
     const x = at[0] - w / 2;
     const y = at[1] - lift - tip - h;
     ctx.fillStyle = mark.colour;
-    ctx.strokeStyle = "rgba(0, 0, 0, 0.25)";
+    ctx.strokeStyle = this.look === "grass" ? "rgba(8, 14, 8, 0.55)" : "rgba(0, 0, 0, 0.25)";
     ctx.lineWidth = k;
     ctx.beginPath();
     ctx.roundRect(x, y, w, h, size * 0.28);
+    ctx.save();
+    this.shadow();
     ctx.fill();
+    ctx.restore();
     ctx.stroke();
     if (tip > 0) {
       ctx.beginPath();
@@ -650,7 +738,10 @@ class Overlay {
     const x = p[0] + 8 * this.k;
     const y = p[1] - h - 8 * this.k;
     ctx.fillStyle = "rgba(8, 18, 28, 0.92)";
+    ctx.save();
+    this.shadow();
     ctx.fillRect(x, y, w, h);
+    ctx.restore();
     ctx.strokeStyle = colour === STYLE.red ? STYLE.red : "#e8eef3";
     ctx.lineWidth = 1.2;
     ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
@@ -697,7 +788,10 @@ class Overlay {
     ctx.lineTo(anchor[0], anchor[1]);
     ctx.stroke();
     ctx.fillStyle = "rgba(8, 20, 30, 0.9)";
+    ctx.save();
+    this.shadow();
     ctx.fillRect(x, y, w, h);
+    ctx.restore();
     ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
     let at = x + 3 * k;
     if (box > 0) {
@@ -720,12 +814,207 @@ class Overlay {
     ctx.restore();
   }
 
+  /** `text` cut with an ellipsis to fit `max` pixels in the current font. */
+  private fit(text: string, max: number): string {
+    const ctx = this.ctx;
+    if (ctx.measureText(text).width <= max) return text;
+    let cut = text;
+    while (cut.length > 1 && ctx.measureText(`${cut}…`).width > max) cut = cut.slice(0, -1);
+    return `${cut.trimEnd()}…`;
+  }
+
+  /**
+   * The grass look's overlay, lighter than the studio dashboard: a thin
+   * shaded strip carries the header, and the clock with its timeline, the
+   * headline metric and the event log share one translucent card beside
+   * the footage inset. Everything with words sits on a backing of its own,
+   * so a 3D figure behind it is dimmed instead of running through the text.
+   */
+  private hudCard(state: SceneState, inset: CanvasImageSource | null): void {
+    const ctx = this.ctx;
+    const k = this.k;
+    const W = this.width;
+    const H = this.height;
+    ctx.save();
+    ctx.textBaseline = "middle";
+
+    // The header on a soft strip fading into the picture.
+    const strip = ctx.createLinearGradient(0, 0, 0, 60 * k);
+    strip.addColorStop(0, "rgba(4, 8, 6, 0.55)");
+    strip.addColorStop(1, "rgba(4, 8, 6, 0)");
+    ctx.fillStyle = strip;
+    ctx.fillRect(0, 0, W, 60 * k);
+    ctx.fillStyle = "rgba(236, 241, 236, 0.8)";
+    let x = 40 * k;
+    for (const stat of state.header.stats) {
+      this.spaced(stat, x, 24 * k, 11, 2);
+      ctx.font = this.font(11);
+      x += [...stat].reduce((sum, char) => sum + ctx.measureText(char).width + 2 * k, 0) + 22 * k;
+    }
+    ctx.fillStyle = STYLE.green;
+    this.spaced(state.header.title, W - 40 * k, 24 * k, 11, 2, "right");
+
+    const margin = 36 * k;
+    const rect = insetRect(W, H);
+    const showInset = state.inset.show;
+    const hasMetric = state.metric !== null;
+    const hasLog = state.log.total > 0;
+    const rowH = 44 * k;
+    const x0 = showInset ? rect.x + rect.w + 16 * k : margin;
+    const right = W - margin;
+    const h = hasMetric || hasLog ? rect.h : rowH;
+    const bottom = rect.y + rect.h;
+    const y0 = bottom - h;
+    const pad = 16 * k;
+
+    // The inset: its caption, the footage, a thin frame, a soft shadow.
+    if (showInset) {
+      ctx.fillStyle = "rgba(236, 241, 236, 0.85)";
+      ctx.save();
+      this.shadow(0.8);
+      this.spaced(state.inset.label.toUpperCase(), rect.x, rect.y - 12 * k, 10.5, 1.6);
+      ctx.fillStyle = "#000000";
+      ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+      ctx.restore();
+      if (inset !== null) ctx.drawImage(inset, rect.x, rect.y, rect.w, rect.h);
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.7)";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(rect.x - 0.5, rect.y - 0.5, rect.w + 1, rect.h + 1);
+    }
+
+    // The card.
+    ctx.save();
+    this.shadow(0.8);
+    ctx.fillStyle = "rgba(10, 16, 12, 0.68)";
+    ctx.beginPath();
+    ctx.roundRect(x0, y0, right - x0, h, 6 * k);
+    ctx.fill();
+    ctx.restore();
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.1)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(x0 + 0.5, y0 + 0.5, right - x0 - 1, h - 1, 6 * k);
+    ctx.stroke();
+
+    // Row one: the clock, the timeline with its event ticks, the speed.
+    const tl = state.timeline;
+    const rowY = y0 + rowH / 2;
+    ctx.fillStyle = "#ffffff";
+    ctx.font = this.font(16);
+    ctx.textAlign = "left";
+    ctx.fillText(formatClock(tl.now), x0 + pad, rowY);
+    ctx.font = this.font(11);
+    const speedW = [...tl.speed].reduce((sum, char) => sum + ctx.measureText(char).width + 2 * k, 0);
+    const barLeft = x0 + pad + 76 * k;
+    const barRight = right - pad - speedW - 20 * k;
+    const span = Math.max(0.001, tl.to - tl.from);
+    const xAt = (t: number) => barLeft + (Math.max(0, Math.min(1, (t - tl.from) / span)) * (barRight - barLeft));
+    ctx.fillStyle = "rgba(236, 241, 236, 0.2)";
+    ctx.fillRect(barLeft, rowY - 0.75 * k, barRight - barLeft, 1.5 * k);
+    ctx.fillStyle = STYLE.green;
+    ctx.fillRect(barLeft, rowY - 1.25 * k, Math.max(0, xAt(tl.now) - barLeft), 2.5 * k);
+    for (const tick of tl.ticks) {
+      const past = tick.t <= tl.now + 1e-6;
+      ctx.fillStyle = tick.tone === "mistake" ? STYLE.red : past ? STYLE.green : "rgba(236, 241, 236, 0.45)";
+      ctx.fillRect(xAt(tick.t) - 1 * k, rowY - 6 * k, 2 * k, 7 * k);
+    }
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(xAt(tl.now) - 1.2 * k, rowY - 9 * k, 2.4 * k, 18 * k);
+    ctx.fillStyle = "rgba(236, 241, 236, 0.7)";
+    this.spaced(tl.speed, right - pad, rowY + 1, 11, 2, "right");
+
+    if (hasMetric || hasLog) {
+      ctx.fillStyle = "rgba(255, 255, 255, 0.1)";
+      ctx.fillRect(x0 + pad, y0 + rowH, right - x0 - 2 * pad, 1 * k);
+    }
+
+    // The headline metric, left of the log.
+    let logLeft = x0 + pad;
+    if (state.metric !== null) {
+      const metric = state.metric;
+      const column = 236 * k;
+      const colour = metric.tone === "mistake" ? STYLE.red : STYLE.green;
+      ctx.fillStyle = colour;
+      ctx.textBaseline = "alphabetic";
+      ctx.font = this.font(42);
+      const valueY = y0 + rowH + 62 * k;
+      ctx.fillText(metric.value, x0 + pad, valueY);
+      const valueW = ctx.measureText(metric.value).width;
+      if (metric.unit !== "") {
+        ctx.font = this.font(18);
+        ctx.fillText(metric.unit, x0 + pad + valueW + 4 * k, valueY);
+      }
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = "rgba(236, 241, 236, 0.85)";
+      // The caption wraps into two lines when it is long, each cut to the column.
+      ctx.font = this.font(11);
+      const words = metric.label.toUpperCase().split(/\s+/);
+      const lines: string[] = [];
+      for (const word of words) {
+        const last = lines[lines.length - 1];
+        if (last !== undefined && ctx.measureText(`${last} ${word}`).width + 1.4 * k * (last.length + word.length) <= column - pad) lines[lines.length - 1] = `${last} ${word}`;
+        else lines.push(word);
+      }
+      lines.slice(0, 2).forEach((line, index) => this.spaced(index === 1 && lines.length > 2 ? `${line}…` : line, x0 + pad, valueY + (17 + index * 15) * k, 11, 1.4));
+      if (hasLog) {
+        ctx.fillStyle = "rgba(255, 255, 255, 0.1)";
+        ctx.fillRect(x0 + column, y0 + rowH + 10 * k, 1 * k, h - rowH - 20 * k);
+      }
+      logLeft = x0 + column + pad;
+    }
+
+    // The event log: as many rows as the card holds, the current one in the middle when it can be.
+    if (hasLog) {
+      const logRight = right - pad;
+      const headY = y0 + rowH + 17 * k;
+      ctx.fillStyle = "rgba(236, 241, 236, 0.9)";
+      this.spaced("EVENT LOG", logLeft, headY, 11, 2);
+      ctx.fillStyle = "rgba(236, 241, 236, 0.6)";
+      this.spaced(`${Math.max(0, state.log.current + 1)} / ${state.log.total}`, logRight, headY, 11, 1.5, "right");
+      const rowStep = 21 * k;
+      const firstY = headY + 22 * k;
+      const visible = Math.max(1, Math.floor((bottom - 8 * k - firstY) / rowStep) + 1);
+      const rows = state.log.rows;
+      const first = Math.max(0, Math.min(rows.length - visible, state.log.current - Math.floor((visible - 1) / 2)));
+      const whoX = logLeft + (logRight - logLeft) * 0.5;
+      const clockW = 44 * k;
+      for (let index = first; index < Math.min(rows.length, first + visible); index += 1) {
+        const row = rows[index]!;
+        const y = firstY + (index - first) * rowStep;
+        const current = index === state.log.current;
+        const future = index > state.log.current;
+        if (current) {
+          ctx.fillStyle = row.tone === "mistake" ? "rgba(242, 119, 95, 0.16)" : "rgba(46, 211, 160, 0.14)";
+          ctx.fillRect(logLeft - 6 * k, y - 10 * k, logRight - logLeft + 12 * k, 20 * k);
+          ctx.fillStyle = row.tone === "mistake" ? STYLE.red : STYLE.green;
+          ctx.fillRect(logLeft - 6 * k, y - 10 * k, 2.5 * k, 20 * k);
+        }
+        ctx.font = this.font(13.5);
+        ctx.fillStyle = current ? "#ffffff" : future ? "rgba(236, 241, 236, 0.4)" : "rgba(236, 241, 236, 0.75)";
+        ctx.textAlign = "left";
+        ctx.fillText(this.fit(row.label, whoX - logLeft - 10 * k), logLeft, y);
+        ctx.fillText(this.fit(row.who, logRight - clockW - whoX - 8 * k), whoX, y);
+        ctx.textAlign = "right";
+        ctx.fillText(formatClock(row.t), logRight, y);
+        ctx.textAlign = "left";
+      }
+    }
+    ctx.restore();
+  }
+
   hud(state: SceneState, inset: CanvasImageSource | null): void {
+    if (this.look === "grass") {
+      this.hudCard(state, inset);
+      return;
+    }
     const ctx = this.ctx;
     const k = this.k;
     const W = this.width;
     ctx.save();
     ctx.textBaseline = "middle";
+    // A halo of the background round everything, so a figure behind the words never runs through them.
+    ctx.shadowColor = "rgba(10, 20, 31, 0.95)";
+    ctx.shadowBlur = 6 * k;
     // Header.
     ctx.fillStyle = STYLE.muted;
     let x = 58 * k;

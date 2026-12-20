@@ -21,13 +21,14 @@ import { join } from "node:path";
 import { chromium, type Browser, type Page } from "playwright-core";
 import type { ClipEdit } from "../shared/clip-edit.js";
 import type { Scene3d } from "../shared/clip-scene3d.js";
+import type { GrassLook } from "../shared/clip-grass.js";
 import type { ClipTracking } from "../shared/clip-tracking.js";
 
 export type ScenePageArgs = {
   look: { width: number; height: number; fps: number; insetLabel: string };
   edit: ClipEdit;
   scene: Scene3d | null;
-  slices: { from: number; to: number; tracking: ClipTracking | null }[];
+  slices: { from: number; to: number; tracking: ClipTracking | null; grass: GrassLook | null }[];
 };
 
 export type SceneFrame = { pixels: Buffer; alpha: number; hud: number; inset: boolean; source: number };

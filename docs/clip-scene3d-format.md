@@ -84,6 +84,8 @@ Entries must not overlap each other.
 | `marks` | list | Arrows, lines, zones, circles and labels on the grass (below). |
 | `hideDrawings` | list of ids | Clip-edit drawings (their item `id`) not to draw inside this moment (below). |
 | `inset` | true or false | The original footage as a small picture-in-picture bottom left. Default true. |
+| `look` | `"grass"` or `"studio"` | The 3D world (below). Default `"grass"`: the pitch in the clip's own grass. `"studio"`: the earlier dark-navy dashboard world. |
+| `grass` | `{base, stripe, axis, width, phase}` | Overrides of the grass measured from the footage (below); any field, the rest stays measured. Leave it out unless the measured grass is wrong. |
 | `transition` | `{fade, fly, out}` | `fade`: seconds of the cross-fade (0.1 to 2, default 0.5). `fly`: seconds of the moves from and back to the broadcast camera (0.3 to 5; default by the move, see Camera). `out`: how the camera returns to the broadcast camera (`fly`, `whip`, `zoom-blur`, `cut`, `dissolve`; default `whip` from behind a goal, else `fly`). |
 
 ### Identities
@@ -293,6 +295,25 @@ The stick figures always face the camera drawing them, so a figure seen from beh
 | `replay` | After the play reaches `to` of the entry, this stretch plays again at `rate` (1, 0.5 or 0.25). Replays run in list order. |
 
 The speed caption on the timeline bar follows the pacing: "REAL TIME", "0.5× SPEED", "FREEZE", "REPLAY", or the pace's own `label`.
+
+### The look
+
+With `look: "grass"` (the default) the 3D pitch is real-looking grass in the clip's own colours, so the cross-fade from the broadcast picture reads as the same pitch.
+The colours and the mowing stripes are measured from the footage at the moment's two cross-fades (`shared/clip-grass.ts`, `server/clip-grass.ts`): every grass-coloured pixel inside the calibrated pitch, seen through the broadcast camera the 3D lines up on, is a sample; white lines, kits, crowd and score bug drop out by colour.
+A square wave fitted to the samples' brightness along the pitch's length and across it finds the stripes; when it explains too little, the pitch keeps the measured colour with a faint stripe along the length.
+`GET /api/clips/<id>/grass?from=&to=` answers what was measured (`{grass: {base, stripe, axis, width, phase, measured}}`, or `{grass: null}` when the frames show too little grass); the editor, `/clips/<id>/3d` and the render all draw from it.
+
+| `grass` field | Value | Meaning |
+|---|---|---|
+| `base` | `"#rrggbb"` | The darker grass tone. |
+| `stripe` | `"#rrggbb"` | The lighter mowing-stripe tone. |
+| `axis` | `"length"`, `"width"` or `"none"` | `length`: the stripes' edges run across the pitch, like the halfway line (most pitches); `width`: along it; `none`: no stripes. |
+| `width` | metres, 2 to 15 | One stripe's width. |
+| `phase` | metres, 0 to 30 | Where a light stripe starts, from the pitch's origin corner along the axis. |
+
+The painted lines are 12 cm white ribbons on the ground (true width), the goals have round posts and nets, and plain dark stands surround the pitch.
+Arrows, zones, rings, measurements and labels keep their bright colours and gain a thin dark outline and a soft ground shadow.
+The overlay is lighter than the studio's: a shaded strip for the header, and one translucent card beside the inset for the clock, the timeline, the headline metric and the event log, so a figure behind it is dimmed instead of running through the words.
 
 ## How a 3D moment plays
 

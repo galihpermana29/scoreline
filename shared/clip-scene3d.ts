@@ -27,6 +27,7 @@
  */
 
 import { applyEase, clamp, EASES, round3, type Ease, type Moment3d, type TimeEffect } from "./clip-edit.js";
+import { MAX_STRIPE, MIN_STRIPE, type StripeAxis } from "./clip-grass.js";
 import type { Vec2 } from "./clip-pitch.js";
 import type { TrackRole } from "./clip-tracking.js";
 
@@ -200,6 +201,14 @@ export type MomentScene = {
   /** The original footage as a small inset; default true. */
   inset?: boolean;
   /**
+   * How the 3D world looks: `grass` (default) a real-grass pitch in the
+   * clip's own colours under soft light; `studio` the earlier dark-navy
+   * dashboard world.
+   */
+  look?: SceneLook;
+  /** Overrides of the grass measured from the footage (any field; the rest stays measured). */
+  grass?: GrassOverride;
+  /**
    * Seconds of the cross-fade (default 0.5) and of the camera's moves from
    * and back to the broadcast camera (default: by the move, 0.6-0.8); `out`:
    * how the camera returns to the broadcast camera (default `whip` from
@@ -207,6 +216,10 @@ export type MomentScene = {
    */
   transition?: { fade?: number; fly?: number; out?: ShotTransition };
 };
+
+export const SCENE_LOOKS = ["grass", "studio"] as const;
+export type SceneLook = (typeof SCENE_LOOKS)[number];
+export type GrassOverride = { base?: string; stripe?: string; axis?: StripeAxis; width?: number; phase?: number };
 
 export type Scene3d = { version: typeof SCENE3D_VERSION; clipId: string; moments: MomentScene[] };
 
@@ -651,7 +664,7 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
     ctx,
     value,
     path,
-    ["from", "to", "title", "header", "teams", "identities", "corrections", "events", "callouts", "rings", "measurements", "metrics", "camera", "shots", "pacing", "marks", "hideDrawings", "inset", "transition"],
+    ["from", "to", "title", "header", "teams", "identities", "corrections", "events", "callouts", "rings", "measurements", "metrics", "camera", "shots", "pacing", "marks", "hideDrawings", "inset", "look", "grass", "transition"],
     "a 3D moment",
   );
   const from = time(ctx, value["from"], `${path}.from`);
@@ -665,6 +678,21 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
   text(ctx, value["title"], `${path}.title`, false);
   if (!optional(value["header"])) list(ctx, value["header"], `${path}.header`, 6)?.forEach((entry, index) => text(ctx, entry, `${path}.header[${index}]`, true));
   if (value["inset"] !== undefined && typeof value["inset"] !== "boolean") ctx.problems.push({ path: `${path}.inset`, message: "must be true or false" });
+  if (value["look"] !== undefined) oneOf(ctx, value["look"], `${path}.look`, SCENE_LOOKS);
+  const grass = value["grass"];
+  if (grass !== undefined) {
+    const gPath = `${path}.grass`;
+    if (!isObject(grass)) ctx.problems.push({ path: gPath, message: 'must be an object {base, stripe, axis, width, phase}' });
+    else {
+      only(ctx, grass, gPath, ["base", "stripe", "axis", "width", "phase"], "a grass");
+      for (const key of ["base", "stripe"]) {
+        if (grass[key] !== undefined && (typeof grass[key] !== "string" || !COLOR.test(grass[key]))) ctx.problems.push({ path: `${gPath}.${key}`, message: 'must be a colour like "#3d7a34"' });
+      }
+      if (grass["axis"] !== undefined) oneOf(ctx, grass["axis"], `${gPath}.axis`, ["length", "width", "none"] as const);
+      if (grass["width"] !== undefined) num(ctx, grass["width"], `${gPath}.width`, MIN_STRIPE, MAX_STRIPE);
+      if (grass["phase"] !== undefined) num(ctx, grass["phase"], `${gPath}.phase`, 0, 2 * MAX_STRIPE);
+    }
+  }
 
   const teams = value["teams"];
   if (teams !== undefined) {

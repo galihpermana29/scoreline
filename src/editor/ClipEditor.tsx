@@ -3,7 +3,7 @@ import { cameraAt, MOMENT3D_SECONDS, round3, round4, SLOW_RATES, type CameraKeyf
 import type { Scene3d } from "../../shared/clip-scene3d";
 import { buildTimeline, playheadSource } from "../../shared/clip-timeline";
 import { saveClipEdit } from "../api/clipEdit";
-import { fetchScene3d, fetchTrackingSlice } from "../api/scene3d";
+import { fetchGrass, fetchScene3d, fetchTrackingSlice } from "../api/scene3d";
 import { Moments3d } from "../scene3d/runtime";
 import { clipTitle, clipVideoUrl, type LibraryClip } from "../api/clips";
 import { Icon } from "../components/icons";
@@ -184,6 +184,23 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
     }, AUTOSAVE_MS);
     return () => window.clearTimeout(timer);
   }, [edit.revision, retry]);
+  // Each 3D moment's grass, as the render measures it from the footage through the saved calibration and tracking:
+  // fetched again after every save and tracking run (the server answers from its cache unless either changed).
+  useEffect(() => {
+    let cancelled = false;
+    for (const piece of timeline.pieces) {
+      if (piece.kind !== "3d") continue;
+      fetchGrass(clip.id, piece.from, piece.to).then(
+        (grass) => {
+          if (!cancelled) moments3d.setGrass(piece.from, piece.to, grass);
+        },
+        () => undefined,
+      );
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [clip.id, pieces3d, trackedTick, savedTick, moments3d]);
   /** Saves now (the render reads the saved document); false when the document does not save. */
   const flush = useCallback(async (): Promise<boolean> => {
     const { doc: current, revision } = latest.current;

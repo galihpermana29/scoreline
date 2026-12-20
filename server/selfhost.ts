@@ -45,6 +45,10 @@
  *     (`?from=&to=` a slice of it: one 3D moment's frames and samples);
  *     a POST body `{from, to}` tracks only that 3D moment plus a second
  *     each side and merges it in (ticket scl-99s.2);
+ *   - the 3D grass (ticket scl-7rb.2, server/clip-grass.ts): GET
+ *     /api/clips/<id>/grass?from=&to= answers `{grass}`, the colours and
+ *     mowing stripes the 3D moment's pitch takes from its footage (null
+ *     when the frames show too little grass);
  *   - the 3D scene (ticket scl-99s.2, docs/clip-scene3d-format.md):
  *     GET/PUT /api/clips/<id>/scene3d read and write `<id>.scene3d.json`
  *     (PUT validates and answers 422 with `{problems: [{path, message}]}`);
@@ -172,6 +176,7 @@ const CLIP_RENDER_ROUTE = /^\/api\/clips\/([^/]+)\/render$/;
 const CLIP_EDITED_ROUTE = /^\/api\/clips\/([^/]+)\/edited$/;
 const CLIP_TRACK_ROUTE = /^\/api\/clips\/([^/]+)\/track$/;
 const CLIP_TRACKING_ROUTE = /^\/api\/clips\/([^/]+)\/tracking$/;
+const CLIP_GRASS_ROUTE = /^\/api\/clips\/([^/]+)\/grass$/;
 const CLIP_SCENE3D_ROUTE = /^\/api\/clips\/([^/]+)\/scene3d$/;
 const CLIP_SCENE3D_MOMENT_ROUTE = /^\/api\/clips\/([^/]+)\/scene3d\/moment$/;
 const CLIP_DIRECT_ROUTE = /^\/api\/clips\/([^/]+)\/direct$/;
@@ -572,6 +577,30 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
         const message = started.clipId === id ? "This clip is already being tracked." : `Clip ${started.clipId} is being tracked; one tracking runs at a time.`;
         json(res, 409, { message, clipId: started.clipId, ...started.status });
       } else json(res, 202, started.status);
+      return;
+    }
+    const grassRoute = CLIP_GRASS_ROUTE.exec(pathname);
+    if (grassRoute !== null) {
+      const id = grassRoute[1] ?? "";
+      if (req.method !== "GET") {
+        res.setHeader("allow", "GET");
+        json(res, 405, { message: "GET only." });
+        return;
+      }
+      const params = new URL(url, "http://x").searchParams;
+      const from = Number.parseFloat(params.get("from") ?? "");
+      const to = Number.parseFloat(params.get("to") ?? "");
+      if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) {
+        json(res, 400, { message: "from and to must be source seconds, to after from." });
+        return;
+      }
+      try {
+        const grass = isPackageId(id) ? await renderer.grass(id, { from, to }) : undefined;
+        if (grass === undefined) json(res, 404, { message: "No such clip." });
+        else json(res, 200, { grass });
+      } catch (error) {
+        json(res, 500, { message: error instanceof Error ? error.message : "The grass could not be measured." });
+      }
       return;
     }
     const trackingRoute = CLIP_TRACKING_ROUTE.exec(pathname);

@@ -51,6 +51,8 @@ import { buildTimeline, momentAtOutput, momentAtSource, type Moment, type Timeli
 import { sliceTracking, type ClipTracking } from "../shared/clip-tracking.js";
 import { runProcess } from "./recorder.js";
 import { startJobProcess, type JobProcess } from "./job-process.js";
+import type { GrassLook } from "../shared/clip-grass.js";
+import { measureMomentGrass, trackingStamp } from "./clip-grass.js";
 import { openScenePage, type ScenePage } from "./scene3d-frames.js";
 
 export type RenderStatus =
@@ -404,11 +406,18 @@ const setupThree = async (
     () => null,
   );
   const description = await library.describe(id);
+  const stamp = await trackingStamp(library.trackingPath(id));
+  const slices = [];
+  for (const piece of pieces) {
+    const slice = tracking === null ? null : sliceTracking(tracking, piece.from, piece.to);
+    const grass = await measureMomentGrass({ ffmpeg: config.ffmpeg, video: library.videoPath(id), info, edit, tracking: async () => slice, trackingStamp: stamp }, piece);
+    slices.push({ from: piece.from, to: piece.to, tracking: slice, grass });
+  }
   const page = await openScenePage(config.scenePageUrl, config.chromium, {
     look: { width: info.width, height: info.height, fps: info.fps, insetLabel: `Original · ${description?.channel.label ?? "clip"}` },
     edit,
     scene,
-    slices: pieces.map((piece) => ({ from: piece.from, to: piece.to, tracking: tracking === null ? null : sliceTracking(tracking, piece.from, piece.to) })),
+    slices,
   });
   try {
     const rect = insetRect(info.width, info.height);
@@ -734,7 +743,35 @@ export const createRenderer = (config: RendererConfig, library: RenderLibrary) =
     return png.stdout;
   };
 
-  return { start, status, cancel, frame };
+  /**
+   * The grass of the 3D moment [from, to] measured from the clip's footage
+   * (server/clip-grass.ts), as the render draws it; undefined when the clip
+   * does not exist.
+   */
+  const grass = async (id: string, range: { from: number; to: number }): Promise<GrassLook | null | undefined> => {
+    const found = await library.readEdit(id);
+    if (found === null) return undefined;
+    const input = library.videoPath(id);
+    const info = await probeVideo(config.ffprobe, input);
+    const trackingFile = library.trackingPath(id);
+    return measureMomentGrass(
+      {
+        ffmpeg: config.ffmpeg,
+        video: input,
+        info,
+        edit: found.edit,
+        tracking: () =>
+          readFile(trackingFile, "utf8").then(
+            (text) => sliceTracking(JSON.parse(text) as ClipTracking, range.from, range.to),
+            () => null,
+          ),
+        trackingStamp: await trackingStamp(trackingFile),
+      },
+      range,
+    );
+  };
+
+  return { start, status, cancel, frame, grass };
 };
 
 export type Renderer = ReturnType<typeof createRenderer>;

@@ -4,7 +4,7 @@ import type { Scene3d } from "../../shared/clip-scene3d";
 import { buildTimeline, momentAtOutput } from "../../shared/clip-timeline";
 import { fetchClipEdit } from "../api/clipEdit";
 import { clipTitle, listClips } from "../api/clips";
-import { fetchScene3d, fetchTrackingSlice } from "../api/scene3d";
+import { fetchGrass, fetchScene3d, fetchTrackingSlice } from "../api/scene3d";
 import { Icon } from "../components/icons";
 import { Notice } from "../components/ui";
 import { browsePath, navigate } from "../lib/router";
@@ -99,6 +99,14 @@ const Viewer = ({ id, loaded }: { id: string; loaded: Loaded }) => {
         setSliceTick((value) => value + 1);
       },
       () => setTracked("no"),
+    );
+    fetchGrass(id, piece.from, piece.to).then(
+      (grass) => {
+        if (cancelled) return;
+        moments.setGrass(piece.from, piece.to, grass);
+        setSliceTick((value) => value + 1);
+      },
+      () => undefined,
     );
     return () => {
       cancelled = true;

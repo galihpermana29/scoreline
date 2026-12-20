@@ -1,6 +1,7 @@
 import type { ClipEdit } from "../../shared/clip-edit";
 import type { Scene3d } from "../../shared/clip-scene3d";
 import { buildTimeline, momentAtOutput, type Timeline } from "../../shared/clip-timeline";
+import type { GrassLook } from "../../shared/clip-grass";
 import type { ClipTracking } from "../../shared/clip-tracking";
 import { Moments3d, type ClipLook } from "./runtime";
 import { ensureSceneFont, Scene3dView } from "./view";
@@ -19,7 +20,7 @@ type OpenArgs = {
   look: ClipLook;
   edit: ClipEdit;
   scene: Scene3d | null;
-  slices: { from: number; to: number; tracking: ClipTracking | null }[];
+  slices: { from: number; to: number; tracking: ClipTracking | null; grass: GrassLook | null }[];
 };
 
 type FrameAnswer = { pixels: string; alpha: number; hud: number; inset: boolean; source: number } | null;
@@ -43,7 +44,10 @@ const api = {
     document.body.replaceChildren(view.canvas);
     moments = new Moments3d(args.look);
     moments.setDocs(args.edit, args.scene);
-    for (const slice of args.slices) moments.setTracking(slice.from, slice.to, slice.tracking);
+    for (const slice of args.slices) {
+      moments.setTracking(slice.from, slice.to, slice.tracking);
+      moments.setGrass(slice.from, slice.to, slice.grass);
+    }
     timeline = buildTimeline(args.edit, args.scene);
     return { ok: true, duration: timeline.duration };
   },

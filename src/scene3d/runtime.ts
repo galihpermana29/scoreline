@@ -1,6 +1,7 @@
 import type { ClipEdit } from "../../shared/clip-edit";
 import { sceneFor, type Scene3d } from "../../shared/clip-scene3d";
 import { prepareMoment, sceneStateAt, type Prepared, type SceneState } from "../../shared/clip-scene3d-state";
+import type { GrassLook } from "../../shared/clip-grass";
 import type { ClipTracking } from "../../shared/clip-tracking";
 import type { Moment } from "../../shared/clip-timeline";
 
@@ -22,6 +23,7 @@ export class Moments3d {
   private edit: Pick<ClipEdit, "camera" | "pitch" | "pitches" | "items" | "time"> | null = null;
   private scene: Scene3d | null = null;
   private readonly slices = new Map<string, ClipTracking | null>();
+  private readonly grass = new Map<string, GrassLook | null>();
   private readonly prepared = new Map<string, { key: string; items: ClipEdit["items"]; time: ClipEdit["time"]; prepared: Prepared }>();
   private look: ClipLook;
 
@@ -46,6 +48,14 @@ export class Moments3d {
     this.prepared.delete(sliceKey(from, to));
   }
 
+  /** The grass measured from a moment's footage (server/clip-grass.ts); null: none could be measured. */
+  setGrass(from: number, to: number, grass: GrassLook | null): void {
+    const key = sliceKey(from, to);
+    if (JSON.stringify(this.grass.get(key) ?? null) === JSON.stringify(grass)) return;
+    this.grass.set(key, grass);
+    this.prepared.delete(key);
+  }
+
   hasTracking(from: number, to: number): boolean {
     return this.slices.has(sliceKey(from, to));
   }
@@ -67,6 +77,7 @@ export class Moments3d {
       aspect: this.look.width / this.look.height,
       fps: this.look.fps,
       insetLabel: this.look.insetLabel,
+      grass: this.grass.get(key) ?? null,
     });
     this.prepared.set(key, { key: version, items: this.edit.items, time: this.edit.time, prepared });
     return prepared;

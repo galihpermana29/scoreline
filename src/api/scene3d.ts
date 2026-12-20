@@ -1,3 +1,4 @@
+import type { GrassLook } from "../../shared/clip-grass";
 import type { Scene3d, SceneProblem } from "../../shared/clip-scene3d";
 import type { ClipTracking } from "../../shared/clip-tracking";
 
@@ -48,6 +49,13 @@ export const fetchTrackingSlice = async (id: string, from: number, to: number): 
   if (response.status === 404) return null;
   if (!response.ok) throw new Error(`The clip library answered ${response.status}.`);
   return (await response.json()) as ClipTracking;
+};
+
+/** The grass a 3D moment's pitch takes from its footage (server/clip-grass.ts); null when none could be measured. */
+export const fetchGrass = async (id: string, from: number, to: number): Promise<GrassLook | null> => {
+  const response = await fetch(`${clipUrl(id, "grass")}?from=${from}&to=${to}`, { cache: "no-store" });
+  if (!response.ok) throw new Error(`The clip library answered ${response.status}.`);
+  return ((await response.json()) as { grass: GrassLook | null }).grass;
 };
 
 export type TrackRange = { from: number; to: number };

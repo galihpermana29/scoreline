@@ -51,7 +51,7 @@ Everything you need is in that folder or behind the server's API.
 
 The look to match is a broadcast-style tactical replay:
 
-- A dark 3D pitch, every player a stick figure in their real pose in the team colour, the player in focus in cyan, referees grey, each with a small number beside the head.
+- A real-grass 3D pitch in the clip's own grass colours (measured from the footage by the server: never add `look` or `grass` yourself, but when the existing entry has them, keep them exactly as they are - the person chose them), every player a stick figure in their real pose in the team colour, the player in focus in cyan, referees grey, each with a small number beside the head.
 - The ball a white dot with a dashed trail on passes and a solid trail on carries.
 - Callout chips above the key players only: the number, a label, and the action in capitals ("PASS", "RECEIVES", "PRESSES", "REACTS 0.7 S LATE" in red for a mistake).
   Two or three chips on screen at once at most; each one up for 1 to 2 s, timed to the action it names.

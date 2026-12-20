@@ -65,10 +65,12 @@ import {
   type RingTone,
   type SceneEvent,
   type ShotName,
+  type SceneLook,
   type ShotTransition,
   type Tone,
 } from "./clip-scene3d.js";
 import { applyEase } from "./clip-edit.js";
+import { grassWith, type GrassLook } from "./clip-grass.js";
 import type { ClipTracking, Track, TrackRole, TrackSample } from "./clip-tracking.js";
 
 // ---------- the house style (the reference video's colours) ----------
@@ -106,6 +108,8 @@ export type MomentInput = {
   fps: number;
   /** The inset's caption, e.g. the clip's channel. */
   insetLabel: string;
+  /** The grass measured from the moment's footage (server/clip-grass.ts); null or absent: the default grass. */
+  grass?: GrassLook | null;
 };
 
 type Person = {
@@ -142,6 +146,7 @@ export type Prepared = {
   drawings: GroundDrawing[];
   /** When the drawings show: the moment, the instants its 3D play holds, whether the footage holds its start (shared/clip-drawings3d.ts). */
   drawingTimes: DrawingTimes;
+  look: PitchLook;
 };
 
 // ---------- outputs ----------
@@ -219,7 +224,17 @@ export type SceneState = {
   log: { rows: { label: string; who: string; t: number; tone: Tone }[]; current: number; total: number };
   header: { stats: string[]; title: string };
   inset: { show: boolean; label: string };
+  /** The 3D world's look: the real-grass pitch in the clip's colours, or the dark studio. */
+  look: PitchLook;
 };
+
+export type PitchLook = { style: SceneLook; grass: GrassLook };
+
+/** The look of a moment: the entry's style (default grass) and its grass, measured with the entry's overrides on top. */
+export const pitchLookOf = (input: Pick<MomentInput, "entry" | "grass">): PitchLook => ({
+  style: input.entry?.look ?? "grass",
+  grass: grassWith(input.grass ?? null, input.entry?.grass),
+});
 
 // ---------- preparing a moment ----------
 
@@ -342,6 +357,7 @@ export const prepareMoment = (input: MomentInput): Prepared => {
       freezes: momentFreezes(range, entry, footageFreezesIn(input.edit.time, range)).map((freeze) => freeze.at),
       heldStart: freezesAt(input.edit, range.from, SAME_INSTANT).length > 0,
     },
+    look: pitchLookOf(input),
   };
   planCamera(prepared);
   if (prepared.header.length === 0) {
@@ -816,6 +832,7 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
     log: { rows, current, total: rows.length },
     header: { stats: prepared.header, title: entry?.title ?? "3D REPLAY · SAME MOMENT" },
     inset: { show: entry?.inset !== false, label: input.insetLabel },
+    look: prepared.look,
   };
 };
 
