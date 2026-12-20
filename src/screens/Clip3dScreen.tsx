@@ -11,6 +11,7 @@ import { browsePath, navigate } from "../lib/router";
 import { useAsync } from "../lib/useAsync";
 import { Moments3d } from "../scene3d/runtime";
 import { ensureSceneFont, formatClock, Scene3dView } from "../scene3d/view";
+import { ensurePlayerModel } from "../scene3d/players";
 
 /**
  * `/clips/<id>/3d`: the 3D moments of one clip on their own, for checking a
@@ -75,6 +76,7 @@ const Viewer = ({ id, loaded }: { id: string; loaded: Loaded }) => {
   const [moments] = useState(() => new Moments3d({ width: loaded.width, height: loaded.height, fps: loaded.fps, insetLabel: `Original · ${loaded.channel}` }));
   const [view, setView] = useState<Scene3dView | null>(null);
   const [fontReady, setFontReady] = useState(false);
+  const [rigReady, setRigReady] = useState(false);
   const [sliceTick, setSliceTick] = useState(0);
 
   useEffect(() => {
@@ -82,6 +84,8 @@ const Viewer = ({ id, loaded }: { id: string; loaded: Loaded }) => {
   }, [moments, loaded]);
   useEffect(() => {
     void ensureSceneFont().then(() => setFontReady(true));
+    // The rig loads once; redraw when it lands so the stick figures give way to the solid players.
+    ensurePlayerModel().then(() => setRigReady(true), () => undefined);
     const created = new Scene3dView(loaded.width, loaded.height);
     holderRef.current?.replaceChildren(created.canvas);
     setView(created);
@@ -149,7 +153,7 @@ const Viewer = ({ id, loaded }: { id: string; loaded: Loaded }) => {
     // instead of drawing an empty black box.
     const state = { ...sceneState, inset: { ...sceneState.inset, show: false } };
     view.render(free === null ? state : { ...state, pose: poseFromOrbit(free), effect: null }, null);
-  }, [view, sceneState, free, fontReady]);
+  }, [view, sceneState, free, fontReady, rigReady]);
 
   // Free camera: starts where the moment's camera is.
   const startFree = () => {

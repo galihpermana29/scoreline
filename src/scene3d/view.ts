@@ -8,6 +8,7 @@ import { CLIP_FONT_FAMILY, CLIP_FONT_FILE } from "../../shared/clip-scene";
 import type { SceneLook } from "../../shared/clip-scene3d";
 import { insetRect, STYLE, type DrawnMark, type Figure, type PitchLook, type SceneState } from "../../shared/clip-scene3d-state";
 import { GRASS_SKY, GrassWorld, LIGHT_FROM } from "./grass-world";
+import { ensurePlayerModel, PlayerCrowd, playerModelReady } from "./players";
 
 /**
  * The 3D view of a 3D moment (ticket scl-99s.2): draws one SceneState
@@ -56,6 +57,8 @@ export class Scene3dView {
   private readonly studio = new THREE.Group();
   /** The real-grass world (the default look). */
   private readonly grass: GrassWorld;
+  /** The solid players, drawn in their own pass between the grass graphics and the labels. */
+  private readonly crowd: PlayerCrowd;
   private width: number;
   private height: number;
 
@@ -75,6 +78,9 @@ export class Scene3dView {
     this.scene.add(this.studio);
     this.grass = new GrassWorld(this.materials, width, height);
     this.scene.add(this.grass.group);
+    this.crowd = new PlayerCrowd(width, height);
+    // Stick figures stand in until the rig has loaded (the render waits for it: render-page.ts).
+    ensurePlayerModel().catch((error: unknown) => console.error("3D players: the player model did not load", error));
   }
 
   /** Shows the world of a look: the studio, or the grass in the moment's own colours. */
@@ -93,10 +99,12 @@ export class Scene3dView {
     this.canvas.width = width;
     this.canvas.height = height;
     this.gl.setSize(width, height, false);
+    this.crowd.resize(width, height);
     for (const material of this.materials) material.resolution.set(width, height);
   }
 
   dispose(): void {
+    this.crowd.dispose();
     this.gl.dispose();
     this.scene.traverse((object) => {
       const mesh = object as THREE.Mesh;
@@ -251,10 +259,18 @@ export class Scene3dView {
     this.gl.render(this.scene, this.camera);
     ctx.globalAlpha = 1;
     ctx.drawImage(this.gl.domElement, 0, 0, this.width, this.height);
-    const draw = new Overlay(ctx, this.width, this.height, pose, state.look.style);
+    const solid = state.players === "solid" && playerModelReady();
+    const draw = new Overlay(ctx, this.width, this.height, pose, state.look.style, solid);
     // The studio darkens its edges; the grass stays as even as the footage it fades from.
     if (state.look.style === "studio") draw.vignette();
-    draw.world(state);
+    // The grass graphics, the players standing on them, then what is written over the players.
+    draw.ground(state);
+    if (solid) {
+      this.crowd.render(state.figures, this.camera);
+      ctx.globalAlpha = 1;
+      ctx.drawImage(this.crowd.canvas, 0, 0, this.width, this.height);
+    }
+    draw.above(state);
   }
 
   /**
@@ -325,6 +341,8 @@ class Overlay {
     private readonly height: number,
     private readonly pose: CameraPose,
     private readonly look: SceneLook = "grass",
+    /** Solid players are drawn by the 3D pass: the overlay draws only their shadows and labels. */
+    private readonly solid = false,
   ) {
     this.k = height / 720;
     this.aspect = width / height;
@@ -368,6 +386,76 @@ class Overlay {
     return runs;
   }
 
+  /**
+   * A run cut to the picture (plus a margin), each piece with its distance
+   * along the run so a dash pattern carries on where it would have been.
+   * A ground point close to the camera's plane projects thousands of screens
+   * away, and dashing that whole off-screen length cost tens of seconds a frame.
+   */
+  private onScreen(run: Px[]): { run: Px[]; offset: number }[] {
+    const margin = 64 * this.k;
+    const lo = [-margin, -margin];
+    const hi = [this.width + margin, this.height + margin];
+    const out: { run: Px[]; offset: number }[] = [];
+    let piece: Px[] = [];
+    let offset = 0;
+    let along = 0;
+    const close = () => {
+      if (piece.length > 1) out.push({ run: piece, offset });
+      piece = [];
+    };
+    for (let index = 1; index < run.length; index += 1) {
+      const a = run[index - 1]!;
+      const b = run[index]!;
+      const dx = b[0] - a[0];
+      const dy = b[1] - a[1];
+      const length = Math.hypot(dx, dy);
+      // Liang-Barsky: the part of the segment inside the rectangle, as [t0, t1].
+      let t0 = 0;
+      let t1 = 1;
+      for (const [p, q] of [
+        [-dx, a[0] - lo[0]!],
+        [dx, hi[0]! - a[0]],
+        [-dy, a[1] - lo[1]!],
+        [dy, hi[1]! - a[1]],
+      ] as const) {
+        if (p === 0) {
+          if (q < 0) t1 = -1;
+        } else if (p < 0) t0 = Math.max(t0, q / p);
+        else t1 = Math.min(t1, q / p);
+      }
+      if (t0 > t1) {
+        close();
+      } else {
+        const start: Px = [a[0] + dx * t0, a[1] + dy * t0];
+        const end: Px = [a[0] + dx * t1, a[1] + dy * t1];
+        if (piece.length === 0 || t0 > 0) {
+          close();
+          piece = [start];
+          offset = along + length * t0;
+        }
+        piece.push(end);
+        if (t1 < 1) close();
+      }
+      along += length;
+    }
+    close();
+    return out;
+  }
+
+  /** Strokes runs, cut to the picture, keeping a dash pattern's phase. */
+  private strokeClipped(runs: Px[][], dashed: boolean): void {
+    const ctx = this.ctx;
+    for (const whole of runs) {
+      for (const { run, offset } of this.onScreen(whole)) {
+        if (dashed) ctx.lineDashOffset = offset;
+        ctx.beginPath();
+        run.forEach(([x, y], index) => (index === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
+        ctx.stroke();
+      }
+    }
+  }
+
   /** On grass: a soft dark shadow under what is drawn next (cleared by the caller's restore). */
   private shadow(strength = 1): void {
     if (this.look !== "grass") return;
@@ -398,11 +486,7 @@ class Overlay {
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
     ctx.setLineDash(dash.map((value) => value * this.k));
-    for (const run of this.polyline(points)) {
-      ctx.beginPath();
-      run.forEach(([x, y], index) => (index === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
-      ctx.stroke();
-    }
+    this.strokeClipped(this.polyline(points), dash.length > 0);
     ctx.restore();
   }
 
@@ -464,15 +548,27 @@ class Overlay {
     return a === null || b === null ? 0 : Math.abs(a[1] - b[1]);
   }
 
-  world(state: SceneState): void {
-    const ctx = this.ctx;
+  /** Where a figure stands: the solid player's smoothed spot, or the stick figure's foot. */
+  private standing(figure: Figure): Vec3 {
+    return this.solid ? figure.body.at : figure.foot;
+  }
+
+  /** The figures in view, far to near. */
+  private sorted(state: SceneState): Figure[] {
     const depth = (point: Vec3) => Math.hypot(point[0] - state.pose.position[0], point[1] - state.pose.position[1], point[2] - state.pose.position[2]);
-    const figures = [...state.figures].filter((figure) => this.px(figure.foot) !== null).sort((a, b) => depth(b.foot) - depth(a.foot));
+    return [...state.figures].filter((figure) => this.px(this.standing(figure)) !== null).sort((a, b) => depth(this.standing(b)) - depth(this.standing(a)));
+  }
+
+  /** Everything on the grass, under the players: shadows, rings, measurements, trails, drawings and marks. */
+  ground(state: SceneState): void {
+    const ctx = this.ctx;
+    const figures = this.sorted(state);
 
     // Shadows under everyone first.
-    if (this.look === "grass") for (const figure of figures) this.groundShadow(figure.foot);
+    if (this.look === "grass") for (const figure of figures) this.groundShadow(this.standing(figure));
     else for (const figure of figures) {
-      const runs = this.polyline(this.groundCircle([figure.foot[0], 0.01, figure.foot[2]], 0.55, 24));
+      const stand = this.standing(figure);
+      const runs = this.polyline(this.groundCircle([stand[0], 0.01, stand[2]], 0.55, 24));
       ctx.fillStyle = "rgba(2, 6, 12, 0.5)";
       for (const run of runs) {
         ctx.beginPath();
@@ -510,6 +606,18 @@ class Overlay {
     // The person's drawings and the scene's marks lie on the grass: areas first, strokes over them, all under the players.
     const marks = [...state.marks].sort((a, b) => Number(b.shape === "area" || b.shape === "circle") - Number(a.shape === "area" || a.shape === "circle"));
     for (const mark of marks) this.mark(mark);
+
+    // A solid player in focus keeps their kit and stands in a ring of the focus colour.
+    if (this.solid) for (const figure of figures) if (figure.focus) {
+      const stand = this.standing(figure);
+      this.stroke(this.groundCircle([stand[0], 0.02, stand[2]], 0.75, 36), STYLE.focus, 2.4);
+    }
+  }
+
+  /** What stands or is written over the players: stick figures (or the solid players' labels), the ball, labels and callouts. */
+  above(state: SceneState): void {
+    const ctx = this.ctx;
+    const figures = this.sorted(state);
 
     // Callout chips are placed first so the small head labels can keep out of their way.
     const callouts = state.callouts.map((callout) => this.layoutCallout(callout)).filter((layout): layout is CalloutLayout => layout !== null);
@@ -589,12 +697,7 @@ class Overlay {
       ctx.strokeStyle = pass.colour;
       ctx.lineWidth = pass.w * k;
       ctx.setLineDash(pass.dash ? [width * 2.4 * k, width * 1.8 * k] : []);
-      for (const run of path) {
-        if (run.length < 2) continue;
-        ctx.beginPath();
-        run.forEach(([x, y], index) => (index === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
-        ctx.stroke();
-      }
+      this.strokeClipped(path, Boolean(pass.dash));
       ctx.restore();
     }
     ctx.setLineDash([]);
@@ -666,6 +769,7 @@ class Overlay {
   }
 
   private figure(figure: Figure, chips: readonly Box[] = []): void {
+    if (this.solid) return this.solidLabel(figure, chips);
     const ctx = this.ctx;
     const height = this.personPx(figure.foot);
     if (height < 2) return;
@@ -723,6 +827,35 @@ class Overlay {
         const box: Box = { x: x - 2, y: y - size * 0.6, w: w + 4, h: size * 1.2 };
         if (!chips.some((chip) => intersects(chip, box))) ctx.fillText(figure.label, x, y);
       }
+    }
+    ctx.restore();
+  }
+
+  /** A solid player's number or name beside their head, haloed so it reads over grass and kits. */
+  private solidLabel(figure: Figure, chips: readonly Box[]): void {
+    if (figure.label === null) return;
+    const ctx = this.ctx;
+    const stand = figure.body.at;
+    const height = this.personPx(stand);
+    if (height < 6) return;
+    const head = this.px([stand[0], stand[1] + 1.86, stand[2]]);
+    if (head === null) return;
+    const size = Math.min(15, Math.max(9, (height / this.k) * 0.15));
+    ctx.save();
+    ctx.font = this.font(size);
+    ctx.textBaseline = "middle";
+    const x = head[0] + Math.max(5, height * 0.14);
+    const y = head[1] - height * 0.04;
+    const w = ctx.measureText(figure.label).width;
+    // A callout chip says more than the small number: the number gives way where they would overlap.
+    const box: Box = { x: x - 2, y: y - size * this.k * 0.6, w: w + 4, h: size * this.k * 1.2 };
+    if (!chips.some((chip) => intersects(chip, box))) {
+      ctx.lineWidth = 3 * this.k;
+      ctx.lineJoin = "round";
+      ctx.strokeStyle = "rgba(8, 14, 8, 0.7)";
+      ctx.strokeText(figure.label, x, y);
+      ctx.fillStyle = figure.focus ? STYLE.focus : "#ffffff";
+      ctx.fillText(figure.label, x, y);
     }
     ctx.restore();
   }

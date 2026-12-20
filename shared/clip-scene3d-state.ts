@@ -1,6 +1,7 @@
 /**
  * What a 3D moment shows at one instant (ticket scl-99s.2): the camera,
- * every player as a stick figure in world coordinates, the ball and its
+ * every player (a solid footballer posed from shared/clip-players.ts, or a
+ * stick figure) in world coordinates, the ball and its
  * trail, rings, callouts, measurements, the headline metric, the timeline
  * and the event log - computed from the clip's tracking, the moment's 3D
  * scene entry and the clip edit, as pure data. The 3D view (src/scene3d/)
@@ -65,6 +66,7 @@ import {
   type RingTone,
   type SceneEvent,
   type ShotName,
+  type PlayerStyle,
   type SceneLook,
   type ShotTransition,
   type Tone,
@@ -72,6 +74,7 @@ import {
 import { applyEase } from "./clip-edit.js";
 import { grassWith, type GrassLook } from "./clip-grass.js";
 import type { ClipTracking, Track, TrackRole, TrackSample } from "./clip-tracking.js";
+import { gaitWeights, GAITS, kickAt, motionAt, motionOf, officialKit, teamKit, type GaitWeights, type Kit, type Motion } from "./clip-players.js";
 
 // ---------- the house style (the reference video's colours) ----------
 
@@ -121,6 +124,11 @@ type Person = {
   number: string | null;
   focus: boolean;
   bySample: Map<number, TrackSample>;
+  kit: Kit;
+  /** The person's smoothed path, facing and gait phase per analysis frame. */
+  motion: Motion;
+  /** Source times their kicks (passes, shots) meet the ball. */
+  kicks: number[];
 };
 
 export type Prepared = {
@@ -147,6 +155,7 @@ export type Prepared = {
   /** When the drawings show: the moment, the instants its 3D play holds, whether the footage holds its start (shared/clip-drawings3d.ts). */
   drawingTimes: DrawingTimes;
   look: PitchLook;
+  players: PlayerStyle;
 };
 
 // ---------- outputs ----------
@@ -154,12 +163,24 @@ export type Prepared = {
 export type Figure = {
   id: number;
   colour: string;
-  /** World positions of the 17 COCO keypoints. */
+  /** World positions of the 17 COCO keypoints (the stick figure). */
   joints: Vec3[];
   foot: Vec3;
   head: Vec3;
   label: string | null;
   focus: boolean;
+  /** The solid player: where they stand (smoothed path, on the ground), their kit, shirt number, facing (yaw, 0 = +pitch y), gait and kick. */
+  body: {
+    at: Vec3;
+    kit: Kit;
+    number: string | null;
+    facing: number;
+    gait: GaitWeights;
+    /** Where each gait loop is (0..1), the loops kept in step; the idle loop's own seconds. */
+    loops: { walk: number; jog: number; sprint: number; idle: number };
+    /** How far through a kick (0..1), or null. */
+    kick: number | null;
+  };
 };
 
 export type DrawnRing = { centre: Vec3; radius: number; colour: string };
@@ -226,6 +247,8 @@ export type SceneState = {
   inset: { show: boolean; label: string };
   /** The 3D world's look: the real-grass pitch in the clip's colours, or the dark studio. */
   look: PitchLook;
+  /** How the players are drawn: solid footballers in their kits, or stick figures. */
+  players: PlayerStyle;
 };
 
 export type PitchLook = { style: SceneLook; grass: GrassLook };
@@ -271,6 +294,11 @@ export const broadcastAt = (input: MomentInput, t: number): CameraPose | null =>
   return null;
 };
 
+/** A team's shirt: the entry's colour, else the tracking's measured kit colour, else the house colour. */
+const shirtOf = (team: "team-a" | "team-b", entry: MomentScene | undefined, tracking: ClipTracking | null): string =>
+  entry?.teams?.[team]?.colour ?? tracking?.teams?.[team] ?? (team === "team-a" ? STYLE.teamA : STYLE.teamB);
+
+/** A stick figure's (and its label's) colour: the entry's team colour, else the house colours, which read on both worlds where a measured dark kit would not. */
 const colourOf = (role: TrackRole, entry: MomentScene | undefined): string => {
   if (role === "team-a") return entry?.teams?.["team-a"]?.colour ?? STYLE.teamA;
   if (role === "team-b") return entry?.teams?.["team-b"]?.colour ?? STYLE.teamB;
@@ -278,6 +306,17 @@ const colourOf = (role: TrackRole, entry: MomentScene | undefined): string => {
   if (role === "keeper") return STYLE.keeper;
   return STYLE.unknown;
 };
+
+/** What a person wears: their team's kit; a referee or keeper their own measured shirt (the tracking's median for the kept track). */
+const kitOf = (role: TrackRole, tracks: Track[], id: number, entry: MomentScene | undefined, tracking: ClipTracking | null): Kit => {
+  if (role === "team-a" || role === "team-b") return teamKit(shirtOf(role, entry, tracking), entry?.teams?.[role]);
+  const measured = (tracks.find((track) => track.id === id) ?? tracks[0])?.colour;
+  const shirt = measured !== undefined && /^#[0-9a-fA-F]{6}$/.test(measured) ? measured : role === "referee" ? STYLE.referee : role === "keeper" ? STYLE.keeper : STYLE.unknown;
+  return officialKit(shirt, role === "referee");
+};
+
+/** A small stable number in [0, 1) per person, so players' strides are not in lockstep. */
+const strideSeed = (id: number): number => (id * 0.6180339887) % 1;
 
 export const prepareMoment = (input: MomentInput): Prepared => {
   const { range, entry, tracking } = input;
@@ -322,6 +361,9 @@ export const prepareMoment = (input: MomentInput): Prepared => {
         number: identity?.number ?? null,
         focus,
         bySample,
+        kit: kitOf(role, tracks, id, entry, tracking),
+        motion: { first, fps, at: [], speed: [], facing: [], phase: [] },
+        kicks: [] as number[],
       };
     });
   const personOf = new Map<number, Person>();
@@ -358,7 +400,16 @@ export const prepareMoment = (input: MomentInput): Prepared => {
       heldStart: freezesAt(input.edit, range.from, SAME_INSTANT).length > 0,
     },
     look: pitchLookOf(input),
+    players: entry?.players ?? "solid",
   };
+  // Paths, facings and strides (the ball turns a standing player's head), and who kicks when.
+  for (const person of people) {
+    person.motion = motionOf((f) => person.bySample.get(f)?.pitch ?? null, first, last, fps, strideSeed(person.id), (f) => ballAt(prepared, f / fps));
+  }
+  for (const event of prepared.events) {
+    if ((event.kind !== "pass" && event.kind !== "shot") || event.by === null) continue;
+    prepared.personOf.get(event.by)?.kicks.push(event.t);
+  }
   planCamera(prepared);
   if (prepared.header.length === 0) {
     const tracked = people.filter((person) => person.role !== "unknown").length || people.length;
@@ -658,6 +709,39 @@ const speedAt = (prepared: Prepared, person: Person, t: number): number | null =
 
 // ---------- the state at one instant ----------
 
+/** Closest two solid players stand (metres between their spots): two tracked spots nearer than this would draw one body through the other. */
+const PERSONAL_SPACE = 0.6;
+
+/**
+ * Pushes solid players' spots apart where two stand closer than
+ * PERSONAL_SPACE (a duel, or the tracker's feet a little off), each half
+ * the way, a few rounds; the same input always lands the same spots.
+ */
+const separate = (figures: Figure[]): void => {
+  const order = [...figures].sort((a, b) => a.id - b.id);
+  for (let round = 0; round < 3; round += 1) {
+    let moved = false;
+    for (let i = 0; i < order.length; i += 1) {
+      for (let j = i + 1; j < order.length; j += 1) {
+        const a = order[i]!.body.at;
+        const b = order[j]!.body.at;
+        const dx = b[0] - a[0];
+        const dz = b[2] - a[2];
+        const d = Math.hypot(dx, dz);
+        if (d >= PERSONAL_SPACE) continue;
+        // Exactly on top of each other: apart along the pitch's length, the lower id first.
+        const ux = d < 1e-6 ? 1 : dx / d;
+        const uz = d < 1e-6 ? 0 : dz / d;
+        const push = (PERSONAL_SPACE - d) / 2;
+        order[i]!.body.at = [a[0] - ux * push, a[1], a[2] - uz * push];
+        order[j]!.body.at = [b[0] + ux * push, b[1], b[2] + uz * push];
+        moved = true;
+      }
+    }
+    if (!moved) break;
+  }
+};
+
 const toneColour = (tone: Tone | RingTone | undefined): string => (tone === "mistake" ? STYLE.red : tone === "focus" ? STYLE.focus : STYLE.green);
 
 const capital = (word: string): string => word.charAt(0).toUpperCase() + word.slice(1);
@@ -687,8 +771,31 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
     const offsets = jointOffsets(prepared, person, t);
     const joints = offsets.map(([u, v]): Vec3 => [foot[0] + right[0] * u + up[0] * v, foot[1] + v, foot[2] + right[2] * u]);
     const head = joints[0]!;
-    figures.push({ id: person.id, colour: person.colour, joints, foot, head, label: person.number ?? person.label, focus: person.focus });
+    const moving = motionAt(person.motion, t);
+    const ground = moving?.at ?? at2;
+    const phase = moving?.phase ?? 0;
+    const loop = (cycles: number) => ((cycles % 1) + 1) % 1;
+    figures.push({
+      id: person.id,
+      colour: person.colour,
+      joints,
+      foot,
+      head,
+      label: person.number ?? person.label,
+      focus: person.focus,
+      body: {
+        at: pitchToWorld(ground),
+        kit: person.kit,
+        number: person.number,
+        facing: moving?.facing ?? 0,
+        gait: gaitWeights(moving?.speed ?? 0),
+        loops: { walk: loop(phase + GAITS.walk.lead), jog: loop(phase + GAITS.jog.lead), sprint: loop(phase + GAITS.sprint.lead), idle: t + person.id * 0.37 },
+        kick: kickAt(person.kicks, t),
+      },
+    });
   }
+
+  separate(figures);
 
   const ballPitch = ballAt(prepared, t);
   const ball = ballPitch === null ? null : pitchToWorld(ballPitch, 0.11);
@@ -833,6 +940,7 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
     header: { stats: prepared.header, title: entry?.title ?? "3D REPLAY · SAME MOMENT" },
     inset: { show: entry?.inset !== false, label: input.insetLabel },
     look: prepared.look,
+    players: prepared.players,
   };
 };
 

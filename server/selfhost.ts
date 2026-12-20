@@ -198,6 +198,7 @@ const MIME_TYPES: Record<string, string> = {
   ".txt": "text/plain; charset=utf-8",
   ".map": "application/json",
   ".webmanifest": "application/manifest+json",
+  ".glb": "model/gltf-binary",
 };
 
 const mimeFor = (filePath: string): string => MIME_TYPES[extname(filePath).toLowerCase()] ?? "application/octet-stream";

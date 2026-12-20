@@ -4,13 +4,14 @@ import { buildTimeline, momentAtOutput, type Timeline } from "../../shared/clip-
 import type { GrassLook } from "../../shared/clip-grass";
 import type { ClipTracking } from "../../shared/clip-tracking";
 import { Moments3d, type ClipLook } from "./runtime";
+import { ensurePlayerModel } from "./players";
 import { ensureSceneFont, Scene3dView } from "./view";
 
 /**
  * `/scene3d.html`: the page the edited-video render (server/clip-render.ts)
  * drives in headless Chromium, one output frame at a time. The server hands
  * it everything (clip edit, 3D scene, tracking slices) so the page fetches
- * nothing but its own code and font; `frame(t)` draws the 3D picture at
+ * nothing but its own code, font and player rig; `frame(t)` draws the 3D picture at
  * output second t and answers its raw RGBA bytes (base64) with the
  * cross-fade and overlay opacities. No clock is read anywhere: the same
  * call always answers the same bytes.
@@ -38,7 +39,8 @@ const toBase64 = (bytes: Uint8ClampedArray): string => {
 
 const api = {
   async open(args: OpenArgs): Promise<{ ok: true; duration: number }> {
-    await ensureSceneFont();
+    // The font and the solid players' rig, before the first frame (a missing rig fails the render instead of drawing stick figures).
+    await Promise.all([ensureSceneFont(), ensurePlayerModel()]);
     view?.dispose();
     view = new Scene3dView(args.look.width, args.look.height);
     document.body.replaceChildren(view.canvas);

@@ -173,7 +173,17 @@ export type Corrections = {
   ball?: { t: number; at: Vec2 }[];
 };
 
-export type TeamLook = { name?: string; colour?: string };
+/**
+ * A team's name and kit. `colour` is the shirt (and the team's colour in
+ * labels); `shorts` and `socks` complete the kit of the solid players;
+ * `number` is the shirt number's colour. Anything left out comes from the
+ * tracking's measured shirt colour (shorts a shade darker, socks the shirt).
+ */
+export type TeamLook = { name?: string; colour?: string; shorts?: string; socks?: string; number?: string };
+
+export const PLAYER_STYLES = ["solid", "stick"] as const;
+/** How the players are drawn: `solid` rigged 3D footballers in their kits (default), `stick` the earlier stick figures from the tracked skeletons. */
+export type PlayerStyle = (typeof PLAYER_STYLES)[number];
 
 export type MomentScene = {
   from: number;
@@ -206,6 +216,8 @@ export type MomentScene = {
    * dashboard world.
    */
   look?: SceneLook;
+  /** How the players are drawn: `solid` (default) or `stick`. */
+  players?: PlayerStyle;
   /** Overrides of the grass measured from the footage (any field; the rest stays measured). */
   grass?: GrassOverride;
   /**
@@ -664,7 +676,7 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
     ctx,
     value,
     path,
-    ["from", "to", "title", "header", "teams", "identities", "corrections", "events", "callouts", "rings", "measurements", "metrics", "camera", "shots", "pacing", "marks", "hideDrawings", "inset", "look", "grass", "transition"],
+    ["from", "to", "title", "header", "teams", "identities", "corrections", "events", "callouts", "rings", "measurements", "metrics", "camera", "shots", "pacing", "marks", "hideDrawings", "inset", "look", "players", "grass", "transition"],
     "a 3D moment",
   );
   const from = time(ctx, value["from"], `${path}.from`);
@@ -679,6 +691,7 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
   if (!optional(value["header"])) list(ctx, value["header"], `${path}.header`, 6)?.forEach((entry, index) => text(ctx, entry, `${path}.header[${index}]`, true));
   if (value["inset"] !== undefined && typeof value["inset"] !== "boolean") ctx.problems.push({ path: `${path}.inset`, message: "must be true or false" });
   if (value["look"] !== undefined) oneOf(ctx, value["look"], `${path}.look`, SCENE_LOOKS);
+  if (value["players"] !== undefined) oneOf(ctx, value["players"], `${path}.players`, PLAYER_STYLES);
   const grass = value["grass"];
   if (grass !== undefined) {
     const gPath = `${path}.grass`;
@@ -705,13 +718,15 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
           continue;
         }
         if (!isObject(look)) {
-          ctx.problems.push({ path: lookPath, message: "must be an object {name, colour}" });
+          ctx.problems.push({ path: lookPath, message: "must be an object {name, colour, shorts, socks, number}" });
           continue;
         }
-        only(ctx, look, lookPath, ["name", "colour"], "a team");
+        only(ctx, look, lookPath, ["name", "colour", "shorts", "socks", "number"], "a team");
         text(ctx, look["name"], `${lookPath}.name`, false);
-        if (look["colour"] !== undefined && (typeof look["colour"] !== "string" || !COLOR.test(look["colour"]))) {
-          ctx.problems.push({ path: `${lookPath}.colour`, message: 'must be a colour like "#f5c518"' });
+        for (const key of ["colour", "shorts", "socks", "number"]) {
+          if (look[key] !== undefined && (typeof look[key] !== "string" || !COLOR.test(look[key]))) {
+            ctx.problems.push({ path: `${lookPath}.${key}`, message: 'must be a colour like "#f5c518"' });
+          }
         }
       }
   }

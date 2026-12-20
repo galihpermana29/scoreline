@@ -14,7 +14,7 @@ If this page and that file ever disagree, the file is right and this page needs 
 3. This document says what the moment means: names, events, callouts, rings, measurements, a headline metric, the camera path and the pacing.
 4. The editor's stage, the 3D viewer (`/clips/<id>/3d`) and the edited-video render draw the moment from those three with the same code (`src/scene3d/`), so they cannot disagree.
 
-A 3D moment without an entry here still plays: every tracked person as a stick figure, the ball with its trail, a still default analysis camera with the moves in and out, with no callouts.
+A 3D moment without an entry here still plays: every tracked person as a solid player in their measured kit colour, the ball with its trail, a still default analysis camera with the moves in and out, with no callouts.
 The person's drawings inside the moment are drawn on the 3D grass too, with or without an entry (see "The person's drawings in 3D" below).
 
 ## The HTTP API
@@ -70,7 +70,7 @@ Entries must not overlap each other.
 | `from`, `to` | source s | The stretch this entry tells, at least 0.5 s. Normally the same as the 3D moment's. |
 | `title` | text | The caption top right. Default "3D REPLAY · SAME MOMENT". |
 | `header` | up to 6 texts | The stats top left. Default `["<n> TRACKED", "<fps> FPS", "1 CLIP"]`. |
-| `teams` | `{"team-a": {name, colour}, "team-b": {...}}` | Names and figure colours (`"#f5c518"`) of the two teams. Default colours: yellow for team-a, light blue for team-b. |
+| `teams` | `{"team-a": {name, colour, shorts, socks, number}, "team-b": {...}}` | Names and kits of the two teams (below). |
 | `identities` | list | Who the tracked people are (below). |
 | `corrections` | object | Fixes to the tracking for this moment (below). |
 | `events` | list | The event log and the timeline ticks (below). |
@@ -85,8 +85,29 @@ Entries must not overlap each other.
 | `hideDrawings` | list of ids | Clip-edit drawings (their item `id`) not to draw inside this moment (below). |
 | `inset` | true or false | The original footage as a small picture-in-picture bottom left. Default true. |
 | `look` | `"grass"` or `"studio"` | The 3D world (below). Default `"grass"`: the pitch in the clip's own grass. `"studio"`: the earlier dark-navy dashboard world. |
+| `players` | `"solid"` or `"stick"` | How the players are drawn (below). Default `"solid"`: rigged 3D footballers in their kits. `"stick"`: the earlier stick figures from the tracked skeletons. |
 | `grass` | `{base, stripe, axis, width, phase}` | Overrides of the grass measured from the footage (below); any field, the rest stays measured. Leave it out unless the measured grass is wrong. |
 | `transition` | `{fade, fly, out}` | `fade`: seconds of the cross-fade (0.1 to 2, default 0.5). `fly`: seconds of the moves from and back to the broadcast camera (0.3 to 5; default by the move, see Camera). `out`: how the camera returns to the broadcast camera (`fly`, `whip`, `zoom-blur`, `cut`, `dissolve`; default `whip` from behind a goal, else `fly`). |
+
+### Teams
+
+```json
+"teams": {
+  "team-a": { "name": "MIL", "colour": "#c8102e", "shorts": "#ffffff", "socks": "#111111" },
+  "team-b": { "name": "COM", "colour": "#f2f2f2", "shorts": "#f2f2f2", "socks": "#f2f2f2" }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `name` | The club's short name as the broadcast shows it. |
+| `colour` | The shirt, and the colour of that team's stick figures. Default shirt: the tracking's measured shirt colour of that team (`teams` in the tracking); default stick figures: yellow for team-a and light blue for team-b, which read on both worlds. |
+| `shorts` | The shorts of the solid players. Default: the shirt a shade darker. |
+| `socks` | The socks. Default: the shirt. |
+| `number` | The colour of the shirt number on the back. Default: black or white, whichever reads on the shirt. |
+
+A striped or hooped shirt is one colour here: pick the colour that reads as the team from a distance (Milan's red and black stripes: the red).
+Referees and goalkeepers are not in `teams`: each wears their own measured shirt colour (a referee with dark shorts and socks), so they stand apart from both teams the way they do in the footage.
 
 ### Identities
 
@@ -98,11 +119,11 @@ Entries must not overlap each other.
 |---|---|
 | `track` | A track id. Each track at most once. |
 | `team` | Overrides the tracking's team vote: `team-a`, `team-b`, `referee`, `keeper` or `unknown`. |
-| `number` | The jersey number as read in the frames, as a string ("15"). Drawn beside the head and in callouts. |
+| `number` | The jersey number as read in the frames, as a string ("15"). Drawn beside the head, in callouts, and on the solid player's back. |
 | `label` | What callouts and the event log call them. Never invent a player's name: use what can be read or a neutral label like "Köln 4". |
-| `focus` | The player the moment is about: drawn in the focus colour (cyan). |
+| `focus` | The player the moment is about: a solid player keeps their kit and stands in a cyan ring, with a cyan label; a stick figure is drawn in cyan. |
 
-People without an identity are drawn in their tracked team's colour with no label.
+People without an identity are drawn in their tracked team's kit with no label.
 
 ### Corrections
 
@@ -278,7 +299,18 @@ The 3D camera always starts exactly where the broadcast camera was (its pose mea
 It moves to the opening shot (or the first raw key) and, at the end, back to the broadcast camera of the moment's last frame (`transition.out`).
 A measured broadcast camera that is not a camera a broadcast could have used (a lens wider than 75 degrees, or an optical centre more than 45 degrees off the picture's middle, which an older hand calibration can produce) is not used: the moment then starts and ends on its own camera instead of flattening every player into a streak.
 
-The stick figures always face the camera drawing them, so a figure seen from behind the goal is still a figure, not an edge-on line.
+### The players
+
+With `players: "solid"` (the default) every tracked person is a rigged 3D footballer (Quaternius's Universal Animation Library mannequin, CC0, `public/scene3d/`) in their kit: shirt, shorts, socks and black boots, the shirt number on the back when the identity has one.
+They stand on their tracked pitch spot (smoothed over about a third of a second against the tracker's jitter), and hold up from every camera, behind the goal included.
+
+- **Facing** follows where they have been running over the last second, faster running counting more; a player who stops keeps the way they were going and slowly turns to the ball.
+- **Gait** follows the tracked speed: standing, walking, jogging and sprinting loops blend by speed (the loops always add up to a whole pose, so no rest pose shows through), and the legs turn over at the tracked speed divided by each loop's stride, so the feet keep pace with the ground.
+- **Kicks**: a `pass` or `shot` event with `by` swings that player's right leg through the ball at the event's time (wind-up 0.38 s before, follow-through 0.3 s after).
+- Two players closer than 0.6 m are pushed apart to 0.6 m, so a duel never draws one body through the other.
+
+Their arms and legs come from the gait loops, not from the tracked skeleton: the stick style (`players: "stick"`) is the one that shows each person's measured pose.
+Its stick figures always face the camera drawing them, so a figure seen from behind the goal is still a figure, not an edge-on line.
 
 ### Pacing
 
