@@ -62,6 +62,7 @@ The look to match is a broadcast-style tactical replay:
   Pick the one or two numbers that prove the brief, not every number you can compute.
 - The info card (the clock with its timeline, the headline metric and the event log at the bottom of the picture) is off by default: leave `panel` out unless a note inside the moment asks for it (an event log, a timeline, stats, "the number"); then set `"panel": true`. The notes decide it, not the existing entry: with no note asking, leave `panel` out even when the existing entry has it.
   Write `events` and `metrics` either way: events drive the players' kicks and the ball's trail, and both are ready the day the card is turned on.
+  Time a `pass` or `shot` at the frame the ball leaves the foot; the kicking leg defaults to the one on the ball's side, so add `foot` (`left` or `right`) only when a close frame clearly shows the other foot striking it.
 - One big headline metric (on the card) per beat of the story ("8.5 m SPACE TO RECEIVE", "0.7 s REACTION DELAY"), green, or red for a mistake.
   Compute it from the tracking and say what it is in its label.
 - The event log lists every event in order; keep labels short ("Pass into the half-space", "Carry", "Late press").

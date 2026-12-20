@@ -196,17 +196,197 @@ export const motionAt = (motion: Motion, t: number): MotionAt | null => {
 
 // ---------- kicks ----------
 
-/** Seconds of a kick before the contact and after it. */
-export const KICK_BEFORE = 0.38;
-export const KICK_AFTER = 0.3;
+/**
+ * A kick (a pass or a shot with `by`), planned once per moment: when the
+ * ball leaves the foot, which leg strikes it, which way the kicker turns to
+ * strike it, and how far their body slides so the striking foot meets the
+ * ball. The rig has no kick loop, so the view keys the kicking leg itself
+ * (`kickLegAt`) on top of the gait.
+ */
+export type Leg = "left" | "right";
 
-/** How far through a kick (0..1, contact at KICK_BEFORE / (KICK_BEFORE + KICK_AFTER)) a person is at t, or null when not kicking. */
-export const kickAt = (contacts: readonly number[], t: number): number | null => {
-  for (const contact of contacts) {
-    const u = (t - (contact - KICK_BEFORE)) / (KICK_BEFORE + KICK_AFTER);
-    if (u >= 0 && u <= 1) return u;
+export type KickPlan = {
+  /** Source time the ball leaves the foot. */
+  contact: number;
+  leg: Leg;
+  /** The yaw the kicker turns to (the ball's direction of travel), or null to keep their own facing. */
+  facing: number | null;
+  /** How far (pitch metres) the body slides at the contact so the striking foot meets the ball, or null when the tracking puts them too far off to trust. */
+  offset: Vec2 | null;
+};
+
+/** Seconds of the kicking leg's swing before the contact and after it. */
+export const KICK_BEFORE = 0.5;
+export const KICK_AFTER = 0.55;
+/** Seconds the kicker spends turning to the ball's direction (and sliding to it) before the swing, and turning back after it. */
+const TURN_LEAD = 0.35;
+const TURN_TRAIL = 0.4;
+/** Seconds from the event's time the ball's own track may move the contact. */
+const CONTACT_SEARCH = 0.3;
+/** Where the striking foot meets the ball (centre), in the body's frame: metres to the side of the body's middle and ahead of it (measured on the rig at the contact pose, scripts/player-model/README.md). */
+export const KICK_REACH = { side: 0.09, ahead: 0.4 };
+/** Farthest (metres) a kicker's body slides to put the foot on the ball: further, the tracker has them elsewhere and the kick is drawn where they stand. */
+const KICK_SLIDE_MAX = 1.5;
+
+/**
+ * When the ball leaves the foot: the instant near the event's time where
+ * the ball's speed jumps the most (the ball as drawn: its track and the
+ * entry's ball keys), so the strike meets the ball instead of a fixed
+ * offset missing it; the event's time when the ball shows no clear jump.
+ */
+export const kickContact = (ball: (t: number) => Vec2 | null, t: number): number => {
+  const span = 0.08;
+  const speed = (a: number, b: number): number | null => {
+    const pa = ball(a);
+    const pb = ball(b);
+    return pa === null || pb === null ? null : Math.hypot(pb[0] - pa[0], pb[1] - pa[1]) / (b - a);
+  };
+  const jumps: { at: number; jump: number }[] = [];
+  for (let step = -CONTACT_SEARCH; step <= CONTACT_SEARCH + 1e-9; step += 0.01) {
+    const at = t + step;
+    const before = speed(at - span, at);
+    const after = speed(at, at + span);
+    // A kicked ball leaves at 5 m/s or more, at least 3 m/s faster than it came.
+    if (before === null || after === null || after < 5 || after - before < 3) continue;
+    jumps.push({ at, jump: after - before });
+  }
+  if (jumps.length === 0) return t;
+  const top = Math.max(...jumps.map((jump) => jump.jump));
+  // The clearest jump; of jumps as clear (within 0.5 m/s), the one nearest the event's time.
+  const best = jumps.filter((jump) => jump.jump >= top - 0.5).sort((a, b) => Math.abs(a.at - t) - Math.abs(b.at - t))[0]!;
+  return Math.round(best.at * 1000) / 1000;
+};
+
+/**
+ * The kick of `event` by a person moving along `motion`: its contact from
+ * the ball's track, the leg on the ball's side (the scene's `foot` when it
+ * names one), the turn to the ball's direction of travel and the slide
+ * that puts the striking foot on the ball.
+ */
+export const planKick = (t: number, motion: Motion, ball: (t: number) => Vec2 | null, foot?: Leg): KickPlan => {
+  const contact = kickContact(ball, t);
+  const at = ball(contact);
+  const later = ball(contact + 0.2);
+  const self = motionAt(motion, contact);
+  let facing: number | null = null;
+  let ahead: Vec2 | null = null;
+  if (at !== null && later !== null && Math.hypot(later[0] - at[0], later[1] - at[1]) > 0.3) {
+    facing = Math.atan2(later[0] - at[0], later[1] - at[1]);
+    ahead = [Math.sin(facing), Math.cos(facing)];
+  } else if (self !== null) ahead = [Math.sin(self.facing), Math.cos(self.facing)];
+  // The body's left, facing `ahead` (yaw 0 faces +pitch y; the rig's left is +x there).
+  const left: Vec2 | null = ahead === null ? null : [ahead[1], -ahead[0]];
+  let leg: Leg = foot ?? "right";
+  if (foot === undefined && left !== null) {
+    // Where the ball lay beside them as they came onto it.
+    let side = 0;
+    let seen = 0;
+    for (const back of [0.3, 0.2, 0.1, 0]) {
+      const b = ball(contact - back);
+      const p = motionAt(motion, contact - back);
+      if (b === null || p === null) continue;
+      side += (b[0] - p.at[0]) * left[0] + (b[1] - p.at[1]) * left[1];
+      seen += 1;
+    }
+    if (seen > 0 && side / seen > 0.03) leg = "left";
+  }
+  let offset: Vec2 | null = null;
+  if (at !== null && self !== null && ahead !== null && left !== null) {
+    const lateral = leg === "left" ? KICK_REACH.side : -KICK_REACH.side;
+    const want: Vec2 = [at[0] - ahead[0] * KICK_REACH.ahead - left[0] * lateral, at[1] - ahead[1] * KICK_REACH.ahead - left[1] * lateral];
+    const slide: Vec2 = [want[0] - self.at[0], want[1] - self.at[1]];
+    if (Math.hypot(slide[0], slide[1]) <= KICK_SLIDE_MAX) offset = slide;
+  }
+  return { contact, leg, facing, offset };
+};
+
+/** Where a kick is at t: seconds from its contact (-KICK_BEFORE..KICK_AFTER) and the striking leg, or null when no kick swings then. */
+export const kickAt = (plans: readonly KickPlan[], t: number): { s: number; leg: Leg } | null => {
+  for (const plan of plans) {
+    const s = t - plan.contact;
+    if (s >= -KICK_BEFORE && s <= KICK_AFTER) return { s, leg: plan.leg };
   }
   return null;
+};
+
+const smooth = (p: number): number => {
+  const c = Math.min(1, Math.max(0, p));
+  return c * c * (3 - 2 * c);
+};
+
+/** How much of a kick's turn and slide holds at t (0..1): in before the swing starts, out after it ends. */
+const turnWeight = (plan: KickPlan, t: number): number => {
+  const s = t - plan.contact;
+  if (s < -KICK_BEFORE - TURN_LEAD || s > KICK_AFTER + TURN_TRAIL) return 0;
+  if (s < -KICK_BEFORE) return smooth((s + KICK_BEFORE + TURN_LEAD) / TURN_LEAD);
+  if (s <= 0) return 1;
+  // After the strike the kicker turns back over the follow-through and the trail.
+  return 1 - smooth(s / (KICK_AFTER + TURN_TRAIL));
+};
+
+/** A kicker's spot and facing at t with their kick's turn and slide laid over their tracked ones (unchanged outside a kick). */
+export const kickBody = (plans: readonly KickPlan[], t: number, at: Vec2, facing: number): { at: Vec2; facing: number } => {
+  for (const plan of plans) {
+    const w = turnWeight(plan, t);
+    if (w <= 0) continue;
+    const turned = plan.facing === null ? facing : wrap(facing + wrap(plan.facing - facing) * w);
+    const moved: Vec2 = plan.offset === null ? at : [at[0] + plan.offset[0] * w, at[1] + plan.offset[1] * w];
+    return { at: moved, facing: turned };
+  }
+  return { at, facing };
+};
+
+/**
+ * The striking leg at `s` seconds from the contact, in the body's own
+ * frame (radians): the thigh's swing forward of hanging straight down
+ * (negative: behind the hips), the knee's bend, the toes pointed down, and
+ * how much of the gait pose the kick replaces (0..1). Wind-up: thigh
+ * behind the hips, knee bent, the foot well below the hip; strike: the leg
+ * near straight, the foot at the ball; follow-through: forward and up, the
+ * foot below the hip; then back into the gait.
+ */
+const KICK_KEYS: Record<"thigh" | "knee" | "toes" | "weight", [number, number][]> = {
+  thigh: [[-KICK_BEFORE, -20], [-0.13, -26], [0, 40], [0.15, 64], [KICK_AFTER, 36]],
+  knee: [[-KICK_BEFORE, 55], [-0.13, 70], [0, 30], [0.15, 22], [KICK_AFTER, 24]],
+  toes: [[-KICK_BEFORE, 20], [-0.13, 30], [0, 20], [0.15, 15], [KICK_AFTER, 10]],
+  weight: [[-KICK_BEFORE, 0], [-0.26, 1], [0.18, 1], [KICK_AFTER, 0]],
+};
+
+/**
+ * A value along keyframes [s, value]: a monotone cubic through them
+ * (Fritsch-Carlson), so the leg keeps its speed through the strike instead
+ * of stopping at every key, never overshoots a key, and starts and ends at
+ * rest.
+ */
+const keyed = (keys: readonly [number, number][], s: number): number => {
+  const n = keys.length;
+  if (s <= keys[0]![0]) return keys[0]![1];
+  if (s >= keys[n - 1]![0]) return keys[n - 1]![1];
+  const slope = (i: number): number => (keys[i + 1]![1] - keys[i]![1]) / (keys[i + 1]![0] - keys[i]![0]);
+  const tangent = (i: number): number => {
+    if (i === 0 || i === n - 1) return 0;
+    const a = slope(i - 1);
+    const b = slope(i);
+    if (a * b <= 0) return 0;
+    const ha = keys[i]![0] - keys[i - 1]![0];
+    const hb = keys[i + 1]![0] - keys[i]![0];
+    // The weighted harmonic mean keeps the curve monotone between keys.
+    return (3 * (ha + hb)) / ((2 * hb + ha) / a + (hb + 2 * ha) / b);
+  };
+  let i = 0;
+  while (s > keys[i + 1]![0]) i += 1;
+  const [s0, v0] = keys[i]!;
+  const [s1, v1] = keys[i + 1]!;
+  const h = s1 - s0;
+  const p = (s - s0) / h;
+  const p2 = p * p;
+  const p3 = p2 * p;
+  return (2 * p3 - 3 * p2 + 1) * v0 + (p3 - 2 * p2 + p) * h * tangent(i) + (-2 * p3 + 3 * p2) * v1 + (p3 - p2) * h * tangent(i + 1);
+};
+
+export const kickLegAt = (s: number): { thigh: number; knee: number; toes: number; weight: number } => {
+  const deg = Math.PI / 180;
+  return { thigh: keyed(KICK_KEYS.thigh, s) * deg, knee: keyed(KICK_KEYS.knee, s) * deg, toes: keyed(KICK_KEYS.toes, s) * deg, weight: keyed(KICK_KEYS.weight, s) };
 };
 
 // ---------- kits ----------

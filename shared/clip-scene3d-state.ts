@@ -74,7 +74,7 @@ import {
 import { applyEase } from "./clip-edit.js";
 import { grassWith, type GrassLook } from "./clip-grass.js";
 import type { ClipTracking, Track, TrackRole, TrackSample } from "./clip-tracking.js";
-import { gaitWeights, GAITS, kickAt, motionAt, motionOf, officialKit, teamKit, type GaitWeights, type Kit, type Motion } from "./clip-players.js";
+import { gaitWeights, GAITS, kickAt, kickBody, motionAt, motionOf, officialKit, planKick, teamKit, type GaitWeights, type Kit, type KickPlan, type Leg, type Motion } from "./clip-players.js";
 
 // ---------- the house style (the reference video's colours) ----------
 
@@ -127,8 +127,8 @@ type Person = {
   kit: Kit;
   /** The person's smoothed path, facing and gait phase per analysis frame. */
   motion: Motion;
-  /** Source times their kicks (passes, shots) meet the ball. */
-  kicks: number[];
+  /** Their kicks (passes, shots): when the ball leaves the foot, which leg, the turn and slide onto the ball. */
+  kicks: KickPlan[];
 };
 
 export type Prepared = {
@@ -178,8 +178,8 @@ export type Figure = {
     gait: GaitWeights;
     /** Where each gait loop is (0..1), the loops kept in step; the idle loop's own seconds. */
     loops: { walk: number; jog: number; sprint: number; idle: number };
-    /** How far through a kick (0..1), or null. */
-    kick: number | null;
+    /** The kick swinging now: seconds from the ball leaving the foot, and the striking leg; or null. */
+    kick: { s: number; leg: Leg } | null;
   };
 };
 
@@ -365,7 +365,7 @@ export const prepareMoment = (input: MomentInput): Prepared => {
         bySample,
         kit: kitOf(role, tracks, id, entry, tracking),
         motion: { first, fps, at: [], speed: [], facing: [], phase: [] },
-        kicks: [] as number[],
+        kicks: [] as KickPlan[],
       };
     });
   const personOf = new Map<number, Person>();
@@ -410,7 +410,8 @@ export const prepareMoment = (input: MomentInput): Prepared => {
   }
   for (const event of prepared.events) {
     if ((event.kind !== "pass" && event.kind !== "shot") || event.by === null) continue;
-    prepared.personOf.get(event.by)?.kicks.push(event.t);
+    const person = prepared.personOf.get(event.by);
+    person?.kicks.push(planKick(event.t, person.motion, (t) => ballAt(prepared, t), event.foot));
   }
   planCamera(prepared);
   if (prepared.header.length === 0) {
@@ -668,6 +669,19 @@ const jointOffsets = (prepared: Prepared, person: Person, t: number): Vec2[] => 
   });
 };
 
+/** Seconds over which the tracked ball hands over to the entry's ball keys (and back after the last), so it never jumps between the two. */
+const BALL_HANDOVER = 0.2;
+
+/** The ball's tracked spot at source time t (between analysis frames), or null when the tracker lost it. */
+const trackedBallAt = (prepared: Prepared, t: number): Vec2 | null => {
+  const ft = t * prepared.analysisFps;
+  const f0 = Math.floor(ft);
+  const a = prepared.ballByFrame.get(f0) ?? null;
+  const b = prepared.ballByFrame.get(f0 + 1) ?? null;
+  if (a !== null && b !== null) return lerp2(a, b, ft - f0);
+  return a ?? b ?? prepared.ballByFrame.get(f0 - 1) ?? prepared.ballByFrame.get(f0 + 2) ?? null;
+};
+
 const ballAt = (prepared: Prepared, t: number): Vec2 | null => {
   const keys = prepared.ballKeys;
   if (keys.length > 0 && t >= keys[0]!.t - 1e-6 && t <= keys[keys.length - 1]!.t + 1e-6) {
@@ -680,12 +694,15 @@ const ballAt = (prepared: Prepared, t: number): Vec2 | null => {
     }
     return keys[keys.length - 1]!.at;
   }
-  const ft = t * prepared.analysisFps;
-  const f0 = Math.floor(ft);
-  const a = prepared.ballByFrame.get(f0) ?? null;
-  const b = prepared.ballByFrame.get(f0 + 1) ?? null;
-  if (a !== null && b !== null) return lerp2(a, b, ft - f0);
-  return a ?? b ?? prepared.ballByFrame.get(f0 - 1) ?? prepared.ballByFrame.get(f0 + 2) ?? null;
+  const tracked = trackedBallAt(prepared, t);
+  if (keys.length === 0 || tracked === null) return tracked;
+  // Just outside the keys the tracked ball eases into the nearest key, so it cannot jump where the keys take over.
+  const first = keys[0]!;
+  const last = keys[keys.length - 1]!;
+  const near = t < first.t ? first : last;
+  const share = 1 - Math.abs(t - near.t) / BALL_HANDOVER;
+  if (share <= 0) return tracked;
+  return lerp2(tracked, near.at, share * share * (3 - 2 * share));
 };
 
 /** Whether the ball is travelling from a pass or shot at `t` by the events (null: no event says). */
@@ -774,7 +791,8 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
     const joints = offsets.map(([u, v]): Vec3 => [foot[0] + right[0] * u + up[0] * v, foot[1] + v, foot[2] + right[2] * u]);
     const head = joints[0]!;
     const moving = motionAt(person.motion, t);
-    const ground = moving?.at ?? at2;
+    // A kicker turns to the ball's direction and slides onto it around the strike.
+    const body = kickBody(person.kicks, t, moving?.at ?? at2, moving?.facing ?? 0);
     const phase = moving?.phase ?? 0;
     const loop = (cycles: number) => ((cycles % 1) + 1) % 1;
     figures.push({
@@ -786,10 +804,10 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
       label: person.number ?? person.label,
       focus: person.focus,
       body: {
-        at: pitchToWorld(ground),
+        at: pitchToWorld(body.at),
         kit: person.kit,
         number: person.number,
-        facing: moving?.facing ?? 0,
+        facing: body.facing,
         gait: gaitWeights(moving?.speed ?? 0),
         loops: { walk: loop(phase + GAITS.walk.lead), jog: loop(phase + GAITS.jog.lead), sprint: loop(phase + GAITS.sprint.lead), idle: t + person.id * 0.37 },
         kick: kickAt(person.kicks, t),

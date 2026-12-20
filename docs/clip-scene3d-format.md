@@ -136,7 +136,7 @@ People without an identity are drawn in their tracked team's kit with no label.
 |---|---|
 | `merge` | Pairs `[keep, other]`: the two tracks are one person (the tracker lost and re-found them). `other` takes `keep`'s identity and fills its gaps. |
 | `hide` | Track ids that are not players (a false detection, a ball kid, a coach). |
-| `ball` | Ball positions on the ground, in increasing time order. Between the first and the last key they replace the tracked ball, glided linearly; outside them the tracked ball stays. |
+| `ball` | Ball positions on the ground, in increasing time order. Between the first and the last key they replace the tracked ball, glided linearly; outside them the tracked ball stays, easing into the first key over the 0.2 s before it and out of the last over the 0.2 s after, so the ball never jumps where the keys take over. |
 
 ### Events
 
@@ -152,6 +152,7 @@ People without an identity are drawn in their tracked team's kit with no label.
 | `to` | The receiver of a pass or the opponent of a tackle (optional). |
 | `label` | The event log's words; defaults to the kind ("Pass"). |
 | `tone` | `normal` (green) or `mistake` (red). Default `mistake` for kind `mistake`, else `normal`. |
+| `foot` | A `pass` or `shot` only: `left` or `right`, the foot the footage shows striking the ball (optional). Default: the foot on the side the ball lies as the player comes onto it. |
 
 With `panel: true`, the event log (right of the info card) lists every event with who did it; the current one is highlighted and the count reads "3 / 7".
 Each event is also a tick on the card's timeline bar.
@@ -307,7 +308,11 @@ They stand on their tracked pitch spot (smoothed over about a third of a second 
 
 - **Facing** follows where they have been running over the last second, faster running counting more; a player who stops keeps the way they were going and slowly turns to the ball.
 - **Gait** follows the tracked speed: standing, walking, jogging and sprinting loops blend by speed (the loops always add up to a whole pose, so no rest pose shows through), and the legs turn over at the tracked speed divided by each loop's stride, so the feet keep pace with the ground.
-- **Kicks**: a `pass` or `shot` event with `by` swings that player's right leg through the ball at the event's time (wind-up 0.38 s before, follow-through 0.3 s after).
+- **Kicks**: a `pass` or `shot` event with `by` makes that player kick the ball.
+  The strike lands when the ball leaves the foot: the instant within 0.3 s of the event's `t` where the drawn ball (its track and the `corrections.ball` keys) speeds up the most, or `t` itself when the ball shows no clear jump.
+  The kicking leg is the one on the ball's side as the player comes onto it (the left when it lies to their left), or the event's `foot`.
+  From about 0.85 s before the strike the player turns to face the way the ball then travels and slides (at most 1.5 m) so the striking foot meets the ball; both ease back to the tracked facing and spot over the follow-through.
+  The leg: a wind-up 0.5 s before (thigh behind the hips, knee bent, the foot well below the hip), the strike through the ball at ankle height, a follow-through forward and up to below the hip, and back into the gait 0.55 s after.
 - Two players closer than 0.6 m are pushed apart to 0.6 m, so a duel never draws one body through the other.
 
 Their arms and legs come from the gait loops, not from the tracked skeleton: the stick style (`players: "stick"`) is the one that shows each person's measured pose.

@@ -75,6 +75,8 @@ export type SceneEvent = {
   /** The event log's words; defaults to the kind ("Pass"). */
   label?: string;
   tone?: Tone;
+  /** A pass's or shot's kicking foot, when the footage shows it; default: the foot on the ball's side. */
+  foot?: "left" | "right";
 };
 
 export type Callout = { from: number; to: number; track: number; text?: string; action?: string; tone?: Tone };
@@ -804,13 +806,17 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
   list(ctx, value["events"] ?? [], `${path}.events`, 100)?.forEach((event, index) => {
     const itemPath = `${path}.events[${index}]`;
     if (!isObject(event)) return void ctx.problems.push({ path: itemPath, message: "must be an object" });
-    only(ctx, event, itemPath, ["t", "kind", "by", "to", "label", "tone"], "an event");
+    only(ctx, event, itemPath, ["t", "kind", "by", "to", "label", "tone", "foot"], "an event");
     time(ctx, event["t"], `${itemPath}.t`, range);
     oneOf(ctx, event["kind"], `${itemPath}.kind`, EVENT_KINDS);
     if (event["by"] !== null) trackId(ctx, event["by"], `${itemPath}.by`);
     if (event["to"] !== undefined) trackId(ctx, event["to"], `${itemPath}.to`);
     text(ctx, event["label"], `${itemPath}.label`, false);
     tone(ctx, event["tone"], `${itemPath}.tone`);
+    if (event["foot"] !== undefined) {
+      oneOf(ctx, event["foot"], `${itemPath}.foot`, ["left", "right"] as const);
+      if (event["kind"] !== "pass" && event["kind"] !== "shot") ctx.problems.push({ path: `${itemPath}.foot`, message: "only a pass or a shot has a kicking foot" });
+    }
   });
 
   list(ctx, value["callouts"] ?? [], `${path}.callouts`, 100)?.forEach((callout, index) => {
