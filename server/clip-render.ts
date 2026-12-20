@@ -369,6 +369,21 @@ type ThreeSetup = { page: ScenePage; insets: Map<number, { frames: Buffer[]; rec
 /** The 3D pieces of a timeline. */
 const threePieces = (timeline: Timeline) => timeline.pieces.flatMap((piece) => (piece.kind === "3d" ? [piece] : []));
 
+/**
+ * The tracking slices of the timeline's 3D moments - exactly what the
+ * editor holds - for the 2D overlay to build pitch-plane shapes through the
+ * measured camera of the frame on screen (shared/clip-scene.ts).
+ */
+const momentTrackings = async (library: RenderLibrary, id: string, timeline: Timeline): Promise<ClipTracking[]> => {
+  const pieces = threePieces(timeline);
+  if (pieces.length === 0) return [];
+  const tracking = await readFile(library.trackingPath(id), "utf8").then(
+    (text) => JSON.parse(text) as ClipTracking,
+    () => null,
+  );
+  return tracking === null ? [] : pieces.map((piece) => sliceTracking(tracking, piece.from, piece.to));
+};
+
 /** Decodes a stretch of the clip, scaled to the inset's size, into memory (one RGBA buffer per frame at the clip's rate). */
 const decodeInset = async (ffmpeg: string, input: string, info: VideoInfo, from: number, to: number, rect: { w: number; h: number }): Promise<Buffer[]> => {
   const result = await runProcess(
@@ -519,6 +534,7 @@ export const renderEditedVideo = async (
     const { width, height, fps } = info;
     const timeline = buildTimeline(edit, scene);
     three = await setupThree(config, library, id, edit, scene, timeline, info);
+    const tracking = await momentTrackings(library, id, timeline);
     if (control.cancelled) throw new Error("cancelled");
     const totalFrames = Math.max(1, Math.round(timeline.duration * fps));
     const frameBytes = width * height * 4;
@@ -584,7 +600,7 @@ export const renderEditedVideo = async (
           current = frame;
           currentIndex += 1;
         }
-        const drawn = renderScene(edit, timeline, moment, { width, height });
+        const drawn = renderScene(edit, timeline, moment, { width, height }, { tracking });
         composeFrame(current, width, height, drawn, overlay(drawn, width, height), out);
       }
       if (moment.three !== undefined) {
@@ -723,7 +739,7 @@ export const createRenderer = (config: RendererConfig, library: RenderLibrary) =
     if (decoded.code !== 0 || decoded.stdout.byteLength < width * height * 4) {
       throw new Error(`ffmpeg could not read the frame: ${decoded.stderr.trim().slice(-300) || `exit ${decoded.code}`}`);
     }
-    const drawn = renderScene(found.edit, timeline, moment, { width, height });
+    const drawn = renderScene(found.edit, timeline, moment, { width, height }, { tracking: await momentTrackings(library, id, timeline) });
     const out = Buffer.allocUnsafe(width * height * 4);
     composeFrame(decoded.stdout, width, height, drawn, rasterise()(drawn, width, height), out);
     if (moment.three !== undefined) {

@@ -158,6 +158,7 @@ export const Stage = ({
         fullFrame: live.current.fullFrame,
         hitAreas: true,
         ghost: !live.current.playing && currentSelection?.kind === "item" ? new Set([currentSelection.id]) : undefined,
+        tracking: live.current.moments3d.trackings(),
       });
       if (scene.svg !== lastSvg && sceneRef.current !== null) {
         sceneRef.current.innerHTML = scene.svg;
@@ -579,7 +580,7 @@ export const Stage = ({
     preview.style = { ...preview.style, color: newStyle.color, dash: newStyle.dash, fade: 0, opacity: 0.85 };
     if (kind === "zone") preview.style.fill = newStyle.color;
     const draftDoc: ClipEdit = { ...doc, items: [preview] };
-    return renderScene(draftDoc, timeline, clock.moment(), size, { fullFrame }).svg;
+    return renderScene(draftDoc, timeline, clock.moment(), size, { fullFrame, tracking: moments3d.trackings() }).svg;
   })();
 
   const selectedPoints = selectedItem !== null ? pointsAt(selectedItem, now).map(toPx) : [];

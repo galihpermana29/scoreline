@@ -23,6 +23,8 @@ export class Moments3d {
   private edit: Pick<ClipEdit, "camera" | "pitch" | "pitches" | "items" | "time"> | null = null;
   private scene: Scene3d | null = null;
   private readonly slices = new Map<string, ClipTracking | null>();
+  private trackingList: (ClipTracking | null)[] | null = null;
+  private trackingListTime: ClipEdit["time"] | null = null;
   private readonly grass = new Map<string, GrassLook | null>();
   private readonly prepared = new Map<string, { key: string; items: ClipEdit["items"]; time: ClipEdit["time"]; prepared: Prepared }>();
   private look: ClipLook;
@@ -45,6 +47,7 @@ export class Moments3d {
   /** The tracking slice of a moment (null: never tracked). */
   setTracking(from: number, to: number, tracking: ClipTracking | null): void {
     this.slices.set(sliceKey(from, to), tracking);
+    this.trackingList = null;
     this.prepared.delete(sliceKey(from, to));
   }
 
@@ -54,6 +57,20 @@ export class Moments3d {
     if (JSON.stringify(this.grass.get(key) ?? null) === JSON.stringify(grass)) return;
     this.grass.set(key, grass);
     this.prepared.delete(key);
+  }
+
+  /**
+   * The loaded tracking slices of the clip edit's current 3D moments (the
+   * render holds the same ones): the 2D overlay builds pitch-plane shapes
+   * through their measured cameras (shared/clip-scene.ts).
+   */
+  trackings(): (ClipTracking | null)[] {
+    const time = this.edit?.time ?? [];
+    if (this.trackingList === null || this.trackingListTime !== time) {
+      this.trackingListTime = time;
+      this.trackingList = time.flatMap((effect) => (effect.kind === "3d" ? [this.slices.get(sliceKey(effect.from, effect.to)) ?? null] : []));
+    }
+    return this.trackingList;
   }
 
   hasTracking(from: number, to: number): boolean {

@@ -202,7 +202,9 @@ The points stay the truth: if the camera does not reproduce them (a hand edit, a
 A calibration without `camera` (every one set before this field existed) opens exactly as stored; the editor recovers the camera that sees those four points, and only stores new points once the person moves the pitch.
 Four points that no real camera could see (possible with hand-placed points) still draw as stored; the first move then starts from the centre-circle view.
 
-Pitch drawings keep their points in the picture, like every other drawing: the server maps them onto the ground with the calibration.
+Pitch drawings keep their points in the picture, like every other drawing: their shape is built on the ground through the camera of the frame on screen.
+That camera is, in order: a calibration set on that very frame (its `at` within 0.02 s); else the tracking's measured camera of the frame (within 0.25 s), wherever a 3D moment's tracking covers it (the moment plus a second each side - the stretch the editor and the render both hold); else the calibration in force then (see "Several calibrations").
+So on a frame the broadcast camera has panned to since the calibration, a rectangle still runs along that frame's own pitch lines, and the 3D lays the shape on the same players (`docs/clip-scene3d-format.md`, "The person's drawings in 3D").
 What changes on the ground:
 
 | `kind` | On the pitch |
@@ -228,7 +230,7 @@ A broadcast camera pans, zooms and cuts, so one mapping is only true near the fr
 ]
 ```
 
-- A drawing at source time `t` uses the calibration set at or before `t` that is latest; before the first one, the first one.
+- A drawing at source time `t` uses the calibration set at or before `t` that is latest; before the first one, the first one - unless the tracking measured that frame's camera (see above).
   A `pitch` without `at` counts as set at the clip's start.
 - Every entry of `pitches` needs `at`, and no two calibrations may share a moment (rounded to the millisecond).
 - At most 40 calibrations in all. `pitches` without `pitch` is rejected.

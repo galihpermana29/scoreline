@@ -5,12 +5,12 @@
  * picture is replaced by the 3D pitch, so each drawing is carried there in
  * pitch metres:
  *
- * - a drawing on the pitch plane goes through the clip edit's pitch
- *   calibration at its keyframe's time - the same mapping the 2D overlay
- *   lays it on the grass with, so it lands where the person saw it;
- * - a drawing on the screen plane goes through the tracking's measured
- *   camera of the frame at its keyframe's time (the picture the person drew
- *   on), falling back to the calibration;
+ * - every drawing, whatever its plane, goes through the camera of the
+ *   frame at its keyframe's time - the picture the person drew on: the
+ *   tracking's measured camera of that frame, a calibration set on that very
+ *   frame, or (nothing tracked there) the clip edit's calibration then
+ *   (shared/clip-ground.ts `groundMappingAt`, the same mapping the 2D
+ *   overlay lays it on the grass with, ticket scl-7rb.9);
  * - each keyframe is converted at its own time (clamped into the drawing's
  *   span), and the 3D glides between the converted keyframes, so a camera
  *   pan never makes a drawing slide across the grass.
@@ -29,8 +29,9 @@
  * Pure data and pure functions only: imported by the app and the server.
  */
 
-import { applyEase, attachedAt, calibrationAt, clamp, type ClipEdit, type Ease, type EditItem, type ItemKind, type Plane, type Point } from "./clip-edit.js";
-import { pitchMapping, project, type Mat3, type Vec2 } from "./clip-pitch.js";
+import { applyEase, attachedAt, clamp, type ClipEdit, type Ease, type EditItem, type ItemKind, type Plane, type Point } from "./clip-edit.js";
+import { groundMappingAt } from "./clip-ground.js";
+import { project, type Mat3, type Vec2 } from "./clip-pitch.js";
 import type { BeatMoment } from "./clip-scene3d.js";
 import type { ClipTracking } from "./clip-tracking.js";
 
@@ -77,44 +78,15 @@ export type SkippedDrawing = { id: string; kind: ItemKind; from: number; to: num
 const OFF_PITCH = 15;
 const PEN_POINTS = 120;
 const ELLIPSE_POINTS = 48;
-/** Seconds of the tracking's camera within which a frame stands for a time. */
-const FRAME_WINDOW = 0.25;
 const SPOTLIGHT_RADIUS = 0.035;
 
-/** A mapping picture -> pitch metres at a time for a plane, or null when nothing is calibrated then. */
-export type ToPitchAt = (t: number, plane: Plane) => Mat3 | null;
+/** A mapping picture -> pitch metres for the frame at a time, or null when nothing maps that frame. */
+export type ToPitchAt = (t: number) => Mat3 | null;
 
-/**
- * A homography is only defined up to scale, and the tracking's solver may
- * hand one back with a negative scale, which `project` would read as every
- * point lying behind the horizon. Flipped so the bottom-centre of the
- * picture (grass on any broadcast frame) lies in front.
- */
-const facingForward = (m: Mat3): Mat3 => (m[6] * 0.5 + m[7] * 0.9 + m[8] < 0 ? (m.map((value) => -value) as Mat3) : m);
-
-/** The tracking's measured picture -> pitch mapping of the frame nearest `t` (within a quarter second), or null. */
-export const trackingToPitchAt = (tracking: Pick<ClipTracking, "frames"> | null, t: number): Mat3 | null => {
-  if (tracking === null) return null;
-  let best: Mat3 | null = null;
-  let gap = FRAME_WINDOW;
-  for (const frame of tracking.frames) {
-    const distance = Math.abs(frame.t - t);
-    if (frame.toPitch !== null && distance <= gap) {
-      gap = distance;
-      best = frame.toPitch;
-    }
-  }
-  return best === null ? null : facingForward(best);
-};
-
-/** The standard mapping: pitch drawings through the edit's calibration, screen drawings through the tracking's camera first. */
+/** The standard mapping: the camera of the frame (shared/clip-ground.ts `groundMappingAt`), whatever the drawing's plane. */
 export const toPitchFor = (edit: Pick<ClipEdit, "pitch" | "pitches">, tracking: Pick<ClipTracking, "frames"> | null): ToPitchAt => {
-  const calibrated = (t: number): Mat3 | null => {
-    const calibration = calibrationAt(edit, t);
-    const toPitch = calibration === undefined ? null : (pitchMapping(calibration)?.toPitch ?? null);
-    return toPitch === null ? null : facingForward(toPitch);
-  };
-  return (t, plane) => (plane === "pitch" ? (calibrated(t) ?? trackingToPitchAt(tracking, t)) : (trackingToPitchAt(tracking, t) ?? calibrated(t)));
+  const trackings = [tracking];
+  return (t) => groundMappingAt(edit, trackings, t)?.toPitch ?? null;
 };
 
 /** Whether a drawing's span reaches into [from, to]; a zero-length drawing counts when its moment is inside. */
@@ -257,7 +229,7 @@ export const groundDrawings = (
     for (const key of [...item.keyframes].sort((a, b) => a.t - b.t)) {
       // The picture the person drew on: the frame at the keyframe, inside the drawing's own span.
       const at = clamp(key.t, item.from, item.to);
-      const toPitch = toPitchAt(at, item.plane);
+      const toPitch = toPitchAt(at);
       if (toPitch === null) {
         problem = `the picture at ${Math.round(at * 100) / 100} s is not calibrated on the pitch (no pitch calibration and no tracked camera there)`;
         break;

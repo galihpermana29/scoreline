@@ -16,7 +16,10 @@
  *
  * Drawings with plane "pitch" (ticket scl-lvy.8) keep their points where
  * they were clicked in the picture but build their shape on the grass,
- * through the document's pitch calibration (shared/clip-pitch.ts): a ring
+ * through the camera of the frame on screen (shared/clip-ground.ts
+ * `groundMappingAt`: a calibration set on that frame, else the tracking's
+ * measured camera, else the document's calibration then - so a panned frame
+ * builds its shapes on its own grass, as the 3D does, ticket scl-7rb.9): a ring
  * becomes a circle on the ground seen in perspective, a rectangle and an
  * ellipse are laid out along the pitch's own axes, an arrow's bend and head
  * lie flat. Straight strokes (lines, pen, zone edges) are already on the
@@ -28,8 +31,9 @@
  * text boxes are measured with that font's own advance widths below.
  */
 
-import { calibrationAt, cameraAt, clamp, FULL_FRAME, pointsAt, type CameraRect, type ClipEdit, type EditItem, type Point } from "./clip-edit.js";
-import { groundCircle, groundEllipse, groundScaleAt, pitchMapping, project, type PitchMapping } from "./clip-pitch.js";
+import { cameraAt, clamp, FULL_FRAME, pointsAt, type CameraRect, type ClipEdit, type EditItem, type Point } from "./clip-edit.js";
+import { groundMappingAt, type GroundTracking } from "./clip-ground.js";
+import { groundCircle, groundEllipse, groundScaleAt, project, type PitchMapping } from "./clip-pitch.js";
 import { outputAtSource, type Moment, type Timeline } from "./clip-timeline.js";
 
 export const CLIP_FONT_FAMILY = "Barlow";
@@ -76,6 +80,12 @@ export type SceneOptions = {
   hitAreas?: boolean;
   /** Item ids drawn faintly even outside their time (the editor's selected drawing). */
   ghost?: ReadonlySet<string>;
+  /**
+   * The tracking slices of the clip's 3D moments (the editor and the render
+   * hold exactly these): where one measured the camera of the frame on
+   * screen, pitch-plane shapes are built through it.
+   */
+  tracking?: readonly GroundTracking[];
 };
 
 const EPSILON = 1e-6;
@@ -551,9 +561,8 @@ const drawItem = (item: EditItem, points: Point[], ctx: Ctx): Drawn => {
  */
 export const renderScene = (edit: ClipEdit, timeline: Timeline, moment: Moment, size: Size, options: SceneOptions = {}): Scene => {
   const camera = options.fullFrame === true ? FULL_FRAME : cameraAt(edit, moment.source);
-  // Several calibrations (a panning or cutting camera): the one set at or before this moment.
-  const calibration = calibrationAt(edit, moment.source);
-  const ground = calibration === undefined ? null : pitchMapping(calibration);
+  // The camera of the frame on screen: its own calibration, the tracking's measured camera, else the calibration then.
+  const ground = groundMappingAt(edit, options.tracking ?? [], moment.source);
   const ctx: Ctx = { width: size.width, height: size.height, camera, u: size.height / 720, defs: [], hitAreas: options.hitAreas === true, ground };
   const groups: string[] = [];
   const lenses: Lens[] = [];
