@@ -490,7 +490,7 @@ export const writeBrief = (args: {
     "",
     `- Source seconds ${range.from} to ${range.to} (${round(range.to - range.from)} s). Every time you write lies inside this range.`,
     piece !== undefined
-      ? `- In the edited video it starts at ${round(piece.outFrom)} s and currently lasts ${round(piece.outTo - piece.outFrom)} s (fade ${beats.fade} s + fly ${beats.fly} s in, the play, fly + fade out).`
+      ? `- In the edited video it starts at ${round(piece.outFrom)} s and currently lasts ${round(piece.outTo - piece.outFrom)} s (fade ${beats.fade} s + move in ${round(beats.fly)} s, the play, move out ${round(beats.flyOut)} s + fade ${beats.fade} s).`
       : "- It is not inside the clip edit's trim: it does not show in the edited video.",
     ...(() => {
       const atStart = freezesAt(edit, range.from, SAME_INSTANT);

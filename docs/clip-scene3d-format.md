@@ -14,7 +14,7 @@ If this page and that file ever disagree, the file is right and this page needs 
 3. This document says what the moment means: names, events, callouts, rings, measurements, a headline metric, the camera path and the pacing.
 4. The editor's stage, the 3D viewer (`/clips/<id>/3d`) and the edited-video render draw the moment from those three with the same code (`src/scene3d/`), so they cannot disagree.
 
-A 3D moment without an entry here still plays: every tracked person as a stick figure, the ball with its trail, a default camera move and the transitions, with no callouts.
+A 3D moment without an entry here still plays: every tracked person as a stick figure, the ball with its trail, a still default analysis camera with the moves in and out, with no callouts.
 The person's drawings inside the moment are drawn on the 3D grass too, with or without an entry (see "The person's drawings in 3D" below).
 
 ## The HTTP API
@@ -78,12 +78,13 @@ Entries must not overlap each other.
 | `rings` | list | Rings on the grass around players (below). |
 | `measurements` | list | Distances, speeds and runs (below). |
 | `metrics` | list | The big headline number on the left (below). |
-| `camera` | list | The analysis camera path (below). |
+| `shots` | list | The camera as named shots: push-in, tactical-high, behind-goal and so on (below). Preferred. |
+| `camera` | list | The camera as raw keys (below); an entry has `shots` or `camera`, not both. |
 | `pacing` | list | Slow motion, freezes and replays inside the 3D play (below). |
 | `marks` | list | Arrows, lines, zones, circles and labels on the grass (below). |
 | `hideDrawings` | list of ids | Clip-edit drawings (their item `id`) not to draw inside this moment (below). |
 | `inset` | true or false | The original footage as a small picture-in-picture bottom left. Default true. |
-| `transition` | `{fade, fly}` | Seconds of the cross-fade (0.1 to 2, default 0.5) and of each camera flight (0.3 to 5, default 1.6). |
+| `transition` | `{fade, fly, out}` | `fade`: seconds of the cross-fade (0.1 to 2, default 0.5). `fly`: seconds of the moves from and back to the broadcast camera (0.3 to 5; default by the move, see Camera). `out`: how the camera returns to the broadcast camera (`fly`, `whip`, `zoom-blur`, `cut`, `dissolve`; default `whip` from behind a goal, else `fly`). |
 
 ### Identities
 
@@ -226,15 +227,56 @@ When several overlap, the last one in the list shows.
 
 ### Camera
 
+The camera works like a broadcast analysis: it holds still, moves in short decisive moves (a push-in decelerates hard, a pull-back eases in and out, 0.6 to 0.8 s), and reaches a far angle such as behind the goal with a whip instead of a slow flight.
+It never drifts on its own.
+
+#### Shots (preferred)
+
 ```json
-{ "t": 19, "target": [62, 38], "distance": 30, "height": 17, "angle": 40, "ease": "ease" }
+{ "t": 19, "shot": "push-in", "target": { "track": 12 } }
+{ "t": 20.4, "shot": "behind-goal", "target": { "track": 12 }, "goal": "right" }
+{ "t": 21.6, "shot": "pull-back", "transition": "fly", "duration": 0.7 }
 ```
 
-The analysis camera orbits `target` (pitch metres): `distance` metres away along the ground (5 to 150), `height` metres up (1 to 120), seen from `angle` degrees (0 = from the near touchline side, positive turning towards the right goal).
-Keys glide into each other with the `ease` of the earlier key (`linear`, `ease`, `ease-in`, `ease-out`, `hold`); before the first key and after the last the camera holds.
-Without keys the camera looks at the players' centre from 30 m away, 17 m up, 22 degrees round from the broadcast camera's side, turning 12 degrees more as the moment plays.
+| Field | Meaning |
+|---|---|
+| `t` | Source seconds inside the moment: when the move to this shot starts. Shots in time order, at least 0.05 s apart. A shot at the moment's `from` is the opening shot: the move in from the broadcast camera goes to it. |
+| `shot` | The framing, by name (table below). |
+| `target` | What the shot frames: a place (see Places). A tracked person without `at` is followed, so they stay in the middle of the picture; a pitch point or a person `at` a time holds still. Left out: the players' middle at `t`, held still. Not used by `broadcast-hold`. |
+| `goal` | `behind-goal` only: `"left"` or `"right"`, the goal the camera stands behind. Default: the goal nearer the target. |
+| `transition` | How the camera gets there: `fly` (moves in orbit space, keeping what it looks at in the middle), `whip` (spins there behind a sideways motion blur), `zoom-blur` (punches there behind a radial blur), `cut` (jumps), `dissolve` (cross-fades the two views). Default `whip` to or from `behind-goal`, else `fly`. |
+| `duration` | Output seconds of the move (0.2 to 5). Default: a fly 0.8 (0.7 to `pull-back` or `broadcast-hold`), a whip, zoom blur or dissolve 0.6, a cut none. |
 
-The flights in and out are always automatic: the 3D camera starts exactly where the broadcast camera was (its pose measured from the pitch calibration, so the 3D pitch lines lie on the real ones during the cross-fade), flies to the first analysis camera, and at the end flies back to the broadcast camera of the moment's last frame.
+| Shot | The camera |
+|---|---|
+| `broadcast-hold` | Exactly the broadcast camera at `t`: what the footage showed. As the opening shot it keeps the 3D lined up on the footage while the overlay comes in. |
+| `push-in` | Close and low on the target: 15 m away, 6 m up, 12 degrees round from the broadcast side, a 30 degree lens. |
+| `tactical-high` | High above the target looking steeply down at the shape of the teams: 16 m back, 36 m up, from the broadcast side. |
+| `behind-goal` | Behind the goal, 14 m past its line and 13 m up, looking at the target with a lens that shows about 32 m across there. Reached with a whip by default. |
+| `player-level` | At eye height beside the target: 9 m away, 1.7 m up, 25 degrees round from the broadcast side. |
+| `pull-back` | Wide again: 34 m away, 17 m up, 20 degrees round from the broadcast side. |
+
+A move's timing is in output time, from the first instant the play reaches `t`: a shot at the instant of a freeze moves during the freeze, which is how an analysis moves between beats while the picture stands still.
+A shot whose move would start before the previous move ends waits for it; one pushed past the end of the play that way is not taken.
+If the first shot is later than `from`, the moment opens on the broadcast camera and holds it until then.
+
+#### Raw keys (older entries)
+
+```json
+{ "t": 19, "target": [62, 38], "distance": 30, "height": 17, "angle": 40, "fov": 34, "ease": "ease" }
+```
+
+The analysis camera orbits `target` (pitch metres): `distance` metres away along the ground (5 to 150), `height` metres up (1 to 120), seen from `angle` degrees (0 = from the near touchline side, positive turning towards the right goal), with a vertical field of view of `fov` degrees (8 to 70, default 34).
+Keys glide into each other with the `ease` of the earlier key (`linear` or `ease`); before the first key and after the last the camera holds.
+Without shots or keys the camera looks at the players' centre at the moment's start from 30 m away, 17 m up, 22 degrees round from the broadcast camera's side, and holds still.
+
+#### The moves in and out
+
+The 3D camera always starts exactly where the broadcast camera was (its pose measured from the pitch calibration, so the 3D pitch lines lie on the real ones during the cross-fade).
+It moves to the opening shot (or the first raw key) and, at the end, back to the broadcast camera of the moment's last frame (`transition.out`).
+A measured broadcast camera that is not a camera a broadcast could have used (a lens wider than 75 degrees, or an optical centre more than 45 degrees off the picture's middle, which an older hand calibration can produce) is not used: the moment then starts and ends on its own camera instead of flattening every player into a streak.
+
+The stick figures always face the camera drawing them, so a figure seen from behind the goal is still a figure, not an edge-on line.
 
 ### Pacing
 
@@ -257,12 +299,13 @@ The speed caption on the timeline bar follows the pacing: "REAL TIME", "0.5× SP
 A 3D moment's output is a sequence of beats (`momentBeats` in `shared/clip-scene3d.ts`), the same in the editor and the render:
 
 1. Fade in: the footage holds on the moment's first frame and the 3D picture, lined up on it, fades in over `transition.fade`.
-2. Fly in: the camera flies from the broadcast view to the analysis camera over `transition.fly`; the overlay (header, timeline, event log, metric, inset) fades in.
+2. Move in: the camera moves from the broadcast view to the opening shot (see Camera); the overlay (header, timeline, event log, metric, inset) fades in.
 3. The play: the scene clock runs from `from` to `to` with the pacing's slow stretches and freezes, then any replays. The clip edit's own freezes inside the moment hold the play too; at an instant where both a clip-edit freeze and a `pacing` freeze sit, the clip edit's hold is used, not the sum (`momentFreezes`).
-4. Fly out: the camera flies back to the broadcast view of the last frame; the overlay fades out.
+4. Move out: the camera returns to the broadcast view of the last frame; the overlay fades out.
 5. Fade out: the 3D picture fades out over the footage held on the last frame, and the footage plays on.
 
-So a moment's length in the edited video is `2 x fade + 2 x fly + (to - from)` plus the extra time of its slow stretches, freezes and replays, at most 180 s.
+So a moment's length in the edited video is `2 x fade + move in + move out + (to - from)` plus the extra time of its slow stretches, freezes and replays, at most 180 s.
+Moves between shots take no extra time: they play over the play or a freeze.
 Its sound is silent.
 
 ## A full example
@@ -283,8 +326,12 @@ Its sound is silent.
       "rings": [{ "from": 19.4, "to": 21, "track": 12, "tone": "attack" }],
       "measurements": [{ "kind": "speed", "from": 20.4, "to": 21.6, "track": 12 }],
       "metrics": [{ "from": 19.4, "to": 22.4, "value": "8.5", "unit": "m", "label": "Space to receive" }],
-      "camera": [{ "t": 19, "target": [62, 38], "distance": 30, "height": 17, "angle": 40, "ease": "ease" }],
-      "pacing": [{ "kind": "slow", "from": 19.6, "to": 20.4, "rate": 0.5 }],
+      "shots": [
+        { "t": 19, "shot": "push-in", "target": { "point": [62, 38] } },
+        { "t": 20.4, "shot": "behind-goal", "target": { "track": 12 } },
+        { "t": 21.6, "shot": "pull-back", "target": { "track": 12 } }
+      ],
+      "pacing": [{ "kind": "slow", "from": 19.6, "to": 20.4, "rate": 0.5 }, { "kind": "freeze", "at": 20.4, "hold": 1.5 }],
       "marks": [{ "kind": "arrow", "from": 19.6, "to": 21.4, "points": [{ "track": 12, "at": 19.6 }, { "track": 12, "at": 21.4 }], "text": "Run" }]
     }
   ]

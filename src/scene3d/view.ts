@@ -194,19 +194,83 @@ export class Scene3dView {
    * null leaves the inset black for the server render to paste the frame in.
    */
   render(state: SceneState, inset: CanvasImageSource | null = null): void {
-    this.place(state.pose);
-    this.gl.render(this.scene, this.camera);
     const ctx = this.canvas.getContext("2d");
     if (ctx === null) return;
     ctx.save();
-    ctx.globalAlpha = 1;
-    ctx.drawImage(this.gl.domElement, 0, 0, this.width, this.height);
+    const effect = state.effect;
+    if (effect?.kind === "dissolve") {
+      // The view being left, kept aside, then the view arrived at with the old one fading off it.
+      this.world(ctx, state, effect.from);
+      const scratch = this.scratchCanvas();
+      scratch.getContext("2d")!.drawImage(this.canvas, 0, 0);
+      this.world(ctx, state, state.pose);
+      ctx.globalAlpha = 1 - effect.p;
+      ctx.drawImage(scratch, 0, 0);
+      ctx.globalAlpha = 1;
+    } else this.world(ctx, state, state.pose);
+    if (effect?.kind === "whip" || effect?.kind === "zoom-blur") this.blur(ctx, effect);
     const draw = new Overlay(ctx, this.width, this.height, state.pose);
-    draw.vignette();
-    draw.world(state);
     ctx.globalAlpha = state.hud;
     if (state.hud > 0.001) draw.hud(state, inset);
     ctx.restore();
+  }
+
+  private scratch: HTMLCanvasElement | null = null;
+
+  private scratchCanvas(): HTMLCanvasElement {
+    if (this.scratch === null) this.scratch = document.createElement("canvas");
+    if (this.scratch.width !== this.width || this.scratch.height !== this.height) {
+      this.scratch.width = this.width;
+      this.scratch.height = this.height;
+    }
+    return this.scratch;
+  }
+
+  /** The 3D picture and the world's 2D layer through one camera. */
+  private world(ctx: CanvasRenderingContext2D, state: SceneState, pose: CameraPose): void {
+    this.place(pose);
+    this.gl.render(this.scene, this.camera);
+    ctx.globalAlpha = 1;
+    ctx.drawImage(this.gl.domElement, 0, 0, this.width, this.height);
+    const draw = new Overlay(ctx, this.width, this.height, pose);
+    draw.vignette();
+    draw.world(state);
+  }
+
+  /**
+   * The whip's sideways motion blur or the zoom blur's radial one over the
+   * world picture (the overlay stays sharp): the picture averaged with
+   * copies of itself spread along the motion - at most a quarter of the
+   * width (a whip) or 30% larger (a zoom) at full strength. Two passes, the
+   * second spreading one step of the first, so 8 x 8 copies read as one
+   * smooth smear instead of a row of ghosts.
+   */
+  private blur(ctx: CanvasRenderingContext2D, effect: { kind: "whip"; strength: number; direction: 1 | -1 } | { kind: "zoom-blur"; strength: number }): void {
+    const span = effect.kind === "whip" ? effect.strength * 0.25 * this.width : effect.strength * 0.3;
+    const samples = 8;
+    this.blurPass(ctx, effect.kind, span, samples, effect.kind === "whip" ? effect.direction : 1);
+    this.blurPass(ctx, effect.kind, span / (samples - 1), samples, effect.kind === "whip" ? effect.direction : 1);
+  }
+
+  /** One blur pass: `samples` copies spread over `span` (pixels sideways for a whip, a scale step for a zoom), averaged. */
+  private blurPass(ctx: CanvasRenderingContext2D, kind: "whip" | "zoom-blur", span: number, samples: number, direction: 1 | -1): void {
+    const scratch = this.scratchCanvas();
+    const sctx = scratch.getContext("2d")!;
+    sctx.globalAlpha = 1;
+    sctx.drawImage(this.canvas, 0, 0);
+    for (let index = 0; index < samples; index += 1) {
+      const u = index / (samples - 1);
+      // A running average: the k-th copy weighs 1/k of what is drawn so far.
+      ctx.globalAlpha = 1 / (index + 1);
+      if (kind === "whip") ctx.drawImage(scratch, (u - 0.5) * span * direction, 0);
+      else {
+        const grow = 1 + u * span;
+        const w = this.width * grow;
+        const h = this.height * grow;
+        ctx.drawImage(scratch, (this.width - w) / 2, (this.height - h) / 2, w, h);
+      }
+    }
+    ctx.globalAlpha = 1;
   }
 }
 

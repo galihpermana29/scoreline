@@ -119,8 +119,41 @@ export type Mark = {
 
 export type Metric = { from: number; to: number; value: string; unit?: string; label: string; tone?: Tone };
 
-/** An analysis camera: orbiting `target` (pitch metres) at `distance` metres, `height` metres up, from `angle` degrees (0 = from the near touchline). */
-export type CameraKey = { t: number; target: Vec2; distance: number; height: number; angle: number; ease: Ease };
+/**
+ * An analysis camera: orbiting `target` (pitch metres) at `distance` metres, `height` metres up, from `angle`
+ * degrees (0 = from the near touchline), with a vertical field of view of `fov` degrees (34 when left out).
+ */
+export type CameraKey = { t: number; target: Vec2; distance: number; height: number; angle: number; fov?: number; ease: Ease };
+
+/**
+ * The named shots (ticket scl-7rb.1): what the director picks instead of
+ * raw camera numbers. The server turns a name plus a target into the
+ * camera (shared/clip-scene3d-state.ts `shotCamera`).
+ */
+export const SHOT_NAMES = ["broadcast-hold", "push-in", "tactical-high", "behind-goal", "player-level", "pull-back"] as const;
+export type ShotName = (typeof SHOT_NAMES)[number];
+
+/**
+ * How the camera gets to a shot: `fly` moves there in orbit space, `whip`
+ * spins there behind a sideways motion blur, `zoom-blur` punches there
+ * behind a radial blur, `cut` jumps, `dissolve` cross-fades the two views.
+ */
+export const SHOT_TRANSITIONS = ["fly", "whip", "zoom-blur", "cut", "dissolve"] as const;
+export type ShotTransition = (typeof SHOT_TRANSITIONS)[number];
+
+export const GOALS = ["left", "right"] as const;
+
+/**
+ * One shot of a 3D moment's camera: from scene time `t` (source seconds)
+ * the camera moves to `shot` framing `target` (a tracked person where they
+ * are at `t`, or a pitch point; the players' middle when left out), then
+ * holds still until the next shot. A shot at the moment's start is where
+ * the opening move goes from the broadcast camera. `goal`: which goal a
+ * `behind-goal` shot stands behind (the one nearer the target when left
+ * out). `duration`: seconds of the move (output time; a move into a
+ * freeze plays during the freeze).
+ */
+export type CameraShot = { t: number; shot: ShotName; target?: Ref; goal?: (typeof GOALS)[number]; transition?: ShotTransition; duration?: number };
 
 export const SCENE_SLOW_RATES = [0.5, 0.25] as const;
 export const REPLAY_RATES = [1, 0.5, 0.25] as const;
@@ -157,6 +190,8 @@ export type MomentScene = {
   measurements?: Measurement[];
   metrics?: Metric[];
   camera?: CameraKey[];
+  /** Named shots; an entry has `shots` or raw `camera` keys, not both. */
+  shots?: CameraShot[];
   pacing?: Pace[];
   /** Shapes on the grass: arrows, lines, zones, circles, labels. */
   marks?: Mark[];
@@ -164,8 +199,13 @@ export type MomentScene = {
   hideDrawings?: string[];
   /** The original footage as a small inset; default true. */
   inset?: boolean;
-  /** Seconds of the cross-fade and of each camera flight; defaults 0.5 and 1.6. */
-  transition?: { fade?: number; fly?: number };
+  /**
+   * Seconds of the cross-fade (default 0.5) and of the camera's moves from
+   * and back to the broadcast camera (default: by the move, 0.6-0.8); `out`:
+   * how the camera returns to the broadcast camera (default `whip` from
+   * behind a goal, else `fly`).
+   */
+  transition?: { fade?: number; fly?: number; out?: ShotTransition };
 };
 
 export type Scene3d = { version: typeof SCENE3D_VERSION; clipId: string; moments: MomentScene[] };
@@ -173,7 +213,12 @@ export type Scene3d = { version: typeof SCENE3D_VERSION; clipId: string; moments
 export const emptyScene3d = (clipId: string): Scene3d => ({ version: SCENE3D_VERSION, clipId, moments: [] });
 
 export const DEFAULT_FADE = 0.5;
-export const DEFAULT_FLY = 1.6;
+/** Seconds of a camera move with no duration of its own: short and decisive, like a broadcast analysis. */
+export const DEFAULT_FLY = 0.8;
+/** Seconds of a whip, a zoom blur or a dissolve. */
+export const DEFAULT_EFFECT = 0.6;
+/** Seconds the opening beat lasts when the first shot holds the broadcast camera (nothing moves; the overlay fades in). */
+const HOLD_IN = 0.4;
 const MAX_MOMENT_OUTPUT = 180;
 
 /**
@@ -202,7 +247,7 @@ export type Beat =
   | { kind: "hold"; at: number; outFrom: number; outTo: number; label: string }
   | { kind: "fly-out" | "fade-out"; at: number; outFrom: number; outTo: number; label: string };
 
-export type Beats = { from: number; to: number; beats: Beat[]; duration: number; fade: number; fly: number };
+export type Beats = { from: number; to: number; beats: Beat[]; duration: number; fade: number; /** Seconds of the move in. */ fly: number; /** Seconds of the move out. */ flyOut: number };
 
 /** Where a 3D moment is at one of its own output times. */
 export type BeatMoment = {
@@ -217,7 +262,7 @@ export type BeatMoment = {
   alpha: number;
   /** Opacity of the 2D overlay (headline, timeline, event log, header, inset). */
   hud: number;
-  /** "in" = broadcast -> analysis camera (eased p), "out" = analysis -> broadcast, "analysis" = on the analysis path. */
+  /** "in" = broadcast -> the opening shot (p: 0..1 through the move, not eased), "out" = back to the broadcast camera, "analysis" = the moment's own camera. */
   flight: { phase: "broadcast-in" | "in" | "analysis" | "out" | "broadcast-out"; p: number };
   /** The speed caption: "REAL TIME", "0.5× SPEED", "FREEZE", "REPLAY" or the pace's own label. */
   speed: string;
@@ -286,7 +331,8 @@ export const momentBeats = (range: { from: number; to: number }, entry?: MomentS
   const from = range.from;
   const to = Math.max(from, range.to);
   const fade = clamp(entry?.transition?.fade ?? DEFAULT_FADE, 0.1, 2);
-  const fly = clamp(entry?.transition?.fly ?? DEFAULT_FLY, 0.3, 5);
+  const fly = moveInSeconds(range, entry);
+  const flyOut = moveOutSeconds(entry);
   const pacing = entry?.pacing ?? [];
   const slows = pacing
     .flatMap((pace) => (pace.kind === "slow" ? [{ from: Math.max(from, pace.from), to: Math.min(to, pace.to), rate: pace.rate, label: pace.label }] : []))
@@ -339,10 +385,78 @@ export const momentBeats = (range: { from: number; to: number }, entry?: MomentS
     });
   }
   // The flight out starts where the story ended: the moment's last frame.
-  push({ kind: "fly-out", at: to, outFrom: out, outTo: out + fly, label: "FREEZE" });
+  push({ kind: "fly-out", at: to, outFrom: out, outTo: out + flyOut, label: "FREEZE" });
   push({ kind: "fade-out", at: to, outFrom: out, outTo: out + fade, label: "FREEZE" });
-  return { from, to, beats, duration: out, fade, fly };
+  return { from, to, beats, duration: out, fade, fly, flyOut };
 };
+
+// ---------- camera moves: which transition, how long, which ease ----------
+
+/** The opening shot of an entry: its shot at the moment's start, if any. */
+export const openingShot = (range: { from: number }, entry: MomentScene | undefined): CameraShot | undefined => {
+  const first = [...(entry?.shots ?? [])].sort((a, b) => a.t - b.t)[0];
+  return first !== undefined && first.t <= range.from + 0.05 ? first : undefined;
+};
+
+/** The shot the camera is in when the moment ends (the broadcast camera's when there are no shots). */
+const closingShot = (entry: MomentScene | undefined): CameraShot | undefined => [...(entry?.shots ?? [])].sort((a, b) => a.t - b.t).at(-1);
+
+/** How a move between two shots goes when the entry does not say: a whip to or from behind a goal (a far angle), else a fly. */
+export const moveKind = (from: ShotName | null, to: ShotName | null, explicit?: ShotTransition): ShotTransition =>
+  explicit ?? (from === "behind-goal" || to === "behind-goal" ? "whip" : "fly");
+
+/** Seconds a move takes when it does not say: a cut none, a whip, zoom blur or dissolve 0.6, a fly 0.8 (0.7 pulling back). */
+export const moveSeconds = (kind: ShotTransition, to: ShotName | null, explicit?: number): number => {
+  if (kind === "cut") return 0;
+  if (explicit !== undefined) return clamp(explicit, 0.2, 5);
+  if (kind !== "fly") return DEFAULT_EFFECT;
+  return to === "pull-back" || to === "broadcast-hold" ? 0.7 : DEFAULT_FLY;
+};
+
+/** The move in from the broadcast camera to the opening shot: its kind and seconds. */
+export const moveIn = (range: { from: number }, entry: MomentScene | undefined): { kind: ShotTransition; seconds: number; to: ShotName | null } => {
+  const shots = entry?.shots ?? [];
+  const opening = openingShot(range, entry);
+  if (shots.length > 0 && (opening === undefined || opening.shot === "broadcast-hold")) {
+    // Nothing moves: a short beat at the broadcast camera while the overlay comes in.
+    return { kind: "fly", seconds: clamp(opening?.duration ?? HOLD_IN, 0.2, 5), to: "broadcast-hold" };
+  }
+  const to = opening?.shot ?? null;
+  const kind = moveKind("broadcast-hold", to, opening?.transition);
+  const explicit = opening?.duration ?? entry?.transition?.fly;
+  return { kind, seconds: moveSeconds(kind, to, explicit), to };
+};
+
+/** The move out, back to the broadcast camera: its kind and seconds. */
+export const moveOut = (entry: MomentScene | undefined): { kind: ShotTransition; seconds: number; from: ShotName | null } => {
+  const from = closingShot(entry)?.shot ?? null;
+  const kind = moveKind(from, "broadcast-hold", entry?.transition?.out);
+  return { kind, seconds: moveSeconds(kind, "broadcast-hold", entry?.transition?.fly), from };
+};
+
+const moveInSeconds = (range: { from: number }, entry: MomentScene | undefined): number => moveIn(range, entry).seconds;
+const moveOutSeconds = (entry: MomentScene | undefined): number => moveOut(entry).seconds;
+
+/** The cubic Bézier easing curve through (0,0), (x1,y1), (x2,y2), (1,1) at x = p (CSS's cubic-bezier). */
+const cubicBezier = (x1: number, y1: number, x2: number, y2: number, p: number): number => {
+  const x = clamp(p, 0, 1);
+  const along = (a: number, b: number, u: number) => 3 * a * u * (1 - u) ** 2 + 3 * b * u * u * (1 - u) + u * u * u;
+  // Solve x(u) = x by bisection: monotone for x1, x2 in [0, 1], and exact enough in 30 steps.
+  let lo = 0;
+  let hi = 1;
+  for (let step = 0; step < 30; step += 1) {
+    const mid = (lo + hi) / 2;
+    if (along(x1, x2, mid) < x) lo = mid;
+    else hi = mid;
+  }
+  return along(y1, y2, (lo + hi) / 2);
+};
+
+/** A strong ease-out: off the mark quickly (but not with a jolt), settling softly - a push-in. */
+export const easeOutStrong = (p: number): number => cubicBezier(0.2, 0, 0, 1, p);
+
+/** How a fly into `to` is eased: a push in closer decelerates hard, everything else eases in and out. */
+export const flyEase = (to: ShotName | null, p: number): number => (to === "push-in" || to === "player-level" ? easeOutStrong(p) : applyEase("ease", p));
 
 const smooth = (p: number): number => applyEase("ease", p);
 
@@ -363,7 +477,7 @@ export const beatAt = (beats: Beats, local: number): BeatMoment => {
     case "fade-in":
       return { ...base, scene: beat.at, alpha: progress, hud: 0, flight: { phase: "broadcast-in", p: 0 }, frozen: true, rate: 0 };
     case "fly-in":
-      return { ...base, scene: beat.at, alpha: 1, hud: smooth(clamp(progress * 1.6 - 0.3, 0, 1)), flight: { phase: "in", p: smooth(progress) }, frozen: true, rate: 0 };
+      return { ...base, scene: beat.at, alpha: 1, hud: smooth(clamp(progress * 1.6 - 0.3, 0, 1)), flight: { phase: "in", p: progress }, frozen: true, rate: 0 };
     case "play":
       return {
         ...base,
@@ -377,7 +491,7 @@ export const beatAt = (beats: Beats, local: number): BeatMoment => {
     case "hold":
       return { ...base, scene: beat.at, alpha: 1, hud: 1, flight: { phase: "analysis", p: 0 }, frozen: true, rate: 0 };
     case "fly-out":
-      return { ...base, scene: beat.at, alpha: 1, hud: 1 - smooth(clamp(progress * 1.6, 0, 1)), flight: { phase: "out", p: smooth(progress) }, frozen: true, rate: 0 };
+      return { ...base, scene: beat.at, alpha: 1, hud: 1 - smooth(clamp(progress * 1.6, 0, 1)), flight: { phase: "out", p: progress }, frozen: true, rate: 0 };
     case "fade-out":
       return { ...base, scene: beat.at, alpha: 1 - progress, hud: 0, flight: { phase: "broadcast-out", p: 1 }, frozen: true, rate: 0 };
   }
@@ -396,6 +510,7 @@ export const localAtScene = (beats: Beats, source: number): number => {
 
 /** The analysis camera at a scene time: keys held before the first and after the last, glided in between. */
 export const cameraKeyAt = (keys: readonly CameraKey[], t: number): Omit<CameraKey, "t" | "ease"> | null => {
+  // An old key without a field of view has the analysis camera's 34°.
   const sorted = [...keys].sort((a, b) => a.t - b.t);
   const first = sorted[0];
   if (first === undefined) return null;
@@ -411,6 +526,7 @@ export const cameraKeyAt = (keys: readonly CameraKey[], t: number): Omit<CameraK
         distance: a.distance + (b.distance - a.distance) * p,
         height: a.height + (b.height - a.height) * p,
         angle: a.angle + (b.angle - a.angle) * p,
+        fov: (a.fov ?? 34) + ((b.fov ?? 34) - (a.fov ?? 34)) * p,
       };
     }
   }
@@ -535,7 +651,7 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
     ctx,
     value,
     path,
-    ["from", "to", "title", "header", "teams", "identities", "corrections", "events", "callouts", "rings", "measurements", "metrics", "camera", "pacing", "marks", "hideDrawings", "inset", "transition"],
+    ["from", "to", "title", "header", "teams", "identities", "corrections", "events", "callouts", "rings", "measurements", "metrics", "camera", "shots", "pacing", "marks", "hideDrawings", "inset", "transition"],
     "a 3D moment",
   );
   const from = time(ctx, value["from"], `${path}.from`);
@@ -686,7 +802,7 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
   list(ctx, value["camera"] ?? [], `${path}.camera`, 50)?.forEach((key, index) => {
     const itemPath = `${path}.camera[${index}]`;
     if (!isObject(key)) return void ctx.problems.push({ path: itemPath, message: "must be an object" });
-    only(ctx, key, itemPath, ["t", "target", "distance", "height", "angle", "ease"], "a camera key");
+    only(ctx, key, itemPath, ["t", "target", "distance", "height", "angle", "fov", "ease"], "a camera key");
     const t = time(ctx, key["t"], `${itemPath}.t`, range);
     if (t !== null) {
       if (t <= lastCameraT) ctx.problems.push({ path: `${itemPath}.t`, message: "camera keys must be in increasing time order" });
@@ -696,7 +812,34 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
     num(ctx, key["distance"], `${itemPath}.distance`, 5, 150);
     num(ctx, key["height"], `${itemPath}.height`, 1, 120);
     num(ctx, key["angle"], `${itemPath}.angle`, -720, 720);
+    if (key["fov"] !== undefined) num(ctx, key["fov"], `${itemPath}.fov`, 8, 70);
     oneOf(ctx, key["ease"], `${itemPath}.ease`, EASES);
+  });
+
+  if (value["shots"] !== undefined && value["camera"] !== undefined && Array.isArray(value["camera"]) && value["camera"].length > 0) {
+    ctx.problems.push({ path: `${path}.shots`, message: 'cannot be used together with "camera" keys; use one or the other' });
+  }
+  let lastShotT = -Infinity;
+  list(ctx, value["shots"] ?? [], `${path}.shots`, 30)?.forEach((shot, index) => {
+    const itemPath = `${path}.shots[${index}]`;
+    if (!isObject(shot)) return void ctx.problems.push({ path: itemPath, message: "must be an object" });
+    only(ctx, shot, itemPath, ["t", "shot", "target", "goal", "transition", "duration"], "a shot");
+    const t = time(ctx, shot["t"], `${itemPath}.t`, range);
+    if (t !== null) {
+      if (t <= lastShotT + 0.05) ctx.problems.push({ path: `${itemPath}.t`, message: "shots must be in increasing time order, at least 0.05s apart" });
+      lastShotT = t;
+    }
+    const name = oneOf(ctx, shot["shot"], `${itemPath}.shot`, SHOT_NAMES);
+    if (shot["target"] !== undefined) {
+      if (name === "broadcast-hold") ctx.problems.push({ path: `${itemPath}.target`, message: "is not used by a broadcast-hold shot (it shows what the broadcast camera showed)" });
+      else ref(ctx, shot["target"], `${itemPath}.target`, range);
+    }
+    if (shot["goal"] !== undefined) {
+      if (name !== "behind-goal") ctx.problems.push({ path: `${itemPath}.goal`, message: "is only for a behind-goal shot" });
+      else oneOf(ctx, shot["goal"], `${itemPath}.goal`, GOALS);
+    }
+    if (shot["transition"] !== undefined) oneOf(ctx, shot["transition"], `${itemPath}.transition`, SHOT_TRANSITIONS);
+    if (shot["duration"] !== undefined) num(ctx, shot["duration"], `${itemPath}.duration`, 0.2, 5);
   });
 
   const slows: { from: number; to: number; index: number }[] = [];
@@ -757,9 +900,10 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
 
   const transition = value["transition"];
   if (transition !== undefined) {
-    if (!isObject(transition)) ctx.problems.push({ path: `${path}.transition`, message: "must be an object {fade, fly}" });
+    if (!isObject(transition)) ctx.problems.push({ path: `${path}.transition`, message: "must be an object {fade, fly, out}" });
     else {
-      only(ctx, transition, `${path}.transition`, ["fade", "fly"], "a transition");
+      only(ctx, transition, `${path}.transition`, ["fade", "fly", "out"], "a transition");
+      if (transition["out"] !== undefined) oneOf(ctx, transition["out"], `${path}.transition.out`, SHOT_TRANSITIONS);
       if (transition["fade"] !== undefined) num(ctx, transition["fade"], `${path}.transition.fade`, 0.1, 2);
       if (transition["fly"] !== undefined) num(ctx, transition["fly"], `${path}.transition.fly`, 0.3, 5);
     }

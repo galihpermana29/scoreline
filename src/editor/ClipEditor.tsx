@@ -221,8 +221,20 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
     const camera = [...doc.camera.filter((other) => Math.abs(other.t - at) >= 0.02), key].sort((a, b) => a.t - b.t);
     change({ ...doc, camera }, { selection: { kind: "camera", index: camera.indexOf(key) } });
   };
+  /**
+   * A freeze at the playhead. Within a frame of a 3D moment's edge it sits
+   * exactly on that edge: at its start the footage holds and the 3D fades
+   * in on that instant, at its end the footage holds after the 3D. A hair
+   * inside instead would hold the 3D play (shared/clip-scene3d.ts
+   * `footageFreezesIn`), which is never what a press next to the edge means.
+   */
   const addFreeze = () => {
-    const time = [...doc.time, { kind: "freeze" as const, at, hold: 2 }];
+    const frame = clock.frame;
+    const edge = doc.time
+      .flatMap((effect) => (effect.kind === "3d" ? [effect.from, effect.to] : []))
+      .filter((t) => Math.abs(t - at) <= frame + 1e-6)
+      .sort((a, b) => Math.abs(a - at) - Math.abs(b - at))[0];
+    const time = [...doc.time, { kind: "freeze" as const, at: edge ?? at, hold: 2 }];
     change({ ...doc, time }, { selection: { kind: "time", index: time.length - 1 } });
   };
   const addSlow = () => {

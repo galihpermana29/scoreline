@@ -424,11 +424,20 @@ export const Timeline = ({ doc, duration, now, output, outside, playing, timelin
           change({ ...doc, time: doc.time.map((effect, index) => (index === current.index ? { ...base, hold } : effect)) }, { coalesce: current.key });
           return;
         }
-        // The block lands where the pointer puts its start, on the axis without this freeze; it snaps to the playhead.
+        // The block lands where the pointer puts its start, on the axis without this freeze; it snaps to the playhead
+        // and to a 3D moment's edges, so a freeze meant to hold into or out of a 3D moment sits exactly on its edge.
         const without = buildAxis(current.base.time, duration, current.index);
         const startA = a - current.grab;
-        const playhead = without.first(now);
-        const at = Math.abs(startA - playhead) * ppa <= SNAP_PX ? now : without.source(startA);
+        const targets = [now, ...current.base.time.flatMap((effect) => (effect.kind === "3d" ? [effect.from, effect.to] : []))];
+        let at = without.source(startA);
+        let distance = SNAP_PX / ppa;
+        for (const target of targets) {
+          const gap = Math.abs(startA - without.first(target));
+          if (gap <= distance) {
+            at = target;
+            distance = gap;
+          }
+        }
         change(moveFreeze(current.base, current.index, at, duration), { coalesce: current.key });
         return;
       }
@@ -444,7 +453,15 @@ export const Timeline = ({ doc, duration, now, output, outside, playing, timelin
         else if (current.edge === "to") next = { ...base, to: round3(Math.min(duration, Math.max(base.from + (base.kind === "3d" ? 1 : 0.1), t))) };
         else {
           const span = base.to - base.from;
-          const from = Math.max(0, Math.min(duration - span, base.from + delta));
+          let from = Math.max(0, Math.min(duration - span, base.from + delta));
+          if (base.kind === "3d") {
+            // A 3D moment dragged onto a freeze starts exactly on it ("freeze into 3D").
+            const near = doc.time
+              .flatMap((effect) => (effect.kind === "freeze" ? [effect.at] : []))
+              .filter((freeze) => Math.abs(axis.first(freeze) - axis.first(from)) * ppa <= SNAP_PX && freeze + span <= duration)
+              .sort((x, y) => Math.abs(x - from) - Math.abs(y - from))[0];
+            if (near !== undefined) from = near;
+          }
           next = { ...base, from: round3(from), to: round3(from + span) };
         }
         change({ ...doc, time: doc.time.map((effect, index) => (index === current.index ? next : effect)) }, { coalesce: current.key });

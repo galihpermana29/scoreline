@@ -10,25 +10,65 @@
  *
  * Stick figures: each person's 17 keypoints, measured in the picture, are
  * lifted onto a vertical plane standing at their pitch position and facing
- * the broadcast camera, scaled so the person is about 1.8 m tall with the
- * feet on the ground. Keypoints are averaged over a few frames against
+ * the current camera (at the broadcast camera exactly the footage's
+ * picture; from behind a goal still a readable figure, not an edge-on
+ * streak), scaled so the person is about 1.8 m tall with the feet on the
+ * ground.
+ *
+ * The camera (ticket scl-7rb.1) is a plan in the moment's OUTPUT time: the
+ * broadcast camera through the fade in, a short decisive move to the
+ * opening shot, still shots with moves between them (fly, whip, zoom blur,
+ * cut, dissolve), a move back and the broadcast camera through the fade
+ * out. A move timed at a freeze plays during the freeze. Keypoints are averaged over a few frames against
  * detector jitter; a missing or unsure joint falls back to a standing pose.
  */
 
 import { calibrationAt, cameraAt, freezesAt, type ClipEdit } from "./clip-edit.js";
 import { pitchMapping, type Mat3, type Vec2 } from "./clip-pitch.js";
 import {
-  blendPose,
+  angleDelta,
   groundRight,
+  lookAt,
   orbitAngleOf,
+  orbitBlend,
+  orbitOfPose,
   pitchToWorld,
+  plausibleBroadcast,
   poseFromHomography,
   poseFromOrbit,
   type CameraPose,
+  type Quat,
   type Vec3,
 } from "./clip-camera3d.js";
 import { arrowPath, groundDrawingOpacity, groundDrawings, groundPointsAt, toPitchFor, type DrawingTimes, type GroundDrawing, type GroundShape } from "./clip-drawings3d.js";
-import { cameraKeyAt, footageFreezesIn, momentFreezes, SAME_INSTANT, type BeatMoment, type CameraKey, type Mark, type MomentScene, type Ref, type RingTone, type SceneEvent, type Tone } from "./clip-scene3d.js";
+import {
+  cameraKeyAt,
+  easeOutStrong,
+  flyEase,
+  footageFreezesIn,
+  localAtScene,
+  momentBeats,
+  momentFreezes,
+  moveIn,
+  moveKind,
+  moveOut,
+  moveSeconds,
+  openingShot,
+  SAME_INSTANT,
+  type BeatMoment,
+  type Beats,
+  type CameraKey,
+  type CameraShot,
+  type Mark,
+  type MomentScene,
+  type Ref,
+  type RingTone,
+  type SceneEvent,
+  type ShotName,
+  type ShotTransition,
+  type Tone,
+} from "./clip-scene3d.js";
+import { applyEase } from "./clip-edit.js";
 import type { ClipTracking, Track, TrackRole, TrackSample } from "./clip-tracking.js";
 
 // ---------- the house style (the reference video's colours) ----------
@@ -86,8 +126,14 @@ export type Prepared = {
   analysisFps: number;
   broadcastIn: CameraPose | null;
   broadcastOut: CameraPose | null;
+  /** Raw analysis camera keys (an older entry, or the default still camera); empty when the entry has shots. */
   cameraKeys: CameraKey[];
-  right: Vec3;
+  /** The moment's pacing, for timing camera moves in output time. */
+  beats: Beats;
+  /** The camera's moves between shots, in output time (empty with raw keys). */
+  moves: CameraMove[];
+  /** The opening camera: where the move in goes (raw keys: the analysis camera). */
+  opening: ShotCamera;
   events: SceneEvent[];
   header: string[];
   ballKeys: { t: number; at: Vec2 }[];
@@ -137,8 +183,27 @@ export type DrawnMark = {
   labelAt: Vec3 | null;
 };
 
+/**
+ * A 2D effect over the 3D picture while the camera changes shot: `whip` a
+ * sideways motion blur (`direction` +1 right, -1 left), `zoom-blur` a
+ * radial one, both `strength` 0..1; `dissolve` the picture from `from`
+ * cross-fading into the state's own pose by `p`.
+ */
+export type CameraEffect =
+  | { kind: "whip"; strength: number; direction: 1 | -1 }
+  | { kind: "zoom-blur"; strength: number }
+  | { kind: "dissolve"; from: CameraPose; p: number };
+
+/** A shot's camera over the scene's clock: still, or following the tracked person it frames. */
+export type ShotCamera = { name: ShotName | null; at: (scene: number) => CameraPose };
+
+/** One camera move of the plan: output seconds [start, end] from one shot's camera to another's. */
+export type CameraMove = { start: number; end: number; from: ShotCamera; to: ShotCamera; kind: ShotTransition };
+
 export type SceneState = {
   pose: CameraPose;
+  /** The transition effect at this instant, if any. */
+  effect: CameraEffect | null;
   alpha: number;
   hud: number;
   scene: number;
@@ -162,26 +227,33 @@ const DEFAULT_DISTANCE = 30;
 const DEFAULT_HEIGHT = 17;
 const DEFAULT_TURN = 22;
 
-/** The broadcast camera at a source time: the tracking's homography nearest it, else the clip edit's calibration. */
-const broadcastAt = (input: MomentInput, t: number): CameraPose | null => {
-  let toImage: Mat3 | null = null;
+/**
+ * The broadcast camera at a source time: from the tracking's homography
+ * nearest it (within 0.25 s), else from the clip edit's calibration. Only
+ * a plausible camera counts (`plausibleBroadcast`): a homography that is
+ * not a real camera - an older hand calibration, a frame carried across a
+ * cut - recovers to an absurd lens that flattens every standing player
+ * into a streak, so it is skipped for the next candidate. Null when no
+ * candidate is a real camera: the moment then starts on its own camera.
+ */
+export const broadcastAt = (input: MomentInput, t: number): CameraPose | null => {
+  const candidates: Mat3[] = [];
   const tracking = input.tracking;
   if (tracking !== null) {
-    let best = Infinity;
-    for (const frame of tracking.frames) {
-      const gap = Math.abs(frame.t - t);
-      if (frame.toImage !== null && gap < best && gap <= 0.25) {
-        best = gap;
-        toImage = frame.toImage;
-      }
-    }
+    const near = tracking.frames
+      .filter((frame) => frame.toImage !== null && Math.abs(frame.t - t) <= 0.25)
+      .sort((a, b) => Math.abs(a.t - t) - Math.abs(b.t - t));
+    for (const frame of near) candidates.push(frame.toImage!);
   }
-  if (toImage === null) {
-    const calibration = calibrationAt(input.edit, t);
-    toImage = calibration === undefined ? null : (pitchMapping(calibration)?.toImage ?? null);
+  const calibration = calibrationAt(input.edit, t);
+  const mapping = calibration === undefined ? null : pitchMapping(calibration);
+  if (mapping !== null) candidates.push(mapping.toImage);
+  const view = cameraAt(input.edit, t);
+  for (const toImage of candidates) {
+    const pose = poseFromHomography(toImage, input.aspect, view);
+    if (pose !== null && plausibleBroadcast(pose)) return pose;
   }
-  if (toImage === null) return null;
-  return poseFromHomography(toImage, input.aspect, cameraAt(input.edit, t));
+  return null;
 };
 
 const colourOf = (role: TrackRole, entry: MomentScene | undefined): string => {
@@ -242,7 +314,6 @@ export const prepareMoment = (input: MomentInput): Prepared => {
 
   const broadcastIn = broadcastAt(input, range.from);
   const broadcastOut = broadcastAt(input, range.to);
-  const right = groundRight(broadcastIn ?? broadcastOut ?? poseFromOrbit({ target: [52.5, 34], distance: 40, height: 20, angle: 0 }));
 
   const ballByFrame = new Map<number, Vec2>();
   for (const sample of tracking?.ball.samples ?? []) if (sample.pitch !== null && sample.f >= first && sample.f <= last) ballByFrame.set(sample.f, sample.pitch);
@@ -257,7 +328,9 @@ export const prepareMoment = (input: MomentInput): Prepared => {
     broadcastIn,
     broadcastOut,
     cameraKeys: [],
-    right,
+    beats: momentBeats(range, entry, footageFreezesIn(input.edit.time, range)),
+    moves: [],
+    opening: { name: null, at: () => broadcastIn ?? poseFromOrbit({ target: [52.5, 34], distance: 40, height: 20, angle: 0 }) },
     events: [...(entry?.events ?? [])].sort((a, b) => a.t - b.t),
     header: entry?.header ?? [],
     ballKeys: [...(entry?.corrections?.ball ?? [])].sort((a, b) => a.t - b.t),
@@ -270,7 +343,7 @@ export const prepareMoment = (input: MomentInput): Prepared => {
       heldStart: freezesAt(input.edit, range.from, SAME_INSTANT).length > 0,
     },
   };
-  prepared.cameraKeys = entry?.camera !== undefined && entry.camera.length > 0 ? entry.camera : defaultCamera(prepared);
+  planCamera(prepared);
   if (prepared.header.length === 0) {
     const tracked = people.filter((person) => person.role !== "unknown").length || people.length;
     prepared.header = [`${tracked} TRACKED`, `${Math.round(input.fps)} FPS`, "1 CLIP"];
@@ -278,24 +351,205 @@ export const prepareMoment = (input: MomentInput): Prepared => {
   return prepared;
 };
 
-/** The default analysis camera: above the players' middle, from the broadcast side turned a little, drifting slowly round. */
+/** The middle of the players (referees left out) at source time t; the pitch's middle when nobody is seen. */
+const playersCentre = (prepared: Prepared, t: number): Vec2 => {
+  const points = prepared.people
+    .filter((person) => person.role !== "referee")
+    .map((person) => positionAt(prepared, person, t))
+    .filter((point): point is Vec2 => point !== null);
+  if (points.length === 0) return [52.5, 34];
+  return [points.reduce((sum, p) => sum + p[0], 0) / points.length, points.reduce((sum, p) => sum + p[1], 0) / points.length];
+};
+
+/** The default analysis camera: above the players' middle, from the broadcast side turned a little, held still. */
 const defaultCamera = (prepared: Prepared): CameraKey[] => {
   const { range } = prepared.input;
-  const centre = (t: number): Vec2 => {
-    const points = prepared.people
-      .filter((person) => person.role !== "referee")
-      .map((person) => positionAt(prepared, person, t))
-      .filter((point): point is Vec2 => point !== null);
-    if (points.length === 0) return [52.5, 34];
-    return [points.reduce((sum, p) => sum + p[0], 0) / points.length, points.reduce((sum, p) => sum + p[1], 0) / points.length];
-  };
-  const start = centre(range.from);
-  const end = centre(range.to);
+  const start = playersCentre(prepared, range.from);
   const base = prepared.broadcastIn !== null ? orbitAngleOf(prepared.broadcastIn.position, start) : 0;
-  return [
-    { t: range.from, target: start, distance: DEFAULT_DISTANCE, height: DEFAULT_HEIGHT, angle: base + DEFAULT_TURN, ease: "ease" },
-    { t: range.to, target: end, distance: DEFAULT_DISTANCE, height: DEFAULT_HEIGHT, angle: base + DEFAULT_TURN + 12, ease: "ease" },
-  ];
+  return [{ t: range.from, target: start, distance: DEFAULT_DISTANCE, height: DEFAULT_HEIGHT, angle: base + DEFAULT_TURN, ease: "ease" }];
+};
+
+// ---------- named shots and the camera plan ----------
+
+/** The broadcast side's orbit angle towards a target: shots stay on the side the footage was filmed from. */
+const broadcastAngle = (prepared: Prepared, target: Vec2): number => (prepared.broadcastIn !== null ? orbitAngleOf(prepared.broadcastIn.position, target) : 0);
+
+/** How a named shot frames its target: [distance, height, turn off the broadcast side, field of view]. */
+const FRAMING: Record<Exclude<ShotName, "broadcast-hold" | "behind-goal">, [number, number, number, number]> = {
+  "push-in": [15, 6, 12, 30],
+  "tactical-high": [16, 36, 0, 42],
+  "player-level": [9, 1.7, 25, 40],
+  "pull-back": [34, 17, 20, 34],
+};
+
+/** Where a shot's target is at scene time t: a tracked person smoothed over 0.8 s (a camera operator, not a jitter), a fixed place as it is. */
+const shotTarget = (prepared: Prepared, shot: CameraShot, t: number): Vec2 | null => {
+  const target = shot.target;
+  if (target === undefined) return null;
+  if ("point" in target || target.at !== undefined) return refAt(prepared, target, t);
+  let x = 0;
+  let y = 0;
+  let n = 0;
+  for (let k = -4; k <= 4; k += 1) {
+    const at = refAt(prepared, target, t + k * 0.1);
+    if (at === null) continue;
+    x += at[0];
+    y += at[1];
+    n += 1;
+  }
+  return n === 0 ? null : [x / n, y / n];
+};
+
+/**
+ * The camera of a named shot (ticket scl-7rb.1): the name plus its target
+ * as a camera over the scene's clock. Its side and framing are fixed when
+ * the shot starts (`shot.t`); a target that is a tracked person (no `at`)
+ * is followed, keeping them in the middle of the picture, while a pitch
+ * point, a person at a fixed time or the players' middle hold still.
+ */
+export const shotCamera = (prepared: Prepared, shot: CameraShot): ShotCamera => {
+  if (shot.shot === "broadcast-hold") {
+    const pose = broadcastAt(prepared.input, shot.t) ?? prepared.broadcastIn;
+    return pose === null ? { ...shotCamera(prepared, { t: shot.t, shot: "pull-back" }), name: "broadcast-hold" } : { name: "broadcast-hold", at: () => pose };
+  }
+  const start = shotTarget(prepared, shot, shot.t) ?? playersCentre(prepared, shot.t);
+  const targetAt = (t: number): Vec2 => shotTarget(prepared, shot, t) ?? start;
+  if (shot.shot === "behind-goal") {
+    const goal = shot.goal ?? (start[0] < 52.5 ? "left" : "right");
+    const x = goal === "left" ? -14 : 105 + 14;
+    const eye = pitchToWorld([x, 34 + (start[1] - 34) * 0.3], 13);
+    // A lens that shows about 32 m across at the target: the players read, the near goal drops out of the bottom.
+    const reach = Math.hypot(start[0] - x, start[1] - 34);
+    const fov = Math.min(40, Math.max(14, (2 * Math.atan(16 / (reach * (prepared.input.aspect || 16 / 9))) * 180) / Math.PI));
+    // From behind the goal the camera stays put and turns to follow.
+    return { name: shot.shot, at: (t) => lookAt(eye, pitchToWorld(targetAt(t)), fov) };
+  }
+  const [distance, height, turn, fov] = FRAMING[shot.shot];
+  const angle = broadcastAngle(prepared, start) + turn;
+  return { name: shot.shot, at: (t) => poseFromOrbit({ target: targetAt(t), distance, height, angle }, fov) };
+};
+
+/** The analysis camera from raw keys at a scene time. */
+export const analysisPoseAt = (prepared: Prepared, t: number): CameraPose => {
+  const orbit = cameraKeyAt(prepared.cameraKeys, t) ?? { target: [52.5, 34] as Vec2, distance: 40, height: 20, angle: 0, fov: 34 };
+  return poseFromOrbit(orbit, orbit.fov ?? 34);
+};
+
+/** Lays out the camera: the opening camera and, for named shots, every move in output time. */
+const planCamera = (prepared: Prepared): void => {
+  const { range, entry } = prepared.input;
+  const shots = [...(entry?.shots ?? [])].sort((a, b) => a.t - b.t);
+  if (shots.length === 0) {
+    prepared.cameraKeys = entry?.camera !== undefined && entry.camera.length > 0 ? entry.camera : defaultCamera(prepared);
+    prepared.opening = { name: null, at: (t) => analysisPoseAt(prepared, t) };
+    return;
+  }
+  const opening = openingShot(range, entry);
+  prepared.opening = shotCamera(prepared, opening ?? { t: range.from, shot: "broadcast-hold" });
+  const beats = prepared.beats;
+  const flyIn = beats.beats.find((beat) => beat.kind === "fly-in")!;
+  const flyOut = beats.beats.find((beat) => beat.kind === "fly-out")!;
+  let current = prepared.opening;
+  let free = flyIn.outTo;
+  for (const shot of shots) {
+    if (shot === opening) continue;
+    const start = Math.max(free, localAtScene(beats, shot.t));
+    // A shot pushed past the end of the play by the moves before it is not taken.
+    if (start >= flyOut.outFrom - 1e-6) break;
+    const kind = moveKind(current.name, shot.shot, shot.transition);
+    const end = start + moveSeconds(kind, shot.shot, shot.duration);
+    const to = shotCamera(prepared, shot);
+    prepared.moves.push({ start, end, from: current, to, kind });
+    current = to;
+    free = end;
+  }
+};
+
+/** Turns a camera round the world's up axis through its own position (a pan) by `degrees`. */
+const pan = (pose: CameraPose, degrees: number): CameraPose => {
+  const half = (degrees * Math.PI) / 360;
+  const turn: Quat = [0, Math.sin(half), 0, Math.cos(half)];
+  const [ax, ay, az, aw] = turn;
+  const [bx, by, bz, bw] = pose.quaternion;
+  return {
+    ...pose,
+    quaternion: [aw * bx + ax * bw + ay * bz - az * by, aw * by - ax * bz + ay * bw + az * bx, aw * bz + ax * by - ay * bx + az * bw, aw * bw - ax * bx - ay * by - az * bz],
+  };
+};
+
+/** How far a whip pans each camera past its shot (degrees), and how much a zoom blur narrows the lens. */
+const WHIP_PAN = 28;
+const ZOOM_PUNCH = 0.55;
+
+/** The camera of one move at p (0..1, not eased) and its effect. */
+const moveAt = (from: CameraPose, to: CameraPose, kind: ShotTransition, p: number, ease: (p: number) => number): { pose: CameraPose; effect: CameraEffect | null } => {
+  switch (kind) {
+    case "cut":
+      return { pose: p < 0.5 ? from : to, effect: null };
+    case "dissolve": {
+      const e = applyEase("ease", p);
+      return { pose: to, effect: e >= 1 ? null : { kind: "dissolve", from, p: e } };
+    }
+    case "whip": {
+      // Spin off the first shot, cut at the blur's peak, spin into the second: the way round the two shots turn.
+      const a = orbitOfPose(from);
+      const b = orbitOfPose(to);
+      const direction: 1 | -1 = a !== null && b !== null && angleDelta(a.angle, b.angle) < 0 ? -1 : 1;
+      const strength = Math.sin(Math.PI * p) ** 2;
+      const pose = p < 0.5 ? pan(from, -direction * WHIP_PAN * (2 * p) ** 3) : pan(to, direction * WHIP_PAN * (2 * (1 - p)) ** 3);
+      return { pose, effect: strength < 0.01 ? null : { kind: "whip", strength, direction } };
+    }
+    case "zoom-blur": {
+      const strength = Math.sin(Math.PI * p) ** 2;
+      const pose =
+        p < 0.5 ? { ...from, fov: from.fov * (1 - (1 - ZOOM_PUNCH) * (2 * p) ** 3) } : { ...to, fov: to.fov * (1 - (1 - ZOOM_PUNCH) * (2 * (1 - p)) ** 3) };
+      return { pose, effect: strength < 0.01 ? null : { kind: "zoom-blur", strength } };
+    }
+    case "fly":
+      return { pose: orbitBlend(from, to, ease(p)), effect: null };
+  }
+};
+
+/** The camera and its effect at an output instant of the moment. */
+export const momentCameraAt = (prepared: Prepared, at: BeatMoment): { pose: CameraPose; effect: CameraEffect | null } => {
+  const { range, entry } = prepared.input;
+  const opening = prepared.opening.at(at.scene);
+  const broadcastIn = prepared.broadcastIn ?? opening;
+  switch (at.flight.phase) {
+    case "broadcast-in":
+      return { pose: broadcastIn, effect: null };
+    case "in": {
+      const move = moveIn(range, entry);
+      // With raw keys the opening is the analysis camera: a push in when it is closer than the broadcast camera.
+      const closer = (orbitOfPose(opening)?.distance ?? 0) < (orbitOfPose(broadcastIn)?.distance ?? 0);
+      const ease = (p: number) => (move.to === null ? (closer ? easeOutStrong(p) : applyEase("ease", p)) : flyEase(move.to, p));
+      return moveAt(broadcastIn, opening, move.kind, at.flight.p, ease);
+    }
+    case "out": {
+      const move = moveOut(entry);
+      const from = shotCameraAt(prepared, at.beat.outFrom, at.scene).pose;
+      return moveAt(from, prepared.broadcastOut ?? from, move.kind, at.flight.p, (p) => applyEase("ease", p));
+    }
+    case "broadcast-out":
+      return { pose: prepared.broadcastOut ?? shotCameraAt(prepared, at.local, at.scene).pose, effect: null };
+    default:
+      return shotCameraAt(prepared, at.local, at.scene);
+  }
+};
+
+/** The moment's own camera (between the move in and the move out) at an output instant and scene time. */
+const shotCameraAt = (prepared: Prepared, local: number, scene: number): { pose: CameraPose; effect: CameraEffect | null } => {
+  let camera = prepared.opening;
+  for (const move of prepared.moves) {
+    if (local < move.start) break;
+    if (local >= move.end) {
+      camera = move.to;
+      continue;
+    }
+    const p = (local - move.start) / (move.end - move.start);
+    return moveAt(move.from.at(scene), move.to.at(scene), move.kind, p, (q) => flyEase(move.to.name, q));
+  }
+  return { pose: camera.at(scene), effect: null };
 };
 
 // ---------- sampling the tracking ----------
@@ -399,37 +653,16 @@ const nameOf = (prepared: Prepared, track: number | null): string => {
   return person.label ?? (person.number !== null ? `No. ${person.number}` : `#${person.id}`);
 };
 
-export const analysisPoseAt = (prepared: Prepared, t: number): CameraPose => {
-  const orbit = cameraKeyAt(prepared.cameraKeys, t) ?? { target: [52.5, 34] as Vec2, distance: 40, height: 20, angle: 0 };
-  return poseFromOrbit(orbit);
-};
-
 export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => {
   const { input } = prepared;
   const { entry, range } = input;
   const t = at.scene;
 
-  let pose: CameraPose;
-  const analysis = (time: number) => analysisPoseAt(prepared, time);
-  switch (at.flight.phase) {
-    case "broadcast-in":
-      pose = prepared.broadcastIn ?? analysis(range.from);
-      break;
-    case "in":
-      pose = prepared.broadcastIn === null ? analysis(range.from) : blendPose(prepared.broadcastIn, analysis(range.from), at.flight.p);
-      break;
-    case "out":
-      pose = prepared.broadcastOut === null ? analysis(range.to) : blendPose(analysis(range.to), prepared.broadcastOut, at.flight.p);
-      break;
-    case "broadcast-out":
-      pose = prepared.broadcastOut ?? analysis(range.to);
-      break;
-    default:
-      pose = analysis(t);
-  }
+  const { pose, effect } = momentCameraAt(prepared, at);
 
   const up: Vec3 = [0, 1, 0];
-  const right = prepared.right;
+  // The figures face the camera drawing them (a dissolve's: the camera it ends on).
+  const right = groundRight(pose);
   const figures: Figure[] = [];
   for (const person of prepared.people) {
     const at2 = positionAt(prepared, person, t);
@@ -567,6 +800,7 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
 
   return {
     pose,
+    effect,
     alpha: at.alpha,
     hud: at.hud,
     scene: t,

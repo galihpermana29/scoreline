@@ -361,6 +361,80 @@ export const orbitAngleOf = (position: Vec3, target: Vec2): number => {
   return (Math.atan2(at[0] - target[0], at[1] - target[1]) * 180) / Math.PI;
 };
 
+/**
+ * Whether a recovered broadcast camera is a camera a broadcast could have
+ * filmed with. A homography that is not quite a pinhole (an older hand
+ * calibration, a camera carried across a cut) can still be matched on the
+ * ground by an absurd camera: a lens wider than a fisheye with its optical
+ * centre far off the picture (measured: a 142° lens 36 m up looking almost
+ * level, optical centre 1.4 picture heights left). The grass then lands
+ * right but anything standing up - the players - collapses into streaks.
+ * Such a pose must never be used as the broadcast camera.
+ */
+export const plausibleBroadcast = (pose: CameraPose): boolean => {
+  if (!pose.position.every(Number.isFinite) || !pose.quaternion.every(Number.isFinite)) return false;
+  if (!(pose.fov >= 1 && pose.fov <= 75)) return false;
+  if (pose.position[1] < 1) return false;
+  const f = 0.5 / Math.tan(((pose.fov / 2) * Math.PI) / 180);
+  const [ox, oy] = pose.offset ?? [0, 0];
+  // The optical axis at most 45° away from the picture's middle.
+  return Math.hypot(ox, oy) <= f;
+};
+
+/** A camera as an orbit round the ground point its optical axis meets: the shape every camera move interpolates in. */
+export type OrbitView = Orbit & { fov: number };
+
+/** The orbit a camera sits on (its optical axis's ground point as the target), or null when that axis misses the ground within 600 m. */
+export const orbitOfPose = (pose: CameraPose): OrbitView | null => {
+  const forward = rotate(pose.quaternion, [0, 0, -1]);
+  if (forward[1] >= -1e-4) return null;
+  const s = -pose.position[1] / forward[1];
+  const hit: Vec3 = [pose.position[0] + forward[0] * s, 0, pose.position[2] + forward[2] * s];
+  const distance = Math.hypot(hit[0] - pose.position[0], hit[2] - pose.position[2]);
+  if (!(distance <= 600) || distance < 1e-3) return null;
+  const target = worldToPitch(hit);
+  return { target, distance, height: pose.position[1], angle: orbitAngleOf(pose.position, target), fov: pose.fov };
+};
+
+const quatInverse = ([x, y, z, w]: Quat): Quat => [-x, -y, -z, w];
+
+/** The shortest turn (degrees) from angle a to angle b. */
+export const angleDelta = (a: number, b: number): number => ((((b - a + 180) % 360) + 360) % 360) - 180;
+
+/**
+ * Moves from one camera to another in orbit space (ticket scl-7rb.1): the
+ * ground point looked at, the distance to it (in log space, so a push-in
+ * slows as it closes), the height, the orbit angle (the short way round)
+ * and the field of view all glide together, so whatever both cameras look
+ * at stays in the middle of the picture through the whole move. `p` is
+ * already eased. Both ends are exact: a camera's roll and optical centre
+ * (a fitted broadcast camera has both) are carried as a small correction
+ * that blends from one end's to the other's. Falls back to `blendPose` when
+ * either camera looks above the horizon.
+ */
+export const orbitBlend = (from: CameraPose, to: CameraPose, p: number): CameraPose => {
+  if (p <= 0) return from;
+  if (p >= 1) return to;
+  const a = orbitOfPose(from);
+  const b = orbitOfPose(to);
+  if (a === null || b === null) return blendPose(from, to, p);
+  const orbit: OrbitView = {
+    target: [a.target[0] + (b.target[0] - a.target[0]) * p, a.target[1] + (b.target[1] - a.target[1]) * p],
+    distance: Math.exp(Math.log(a.distance) + (Math.log(b.distance) - Math.log(a.distance)) * p),
+    height: a.height + (b.height - a.height) * p,
+    angle: a.angle + angleDelta(a.angle, b.angle) * p,
+    fov: a.fov + (b.fov - a.fov) * p,
+  };
+  const base = poseFromOrbit(orbit, orbit.fov);
+  const fix = (pose: CameraPose, view: OrbitView): Quat => quatMultiply(quatInverse(poseFromOrbit(view, view.fov).quaternion), pose.quaternion);
+  return {
+    position: base.position,
+    quaternion: quatMultiply(base.quaternion, slerp(fix(from, a), fix(to, b), p)),
+    fov: orbit.fov,
+    offset: [(from.offset?.[0] ?? 0) * (1 - p) + (to.offset?.[0] ?? 0) * p, (from.offset?.[1] ?? 0) * (1 - p) + (to.offset?.[1] ?? 0) * p],
+  };
+};
+
 /** Glides from one camera to another: position along a gentle arc (it rises mid-flight), rotation slerped, field of view blended. */
 export const blendPose = (from: CameraPose, to: CameraPose, p: number): CameraPose => {
   const e = applyEase("linear", p);

@@ -129,13 +129,18 @@ const Viewer = ({ id, loaded }: { id: string; loaded: Loaded }) => {
 
   const sceneState = useMemo(() => {
     if (piece === undefined) return null;
-    const moment = momentAtOutput(timeline, piece.outFrom + Math.min(local, piece.beats.duration - 1e-3));
+    // A millisecond in: the moment's very first instant is also the end of the
+    // footage before it, which momentAtOutput answers with that footage (no 3D).
+    const moment = momentAtOutput(timeline, piece.outFrom + Math.min(Math.max(local, 1e-3), piece.beats.duration - 1e-3));
     return moments.stateAt(moment);
   }, [piece, local, timeline, moments, sliceTick]);
 
   useEffect(() => {
     if (view === null || sceneState === null) return;
-    view.render(free === null ? sceneState : { ...sceneState, pose: poseFromOrbit(free) }, null);
+    // This page has no footage to show in the inset, so it leaves the inset out
+    // instead of drawing an empty black box.
+    const state = { ...sceneState, inset: { ...sceneState.inset, show: false } };
+    view.render(free === null ? state : { ...state, pose: poseFromOrbit(free), effect: null }, null);
   }, [view, sceneState, free, fontReady]);
 
   // Free camera: starts where the moment's camera is.
@@ -183,7 +188,7 @@ const Viewer = ({ id, loaded }: { id: string; loaded: Loaded }) => {
       </div>
     );
 
-  const at = sceneState === null ? undefined : momentAtOutput(timeline, piece.outFrom + Math.min(local, piece.beats.duration - 1e-3)).three?.at;
+  const at = sceneState === null ? undefined : momentAtOutput(timeline, piece.outFrom + Math.min(Math.max(local, 1e-3), piece.beats.duration - 1e-3)).three?.at;
   return (
     <div className="c3d">
       <header className="c3d-head">
