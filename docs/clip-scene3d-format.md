@@ -11,19 +11,29 @@ If this page and that file ever disagree, the file is right and this page needs 
 
 1. The clip edit (`docs/clip-edit-format.md`) marks a stretch of the clip as a 3D moment: `{"kind": "3d", "from": 19, "to": 22.4}` in its `time` list.
 2. The tracking (`docs/clip-tracking-format.md`) measures that stretch: people, skeletons, teams, the ball and the camera.
-3. This document says what the moment means: names, events, callouts, rings, measurements, a headline metric, the camera path and the pacing.
+3. This document says what the moment means: who is who, events, rings, measurements, marks, the camera path and the pacing.
 4. The editor's stage, the 3D viewer (`/clips/<id>/3d`) and the edited-video render draw the moment from those three with the same code (`src/scene3d/`), so they cannot disagree.
 
-A 3D moment without an entry here still plays: every tracked person as a solid player in their measured kit colour, the ball with its trail, a still default analysis camera with the moves in and out, with no callouts.
+A 3D moment without an entry here still plays: every tracked person as a solid player in their measured kit colour, the ball with its trail, a still default analysis camera with the moves in and out.
 The person's drawings inside the moment are drawn on the 3D grass too, with or without an entry (see "The person's drawings in 3D" below).
+
+## Words in the 3D
+
+The only words a 3D moment shows are the person's own (ticket scl-7rb.18): the notes they set to show on screen on their shapes, and the tag and text shapes they drew.
+Nothing written in a scene entry is drawn as words: no name chips (`callouts`), no names or numbers beside the heads, no words on marks (`text`; a `label` mark draws nothing), no measurement `label`, no metric `label`, no event log, no pacing `label`, and no `title` or `header` of the entry's own (the strip shows its default "3D REPLAY · SAME MOMENT" and the measured stats).
+What still shows is measured, not written: a `distance` or `speed` measurement's live number ("7.3 m", "24 km/h"), a metric's number on the info card when `panel` is on, and the shirt number on a solid player's back (part of the kit).
+A mark that replaces one of the person's drawings (`drawing`) carries that drawing's own words and its on-screen note, so the person's words survive the refinement.
+The fields stay valid in a saved document and keep their meaning as data (the editor picks players by their identity `label`; the edited video's notes list events with their labels), so older entries load and render unchanged except for their words.
+The director agent writes none of them: `PUT .../scene3d/moment` (its save) refuses an entry with a `title`, a `header`, any `callouts`, a `label` mark, a mark's `text`, or a `label` on a measurement, a metric or a pace, naming each by path ("must be left out; the 3D carries no words from the agent ...").
+Identity and event labels stay allowed there: they are data, never drawn.
 
 ## The HTTP API
 
 | Request | Answer |
 |---|---|
 | `GET /api/clips/<id>/scene3d` | The document. A clip without one answers an empty document (`moments: []`) with the header `x-scene3d: empty`; a saved one carries `x-scene3d: saved`. 404 when the clip does not exist. |
-| `PUT /api/clips/<id>/scene3d` | Saves the document. 200 with the saved document, or 422 with `{message, problems: [{path, message}]}` naming every problem (`moments[0].callouts[2].track`: "must be a track id"). Nothing is saved while any problem remains. |
-| `PUT /api/clips/<id>/scene3d/moment` | Saves ONE moment entry (the body is the entry itself): every saved entry overlapping it is replaced, the others are kept. 200 with the whole saved document; 422 with problems whose paths name fields of the entry (`callouts[2].track`). The director agent writes through this. |
+| `PUT /api/clips/<id>/scene3d` | Saves the document. 200 with the saved document, or 422 with `{message, problems: [{path, message}]}` naming every problem (`moments[0].rings[2].track`: "must be a track id"). Nothing is saved while any problem remains. |
+| `PUT /api/clips/<id>/scene3d/moment` | Saves ONE moment entry (the body is the entry itself): every saved entry overlapping it is replaced, the others are kept. 200 with the whole saved document; 422 with problems whose paths name fields of the entry (`rings[2].track`). The director agent writes through this. |
 | `POST /api/clips/<id>/direct` | Asks the director agent to write the entry of one 3D moment: the body `{from, to}` must match a 3D moment of the saved clip edit (422 otherwise). It tracks the moment first when the tracking does not cover it or used other calibrations. 202 with the status; 409 while a run is going (one at a time); 503 with `{message}` when the agent command cannot be run on this server. |
 | `GET /api/clips/<id>/direct` | `{available, unavailable, job}`: whether the agent command runs here (and why not), and the clip's last run: `idle`, `running` (`phase` tracking or directing, `stage` in plain words, `progress` 0..1 while tracking, `steps`), `done` (`seconds`, `costUsd`, `turns`, `summary` - the agent's closing words, `workspace`) or `failed` (`message`). |
 | `GET /api/clips/<id>/frame?t=<s>&w=<px>&tracks=1` | The source frame with the tracking drawn on it: every person's box in the team colour with their track id and role, the ball as a red circle. How the agent (or a person) ties a figure to a track id. |
@@ -69,25 +79,25 @@ Entries must not overlap each other.
 | Field | Type | Meaning |
 |---|---|---|
 | `from`, `to` | source s | The stretch this entry tells, at least 0.5 s. Normally the same as the 3D moment's. |
-| `title` | text | The caption top right. Default "3D REPLAY · SAME MOMENT". |
-| `header` | up to 6 texts | The stats top left. Default `["<n> TRACKED", "<fps> FPS", "1 CLIP"]`. |
+| `title` | text | Not drawn (see "Words in the 3D"): the caption top right is always "3D REPLAY · SAME MOMENT". Kept valid for older entries; the agent may not write it. |
+| `header` | up to 6 texts | Not drawn: the stats top left are always `["<n> TRACKED", "<fps> FPS", "1 CLIP"]`. Kept valid for older entries; the agent may not write it. |
 | `teams` | `{"team-a": {name, colour, shorts, socks, number}, "team-b": {...}}` | Names and kits of the two teams (below). |
 | `identities` | list | Who the tracked people are (below). |
 | `corrections` | object | Fixes to the tracking for this moment (below). |
-| `events` | list | The event log and the timeline ticks on the info card, and the players' kicks (below). |
-| `callouts` | list | Name chips above players (below). |
+| `events` | list | The players' kicks, the ball's trail and the timeline ticks on the info card (below). |
+| `callouts` | list | Not drawn (see "Words in the 3D"); kept valid for older entries; the agent may not write any. |
 | `rings` | list | Rings on the grass around players (below). |
 | `measurements` | list | Distances, speeds and runs (below). |
-| `metrics` | list | The big headline number on the info card (below). |
+| `metrics` | list | The big headline number on the info card, number only (below). |
 | `shots` | list | The camera as named shots: push-in, tactical-high, behind-goal and so on (below). Preferred. |
 | `camera` | list | The camera as raw keys (below); an entry has `shots` or `camera`, not both. |
 | `shotsBy` | `"person"` | A person set the `shots` in the editor (its Camera POV lane, see "Camera POVs"): the director agent keeps them unless a note inside the moment asks it to redo the camera. Written by the editor; left out otherwise. |
 | `ballBy` | `"person"` | A person corrected the ball in the editor (its Ball mode, see "Ball mode"): the director agent keeps `corrections.ball`, `ballWith` and `ballAir` unless a note inside the moment asks it to redo the ball. Written by the editor; left out otherwise. |
 | `pacing` | list | Slow motion, freezes and replays inside the 3D play (below). |
-| `marks` | list | Arrows, lines, zones, circles and labels on the grass (below). |
+| `marks` | list | Arrows, lines, zones and circles on the grass, without words (below). |
 | `hideDrawings` | list of ids | Clip-edit drawings (their item `id`) not to draw inside this moment (below). |
 | `inset` | true or false | The original footage as a small picture-in-picture bottom left. Default true. |
-| `panel` | true or false | The info card at the bottom: the clock with its timeline and speed, the headline metric and the event log. Default false: hidden, a clean 3D picture. `true` brings it back exactly as it was. There is no editor control; the director agent turns it on only when a note inside the moment asks for it. `events` and `metrics` are written either way: events still drive the kicks and the ball's trail. |
+| `panel` | true or false | The info card at the bottom: the clock with its timeline and speed, and the headline number. Default false: hidden, a clean 3D picture. `true` brings it back exactly as it was. There is no editor control; the director agent turns it on only when a note inside the moment asks for it. `events` and `metrics` are written either way: events still drive the kicks and the ball's trail. |
 | `look` | `"grey"`, `"grass"` or `"studio"` | The 3D world (below). Default `"grey"`: a dark-grey analysis pitch. `"grass"`: the pitch in the clip's own grass. `"studio"`: the earlier dark-navy dashboard world. The editor's Look picker on each 3D moment writes it. |
 | `players` | `"solid"` or `"stick"` | How the players are drawn (below). Default `"solid"`: rigged 3D footballers in their kits. `"stick"`: the earlier stick figures from the tracked skeletons. The editor's Players picker on each 3D moment writes it. |
 | `grass` | `{base, stripe, axis, width, phase}` | Overrides of the grass measured from the footage (below); any field, the rest stays measured. Only the `"grass"` look draws it. Leave it out unless the measured grass is wrong. |
@@ -124,11 +134,11 @@ Referees and goalkeepers are not in `teams`: each wears their own measured shirt
 |---|---|
 | `track` | A track id. Each track at most once. |
 | `team` | Overrides the tracking's team vote: `team-a`, `team-b`, `referee`, `keeper` or `unknown`. |
-| `number` | The jersey number as read in the frames, as a string ("15"). Drawn beside the head, in callouts, and on the solid player's back. |
-| `label` | What callouts and the event log call them. Never invent a player's name: use what can be read or a neutral label like "Köln 4". |
-| `focus` | The player the moment is about: a solid player keeps their kit and stands in a cyan ring, with a cyan label; a stick figure is drawn in cyan. |
+| `number` | The jersey number as read in the frames, as a string ("15"). Drawn on the solid player's back; never beside the head. |
+| `label` | Who they are, as data: the editor's target pickers and the edited video's notes use it; never drawn. Never invent a player's name: use what can be read or a neutral label like "Köln 4". |
+| `focus` | The player the moment is about: a solid player keeps their kit and stands in a cyan ring; a stick figure is drawn in cyan. |
 
-People without an identity are drawn in their tracked team's kit with no label.
+People without an identity are drawn in their tracked team's kit.
 
 ### Corrections
 
@@ -177,12 +187,11 @@ The entry's `ballBy: "person"` says a person set the ball in the editor (below):
 | `kind` | `pass`, `carry`, `dribble`, `shot`, `goal`, `tackle`, `interception`, `run` or `mistake`. |
 | `by` | The track id of who did it, or `null` for a team event. |
 | `to` | The receiver of a pass or the opponent of a tackle (optional). |
-| `label` | The event log's words; defaults to the kind ("Pass"). |
+| `label` | What happened, in words, as data (the edited video's notes carry it); never drawn. |
 | `tone` | `normal` (green) or `mistake` (red). Default `mistake` for kind `mistake`, else `normal`. |
 | `foot` | A `pass` or `shot` only: `left` or `right`, the foot the footage shows striking the ball (optional). Default: the foot on the side the ball lies as the player comes onto it. |
 
-With `panel: true`, the event log (right of the info card) lists every event with who did it; the current one is highlighted and the count reads "3 / 7".
-Each event is also a tick on the card's timeline bar.
+With `panel: true`, each event is a tick on the info card's timeline bar; the card has no event log (its words would be the agent's, see "Words in the 3D").
 The ball's trail (its last 1.2 s) is drawn dashed from a `pass` or `shot` event until the next event, and solid otherwise (a carry); with no event before it, the ball's pace decides (faster than 9 m/s is a pass).
 
 ### Callouts
@@ -191,8 +200,7 @@ The ball's trail (its last 1.2 s) is drawn dashed from a `pass` or `shot` event 
 { "from": 19.4, "to": 20.6, "track": 12, "text": "Mannheim 15", "action": "RECEIVES", "tone": "normal" }
 ```
 
-A chip above the player's head while the scene clock is between `from` and `to`: the number box, the name (`text`, else the identity's label, else "No. 15"), and the action in capitals.
-`tone: "mistake"` draws it red.
+Not drawn since ticket scl-7rb.18 (see "Words in the 3D"): an older entry's callouts stay valid and are ignored; the director agent may not write any.
 
 ### Rings
 
@@ -207,15 +215,16 @@ A ring on the grass under the player: `attack` (green, default), `mistake` (red)
 ```json
 { "kind": "distance", "from": 19.4, "to": 20.4, "a": { "track": 12 }, "b": { "track": 9 }, "tone": "normal" }
 { "kind": "speed", "from": 20.4, "to": 21.6, "track": 12 }
-{ "kind": "run", "from": 19.8, "to": 22.0, "track": 7, "label": "Third-man run" }
+{ "kind": "run", "from": 19.8, "to": 22.0, "track": 7 }
 ```
 
 | Kind | Drawn as |
 |---|---|
-| `distance` | A dashed line on the grass between `a` and `b` (each a place, see "Places" below) with a box reading the live distance ("7.3 m"), unless `label` says otherwise. |
-| `speed` | A box at the player's feet with their measured speed ("24 km/h", from the tracked pitch positions over 0.6 s), unless `label` says otherwise. |
-| `run` | The player's path from `from` to `to` as a dashed line on the grass, with `label` at its end if given. |
+| `distance` | A dashed line on the grass between `a` and `b` (each a place, see "Places" below) with a box reading the live distance ("7.3 m"). |
+| `speed` | A box at the player's feet with their measured speed ("24 km/h", from the tracked pitch positions over 0.6 s). |
+| `run` | The player's path from `from` to `to` as a dashed line on the grass. |
 
+`label` is not drawn (see "Words in the 3D"): a box shows its measured number only.
 `tone: "mistake"` draws a measurement red; default green.
 Speeds and distances are only as good as the tracking's pitch positions (see "Reading it well" in the tracking format).
 
@@ -232,22 +241,23 @@ Measurements and marks name places on the pitch in one of three ways:
 ### Marks
 
 ```json
-{ "kind": "arrow", "from": 19.6, "to": 21.4, "points": [{ "track": 12, "at": 19.6 }, { "point": [70, 30] }], "text": "Run in behind", "tone": "normal", "drawing": "a1b2c3" }
-{ "kind": "zone", "from": 19.4, "to": 22.4, "points": [{ "point": [60, 25] }, { "point": [72, 25] }, { "point": [72, 40] }, { "point": [60, 40] }], "text": "Space", "tone": "focus" }
-{ "kind": "line", "from": 20, "to": 21, "points": [{ "track": 4 }, { "track": 7 }, { "track": 9 }], "dashed": true, "text": "Back line" }
+{ "kind": "arrow", "from": 19.6, "to": 21.4, "points": [{ "track": 12, "at": 19.6 }, { "point": [70, 30] }], "tone": "normal", "drawing": "a1b2c3" }
+{ "kind": "zone", "from": 19.4, "to": 22.4, "points": [{ "point": [60, 25] }, { "point": [72, 25] }, { "point": [72, 40] }, { "point": [60, 40] }], "tone": "focus" }
+{ "kind": "line", "from": 20, "to": 21, "points": [{ "track": 4 }, { "track": 7 }, { "track": 9 }], "dashed": true }
 { "kind": "circle", "from": 20, "to": 21.5, "at": { "track": 12 }, "radius": 3, "tone": "mistake" }
-{ "kind": "label", "from": 20.4, "to": 22, "at": { "point": [74, 28] }, "text": "Free space" }
 ```
 
 Shapes lying on the grass under the players, the 3D form of what a person draws in the editor:
 
 | Kind | Takes | Drawn as |
 |---|---|---|
-| `arrow` | `points`: 2 places (tail, tip) or 3 (tail, a bend point the curve passes through, tip) | A line on the grass with a head at the tip; `text` as a chip at the tip. |
-| `line` | `points`: 2 to 64 places | A line through them; `text` at its end. |
-| `zone` | `points`: 3 to 64 places, the outline | A translucent area with its outline; `text` in its middle. |
-| `circle` | `at`: one place, `radius` in metres (0.3 to 30) | A translucent circle on the grass; `text` in its middle. |
-| `label` | `at`: one place, `text` (required) | A chip pointing at the place. |
+| `arrow` | `points`: 2 places (tail, tip) or 3 (tail, a bend point the curve passes through, tip) | A line on the grass with a head at the tip. |
+| `line` | `points`: 2 to 64 places | A line through them. |
+| `zone` | `points`: 3 to 64 places, the outline | A translucent area with its outline. |
+| `circle` | `at`: one place, `radius` in metres (0.3 to 30) | A translucent circle on the grass. |
+| `label` | `at`: one place, `text` (required) | Older entries only: draws nothing (it is only words), unless it replaces a person's tag or text drawing, which then keeps its own words. |
+
+`text` stays valid on any mark but is not drawn (see "Words in the 3D"); a mark that replaces a person's drawing (`drawing`) shows that drawing's own words and on-screen note instead.
 
 Every mark shows while the scene clock is between its `from` and `to`.
 `tone` colours it: `normal` (green, default), `mistake` (red) or `focus` (cyan); `colour` (`"#ffd60a"`) overrides the tone.
@@ -275,7 +285,7 @@ Every drawing of the clip edit that is on screen inside the 3D moment's stretch 
 { "from": 19.4, "to": 22.4, "value": "8.5", "unit": "m", "label": "Space to receive", "tone": "normal" }
 ```
 
-The headline on the left: a big number with its unit and a caption underneath, green or red.
+The headline on the info card (only with `panel: true`): a big number with its unit, green or red; `label` is not drawn (see "Words in the 3D") and may be left out.
 When several overlap, the last one in the list shows.
 
 ### Camera
@@ -413,8 +423,8 @@ Its stick figures always face the camera drawing them, so a figure seen from beh
 
 ```json
 { "kind": "slow", "from": 19.6, "to": 20.4, "rate": 0.5 }
-{ "kind": "freeze", "at": 20.4, "hold": 1.5, "label": "FREEZE" }
-{ "kind": "replay", "from": 19.4, "to": 20.6, "rate": 0.5, "label": "REPLAY" }
+{ "kind": "freeze", "at": 20.4, "hold": 1.5 }
+{ "kind": "replay", "from": 19.4, "to": 20.6, "rate": 0.5 }
 ```
 
 | Kind | Meaning |
@@ -423,7 +433,7 @@ Its stick figures always face the camera drawing them, so a figure seen from beh
 | `freeze` | The 3D play stops at `at` for `hold` output seconds (0.1 to 20). |
 | `replay` | After the play reaches `to` of the entry, this stretch plays again at `rate` (1, 0.5 or 0.25). Replays run in list order. |
 
-The speed caption on the timeline bar follows the pacing: "REAL TIME", "0.5× SPEED", "FREEZE", "REPLAY", or the pace's own `label`.
+The speed caption on the timeline bar follows the pacing: "REAL TIME", "0.5× SPEED", "FREEZE" or "REPLAY"; a pace's own `label` is not drawn (see "Words in the 3D").
 
 ### The look
 
@@ -448,8 +458,8 @@ A square wave fitted to the samples' brightness along the pitch's length and acr
 | `phase` | metres, 0 to 30 | Where a light stripe starts, from the pitch's origin corner along the axis. |
 
 The painted lines are 12 cm white ribbons on the ground (true width), the goals have round posts and nets, and plain dark stands surround the pitch.
-Arrows, zones, rings, measurements and labels keep their bright colours and gain a thin dark outline and a soft ground shadow.
-The overlay is lighter than the studio's: a shaded strip for the header, and (with `panel: true` only) one translucent card beside the inset for the clock, the timeline, the headline metric and the event log, so a figure behind it is dimmed instead of running through the words.
+Arrows, zones, rings, measurements and the person's labels keep their bright colours and gain a thin dark outline and a soft ground shadow.
+The overlay is lighter than the studio's: a shaded strip for the header, and (with `panel: true` only) one translucent card beside the inset for the clock, the timeline and the headline number, so a figure behind it is dimmed instead of running through the words.
 
 ## How a 3D moment plays
 
@@ -475,21 +485,19 @@ Its sound is silent.
     {
       "from": 19,
       "to": 22.4,
-      "title": "3D REPLAY · SAME MOMENT",
       "teams": { "team-a": { "name": "Köln" }, "team-b": { "name": "Mannheim" } },
       "identities": [{ "track": 12, "team": "team-b", "number": "15", "label": "Mannheim 15", "focus": true }],
       "events": [{ "t": 19.6, "kind": "pass", "by": 9, "to": 12 }],
-      "callouts": [{ "from": 19.4, "to": 20.6, "track": 12, "action": "RECEIVES" }],
       "rings": [{ "from": 19.4, "to": 21, "track": 12, "tone": "attack" }],
       "measurements": [{ "kind": "speed", "from": 20.4, "to": 21.6, "track": 12 }],
-      "metrics": [{ "from": 19.4, "to": 22.4, "value": "8.5", "unit": "m", "label": "Space to receive" }],
+      "metrics": [{ "from": 19.4, "to": 22.4, "value": "8.5", "unit": "m" }],
       "shots": [
         { "t": 19, "shot": "push-in", "target": { "point": [62, 38] } },
         { "t": 20.4, "shot": "behind-goal", "target": { "track": 12 } },
         { "t": 21.6, "shot": "pull-back", "target": { "track": 12 } }
       ],
       "pacing": [{ "kind": "slow", "from": 19.6, "to": 20.4, "rate": 0.5 }, { "kind": "freeze", "at": 20.4, "hold": 1.5 }],
-      "marks": [{ "kind": "arrow", "from": 19.6, "to": 21.4, "points": [{ "track": 12, "at": 19.6 }, { "track": 12, "at": 21.4 }], "text": "Run" }]
+      "marks": [{ "kind": "arrow", "from": 19.6, "to": 21.4, "points": [{ "track": 12, "at": 19.6 }, { "track": 12, "at": 21.4 }] }]
     }
   ]
 }

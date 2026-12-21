@@ -832,7 +832,7 @@ const DirectorSection = ({ clipId, from, to, notes, onDirected }: { clipId: stri
     <>
       <h3 className="ce-subhead">Director agent</h3>
       <p className="ce-help">
-        A Claude agent writes this moment's story: who is who, the passes and runs, the callouts, the measurements, where the camera goes and what to slow down or freeze.
+        A Claude agent writes this moment's story: who is who, the passes and runs, the rings and lines, where the camera goes and what to slow down or freeze. It adds no words to the 3D: the only words there are your own notes shown on screen and your text shapes.
         {notes > 0 ? ` Its brief is the ${notes === 1 ? "note" : `${notes} notes`} inside this moment.` : " Add a note inside this moment to tell it what to explain."}
         {" "}It tracks the moment first when needed.
       </p>
@@ -1019,8 +1019,8 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
       <h3 className="ce-subhead">Scene</h3>
       <p className="ce-help">
         {entry === undefined || styleOnlyEntry(entry)
-          ? "No scene story yet: drawn with defaults (every tracked player, the ball and a default camera). Callouts, events and measurements come from the clip's 3D scene (docs/clip-scene3d-format.md)."
-          : `Scene entry${entry.title !== undefined ? ` "${entry.title}"` : ""}: ${entry.callouts?.length ?? 0} callouts, ${entry.events?.length ?? 0} events, ${entry.measurements?.length ?? 0} measurements.`}
+          ? "No scene story yet: drawn with defaults (every tracked player, the ball and a default camera). Events, rings and measurements come from the clip's 3D scene (docs/clip-scene3d-format.md)."
+          : `Scene entry: ${entry.events?.length ?? 0} events, ${entry.rings?.length ?? 0} rings, ${entry.measurements?.length ?? 0} measurements, ${entry.marks?.length ?? 0} marks.`}
       </p>
       {mismatch ? (
         <p className="ce-help is-warning" role="status">

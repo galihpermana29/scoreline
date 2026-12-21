@@ -1,8 +1,8 @@
 /**
  * The director agent (ticket scl-99s.3, docs/clip-3d-director.md):
  * Claude Code run headless (`claude -p`) writes the 3D scene entry of one
- * 3D moment of a clip - who is who, the events, callouts, rings,
- * measurements, headline metric, camera path and pacing - using the notes
+ * 3D moment of a clip - who is who, the events, rings, measurements,
+ * camera path and pacing, with no words of its own - using the notes
  * inside that moment as its brief. It only writes the story, through
  * `PUT /api/clips/<id>/scene3d/moment`; the render still assembles the
  * video.
@@ -433,11 +433,11 @@ const drawingLines = (brief: DrawingsBrief): string[] => {
     "## The person's drawings inside this moment",
     "",
     "They show what the person meant to point at; the 3D already draws each one on the grass at these places (see `drawings.json` for every point).",
-    "Use them with the notes: tie an arrow to the run or pass it marks, label it, and add the callouts and measurements that prove it; or leave one out (hideDrawings) and say why in your summary when the footage disagrees.",
+    "Use them with the notes: tie an arrow to the run or pass it marks (a `run` measurement, a `pass` event, a ring on the player), or leave one out (hideDrawings) and say why in your summary when the footage disagrees. Write no words of your own into the 3D (see \"No words in the 3D\" below).",
     ...(brief.drawings.some((drawing) => drawing.note !== null) || brief.skipped.some((drawing) => drawing.note !== null)
       ? [
           "A drawing's **note** is the person's instruction about that shape (who, what, what to prove): do what it asks in the entry, and answer each one in your summary (done, or why not).",
-          "A note shown on screen already appears beside its shape, on the footage and in the 3D; do not repeat its words in your own labels.",
+          "A note shown on screen already appears beside its shape, on the footage and in the 3D: those are the only words the 3D shows besides the person's own tag and text shapes.",
         ]
       : []),
     "",
@@ -471,6 +471,36 @@ const describeNote = (note: ClipEdit["notes"][number]): string => `- at ${note.t
 const withoutSummary = (entry: MomentScene): MomentScene => {
   const { summary: _summary, ...rest } = entry;
   return rest;
+};
+
+/**
+ * The existing entry as the brief shows it: without the words an older run
+ * wrote into the 3D (ticket scl-7rb.18), which the renderer no longer draws
+ * and the save refuses (`agentTextProblems`), so the agent cannot copy them
+ * back. Identity and event labels stay: they are data.
+ */
+const withoutWords = (entry: MomentScene): MomentScene => {
+  const { title: _title, header: _header, callouts: _callouts, ...rest } = entry;
+  const drop = <T extends { label?: string }>(item: T): T => {
+    const { label: _label, ...kept } = item;
+    return kept as T;
+  };
+  return {
+    ...rest,
+    ...(entry.marks === undefined
+      ? {}
+      : {
+          marks: entry.marks
+            .filter((mark) => mark.kind !== "label")
+            .map((mark) => {
+              const { text: _text, ...kept } = mark;
+              return kept;
+            }),
+        }),
+    ...(entry.measurements === undefined ? {} : { measurements: entry.measurements.map(drop) }),
+    ...(entry.metrics === undefined ? {} : { metrics: entry.metrics.map(drop) }),
+    ...(entry.pacing === undefined ? {} : { pacing: entry.pacing.map(drop) }),
+  };
 };
 
 /** The brief the agent starts from: the clip, the moment, the person's notes, the API. */
@@ -562,15 +592,21 @@ export const writeBrief = (args: {
       ? ["Other notes of the clip (background):", "", ...edit.notes.filter((note) => !inside.includes(note) && !near.includes(note)).map(describeNote), ""]
       : []),
     ...drawingLines(args.drawings),
+    "## No words in the 3D",
+    "",
+    "- The 3D shows no words but the person's own (their notes shown on screen, their tag and text shapes). Write no `title`, `header` or `callouts`, no `label` marks, no `text` on a mark, and no `label` on a measurement, a metric or a pace: the save refuses them (422). Identity labels and event labels are fine: they are data, never drawn.",
+    "- Numbers are allowed only where a note of the person's asks for that measurement (\"show his speed\", \"how far\"): then a `speed` or `distance` measurement shows the measured number alone. Without such a note, add no measurement boxes.",
+    "- Everything else stays: the camera, the ball, rings, run lines, wordless marks (arrows, lines, zones, circles), events (they drive kicks and the ball's trail), corrections.",
+    "",
     "## The info card",
     "",
-    "- The info card (clock and timeline, headline metric, event log) is off unless the entry sets `\"panel\": true`. Set it only when a note inside this moment asks for an event log, a timeline, stats or the number; otherwise leave `panel` out, even when the existing entry has it. Write `events` and `metrics` either way.",
+    "- The info card (clock and timeline, and a headline number) is off unless the entry sets `\"panel\": true`. Set it only when a note inside this moment asks for a timeline, stats or the number; otherwise leave `panel` out, even when the existing entry has it. Write `events` either way; write `metrics` (value and unit, no label) only when the card is on.",
     "",
     "## What exists already",
     "",
     existing === undefined
       ? "- No scene entry for this moment yet: it plays with defaults (every tracked person, the ball, a default camera)."
-      : `- A scene entry already exists for this moment (below). Replace it with a better one; keep what is right in it.${keptStyle(existing)}\n\n\`\`\`json\n${JSON.stringify(withoutSummary(existing), null, 1)}\n\`\`\``,
+      : `- A scene entry already exists for this moment (below, with the words an earlier run wrote taken out: the 3D no longer draws them). Replace it with a better one; keep what is right in it.${keptStyle(existing)}\n\n\`\`\`json\n${JSON.stringify(withoutWords(withoutSummary(existing)), null, 1)}\n\`\`\``,
     "",
     "## Files here",
     "",

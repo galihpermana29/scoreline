@@ -96,10 +96,12 @@ One entry per 3D moment the video plays, in time order (`index` is the order; `d
   - `keys`: raw camera keys of an older entry (agent), each with `t`, `times`, `source`.
   - `transition`: the entry's fade and fly overrides (agent), or null.
   - `default`: set when the moment has no shots or keys (the 3D holds the broadcast camera's angle).
-- `title`, `header`: the 3D's captions (agent), or null; `panel` and `inset`: `{value, author}` (the info card and the footage inset).
+- `title`, `header`: always null since the 3D stopped drawing the agent's words (ticket scl-7rb.18, `docs/clip-scene3d-format.md` "Words in the 3D"): the 3D shows its own default captions. `panel` and `inset`: `{value, author}` (the info card and the footage inset).
 - `teams`, `identities`: who is who (agent): team names and kit colours, track ids with shirt numbers and labels.
 - `events`: `{author, kind, by, to, label, tone, foot, t, times, source}`: `t` is the first moment the 3D reaches it, `times` every one (a replay shows it again).
-- `callouts`, `rings`, `measurements`, `metrics`, `marks`: the scene's items with their own fields; `from` and `to` are where they show in the video (while the 3D is on screen and its clock is inside their stretch), `shows` the stretches one by one (a replay shows them again), `source` their stretch in clip seconds.
+- `callouts`: always empty (no name chips are drawn, ticket scl-7rb.18).
+- `rings`, `measurements`, `metrics`, `marks`: the scene's items with their own fields; `from` and `to` are where they show in the video (while the 3D is on screen and its clock is inside their stretch), `shows` the stretches one by one (a replay shows them again), `source` their stretch in clip seconds.
+  Their words are data, not on screen: a mark's `text`, a measurement's or a metric's `label` and an event's or identity's `label` are never drawn (a distance or speed shows its measured number, a metric only its number on the info card); a mark that replaces one of the person's drawings shows that drawing's own words and on-screen note.
   Track ids refer to the clip's tracking (`<id>.tracking.json`), which does not travel with the zip; `identities` names the ones that matter.
 - `pacing`: the scene's own slow stretches, freezes and replays: `{author, kind, rate | hold, source, label, from, to, shows}`.
 - `hideDrawings`: the clip-edit drawings the agent left out of this moment (`{author, ids}`), or null; `corrections`: the agent's track `merge`s and `hide`s, or null.

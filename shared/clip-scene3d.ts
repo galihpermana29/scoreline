@@ -121,7 +121,8 @@ export type Mark = {
   drawing?: string;
 };
 
-export type Metric = { from: number; to: number; value: string; unit?: string; label: string; tone?: Tone };
+/** A headline number on the info card. Its `label` is kept as data but never drawn (ticket scl-7rb.18: the 3D carries no words but the person's own). */
+export type Metric = { from: number; to: number; value: string; unit?: string; label?: string; tone?: Tone };
 
 /**
  * An analysis camera: orbiting `target` (pitch metres) at `distance` metres, `height` metres up, from `angle`
@@ -587,7 +588,7 @@ export type BeatMoment = {
   hud: number;
   /** "in" = broadcast -> the opening shot (p: 0..1 through the move, not eased), "out" = back to the broadcast camera, "analysis" = the moment's own camera. */
   flight: { phase: "broadcast-in" | "in" | "analysis" | "out" | "broadcast-out"; p: number };
-  /** The speed caption: "REAL TIME", "0.5× SPEED", "FREEZE", "REPLAY" or the pace's own label. */
+  /** The speed caption: "REAL TIME", "0.5× SPEED", "FREEZE" or "REPLAY"; a pace's own `label` is not drawn (ticket scl-7rb.18). */
   speed: string;
   frozen: boolean;
   rate: number;
@@ -684,7 +685,7 @@ export const momentBeats = (range: { from: number; to: number }, entry?: MomentS
     const at = points[index]!;
     while (freezeIndex < freezes.length && Math.abs(freezes[freezeIndex]!.at - at) <= EPSILON) {
       const freeze = freezes[freezeIndex]!;
-      push({ kind: "hold", at, outFrom: out, outTo: out + freeze.hold, label: freeze.label ?? "FREEZE" });
+      push({ kind: "hold", at, outFrom: out, outTo: out + freeze.hold, label: "FREEZE" });
       freezeIndex += 1;
     }
     const next = points[index + 1];
@@ -692,7 +693,7 @@ export const momentBeats = (range: { from: number; to: number }, entry?: MomentS
     const mid = (at + next) / 2;
     const slow = slows.find((candidate) => mid >= candidate.from && mid <= candidate.to);
     const rate = slow?.rate ?? 1;
-    push({ kind: "play", srcFrom: at, srcTo: next, rate, replay: false, outFrom: out, outTo: out + (next - at) / rate, label: slow?.label ?? speedLabel(rate) });
+    push({ kind: "play", srcFrom: at, srcTo: next, rate, replay: false, outFrom: out, outTo: out + (next - at) / rate, label: speedLabel(rate) });
   }
   for (const replay of replays) {
     if (replay.to - replay.from <= EPSILON) continue;
@@ -704,7 +705,7 @@ export const momentBeats = (range: { from: number; to: number }, entry?: MomentS
       replay: true,
       outFrom: out,
       outTo: out + (replay.to - replay.from) / replay.rate,
-      label: replay.label ?? (replay.rate >= 1 ? "REPLAY" : `REPLAY · ${replay.rate}×`),
+      label: replay.rate >= 1 ? "REPLAY" : `REPLAY · ${replay.rate}×`,
     });
   }
   // The flight out starts where the story ended: the moment's last frame.
@@ -1219,7 +1220,7 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
     if (metric["unit"] !== undefined && (typeof metric["unit"] !== "string" || metric["unit"].length > 8)) {
       ctx.problems.push({ path: `${itemPath}.unit`, message: 'must be a short unit, like "m" or "s"' });
     }
-    text(ctx, metric["label"], `${itemPath}.label`, true);
+    text(ctx, metric["label"], `${itemPath}.label`, false);
     tone(ctx, metric["tone"], `${itemPath}.tone`);
   });
 
@@ -1353,6 +1354,43 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
     const length = momentBeats(range, value as unknown as MomentScene).duration;
     if (length > MAX_MOMENT_OUTPUT) ctx.problems.push({ path: `${path}.pacing`, message: `makes this moment ${Math.round(length)}s long; at most ${MAX_MOMENT_OUTPUT}s` });
   }
+};
+
+/**
+ * The agent writes no words into the 3D (ticket scl-7rb.18): the only words
+ * a 3D moment shows are the person's own (shape notes shown on screen, their
+ * text and tag shapes). The renderer already draws no scene-entry text; this
+ * refuses an entry the director agent saves (`PUT .../scene3d/moment`) that
+ * still carries any, so its words cannot sit in the document unseen.
+ * Identity labels and event labels stay allowed: they are data (who is who,
+ * what happened) that the editor and the edited video's notes read, never
+ * drawn. Paths are entry-relative (`callouts`, `marks[2].text`).
+ */
+export const agentTextProblems = (entry: unknown): SceneProblem[] => {
+  if (!isObject(entry)) return [];
+  const problems: SceneProblem[] = [];
+  const words = "the 3D carries no words from the agent: only the person's own notes and text shapes";
+  if (entry["title"] !== undefined) problems.push({ path: "title", message: `must be left out; ${words}` });
+  if (entry["header"] !== undefined) problems.push({ path: "header", message: `must be left out; ${words}` });
+  if (Array.isArray(entry["callouts"]) && entry["callouts"].length > 0) problems.push({ path: "callouts", message: `must be left out (no name chips); ${words}` });
+  const each = (key: string, check: (item: Record<string, unknown>, path: string) => void): void => {
+    const items = entry[key];
+    if (Array.isArray(items)) items.forEach((item, index) => isObject(item) && check(item, `${key}[${index}]`));
+  };
+  each("marks", (mark, path) => {
+    if (mark["kind"] === "label") problems.push({ path: `${path}.kind`, message: `cannot be "label" (a label mark is only words); ${words}` });
+    else if (mark["text"] !== undefined) problems.push({ path: `${path}.text`, message: `must be left out: draw the shape without words; ${words}` });
+  });
+  each("measurements", (measurement, path) => {
+    if (measurement["label"] !== undefined) problems.push({ path: `${path}.label`, message: `must be left out: a distance or speed shows its measured number only; ${words}` });
+  });
+  each("metrics", (metric, path) => {
+    if (metric["label"] !== undefined) problems.push({ path: `${path}.label`, message: `must be left out: the card shows the number only; ${words}` });
+  });
+  each("pacing", (pace, path) => {
+    if (pace["label"] !== undefined) problems.push({ path: `${path}.label`, message: `must be left out; ${words}` });
+  });
+  return problems;
 };
 
 /**

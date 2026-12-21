@@ -39,7 +39,7 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { starterEdit, validateClipEdit, type ClipEdit, type EditProblem } from "../shared/clip-edit.js";
-import { emptyScene3d, validateScene3d, type Scene3d, type SceneProblem } from "../shared/clip-scene3d.js";
+import { agentTextProblems, emptyScene3d, validateScene3d, type Scene3d, type SceneProblem } from "../shared/clip-scene3d.js";
 import { runProcess, type ClipDescription } from "./recorder.js";
 import { storedZip, zipLength, type ZipEntry } from "./zip.js";
 
@@ -167,6 +167,9 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
         ? { from: (entry as { from: number }).from, to: (entry as { to: number }).to }
         : null;
     if (span === null) return { kind: "invalid", problems: [{ path: "", message: "must be one moment entry, an object with from and to in source seconds" }] };
+    // The agent writes no words into the 3D (ticket scl-7rb.18).
+    const words = agentTextProblems(entry);
+    if (words.length > 0) return { kind: "invalid", problems: words };
     const kept = found.scene.moments.filter((moment) => moment.to <= span.from + 1e-6 || moment.from >= span.to - 1e-6);
     const moments = [...kept, entry as Scene3d["moments"][number]].sort((a, b) => a.from - b.from);
     const at = moments.indexOf(entry as Scene3d["moments"][number]);

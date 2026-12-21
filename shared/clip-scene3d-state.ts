@@ -432,7 +432,8 @@ export const prepareMoment = (input: MomentInput): Prepared => {
     moves: [],
     opening: { name: null, at: () => broadcastIn ?? poseFromOrbit({ target: [52.5, 34], distance: 40, height: 20, angle: 0 }) },
     events: [...(entry?.events ?? [])].sort((a, b) => a.t - b.t),
-    header: entry?.header ?? [],
+    // The 3D carries no words from the agent (ticket scl-7rb.18): an entry's own header and title are not drawn.
+    header: [],
     ball,
     drawings,
     shotDrawings,
@@ -978,15 +979,6 @@ const separate = (figures: Figure[]): void => {
 
 const toneColour = (tone: Tone | RingTone | undefined): string => (tone === "mistake" ? STYLE.red : tone === "focus" ? STYLE.focus : STYLE.green);
 
-const capital = (word: string): string => word.charAt(0).toUpperCase() + word.slice(1);
-
-const nameOf = (prepared: Prepared, track: number | null): string => {
-  if (track === null) return "";
-  const person = prepared.personOf.get(track);
-  if (person === undefined) return `#${track}`;
-  return person.label ?? (person.number !== null ? `No. ${person.number}` : `#${person.id}`);
-};
-
 export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => {
   const { input } = prepared;
   const { entry, range } = input;
@@ -1016,7 +1008,8 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
       joints,
       foot,
       head,
-      label: person.number ?? person.label,
+      // No head labels (ticket scl-7rb.18): the number is on the solid player's back, the names stay data.
+      label: null,
       focus: person.focus,
       body: {
         at: pitchToWorld(body.at),
@@ -1072,19 +1065,8 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
     if (p !== null) rings.push({ centre: pitchToWorld(p, 0.02), radius: 1.3, colour: toneColour(ring.tone) });
   }
 
+  // The agent writes no words into the 3D (ticket scl-7rb.18): an entry's callout chips are never drawn.
   const callouts: DrawnCallout[] = [];
-  for (const callout of active(entry?.callouts)) {
-    const person = prepared.personOf.get(callout.track);
-    const figure = person === undefined ? undefined : figures.find((candidate) => candidate.id === person.id);
-    if (figure === undefined || person === undefined) continue;
-    callouts.push({
-      anchor: [figure.head[0], figure.head[1] + 0.35, figure.head[2]],
-      number: person.number,
-      name: callout.text ?? person.label ?? (person.number !== null ? `No. ${person.number}` : `#${person.id}`),
-      action: callout.action ?? null,
-      tone: callout.tone ?? "normal",
-    });
-  }
 
   const measures: DrawnMeasure[] = [];
   for (const measurement of active(entry?.measurements)) {
@@ -1098,7 +1080,8 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
         points: [pitchToWorld(a, 0.04), pitchToWorld(b, 0.04)],
         dashed: true,
         colour,
-        label: measurement.label ?? `${metres.toFixed(1)} m`,
+        // The measured number only: an entry's own words are not drawn (ticket scl-7rb.18).
+        label: `${metres.toFixed(1)} m`,
         sub: null,
         labelAt: pitchToWorld(lerp2(a, b, 0.5), 0.04),
         dot: true,
@@ -1108,7 +1091,7 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
       const speed = person === undefined ? null : speedAt(prepared, person, t);
       const p = person === undefined ? null : positionAt(prepared, person, t);
       if (speed === null || p === null) continue;
-      measures.push({ points: [], dashed: false, colour, label: measurement.label ?? `${(speed * 3.6).toFixed(0)} km/h`, sub: null, labelAt: pitchToWorld(p, 0), dot: false });
+      measures.push({ points: [], dashed: false, colour, label: `${(speed * 3.6).toFixed(0)} km/h`, sub: null, labelAt: pitchToWorld(p, 0), dot: false });
     } else {
       const person = prepared.personOf.get(measurement.track);
       if (person === undefined) continue;
@@ -1118,7 +1101,7 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
         if (p !== null) path.push(pitchToWorld(p, 0.03));
       }
       if (path.length < 2) continue;
-      measures.push({ points: path, dashed: true, colour, label: measurement.label ?? null, sub: null, labelAt: measurement.label !== undefined ? path[path.length - 1]! : null, dot: true });
+      measures.push({ points: path, dashed: true, colour, label: null, sub: null, labelAt: null, dot: true });
     }
   }
 
@@ -1145,19 +1128,17 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
   }
 
   const metricEntry = active(entry?.metrics).at(-1);
-  const metric = metricEntry === undefined ? null : { value: metricEntry.value, unit: metricEntry.unit ?? "", label: metricEntry.label, tone: metricEntry.tone ?? "normal" };
+  // The card's number only: the metric's words are not drawn (ticket scl-7rb.18).
+  const metric = metricEntry === undefined ? null : { value: metricEntry.value, unit: metricEntry.unit ?? "", label: "", tone: metricEntry.tone ?? "normal" };
 
   const events = prepared.events;
   let current = -1;
   events.forEach((event, index) => {
     if (event.t <= t + 1e-6) current = index;
   });
-  const rows = events.map((event) => ({
-    label: event.label ?? capital(event.kind),
-    who: nameOf(prepared, event.by),
-    t: event.t,
-    tone: event.tone ?? (event.kind === "mistake" ? "mistake" : "normal"),
-  }));
+  // The events still tick the card's timeline, but the event log's words are not drawn (ticket scl-7rb.18).
+  const ticks = events.map((event) => ({ t: event.t, tone: (event.tone ?? (event.kind === "mistake" ? "mistake" : "normal")) as Tone }));
+  const rows: SceneState["log"]["rows"] = [];
 
   return {
     pose,
@@ -1174,9 +1155,9 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
     measures,
     marks,
     metric,
-    timeline: { from: range.from, to: range.to, now: t, ticks: rows.map((row) => ({ t: row.t, tone: row.tone })), speed: at.speed },
+    timeline: { from: range.from, to: range.to, now: t, ticks, speed: at.speed },
     log: { rows, current, total: rows.length },
-    header: { stats: prepared.header, title: entry?.title ?? "3D REPLAY · SAME MOMENT" },
+    header: { stats: prepared.header, title: "3D REPLAY · SAME MOMENT" },
     inset: { show: entry?.inset !== false, label: input.insetLabel },
     panel: entry?.panel === true,
     look: prepared.look,
@@ -1248,6 +1229,7 @@ const markAt = (prepared: Prepared, mark: Mark, t: number): DrawnMark | null => 
   }
   const colour = markColour(mark);
   const shape: GroundShape = mark.kind === "zone" ? "area" : mark.kind;
+  const replaced = mark.drawing === undefined ? undefined : prepared.shotDrawings.find((drawing) => drawing.id === mark.drawing);
   return drawnShape(shape, places, mark.radius ?? null, {
     colour,
     width: 4,
@@ -1256,9 +1238,10 @@ const markAt = (prepared: Prepared, mark: Mark, t: number): DrawnMark | null => 
     fillOpacity: 0.2,
     opacity: 1,
     markers: false,
-    text: mark.text?.trim() || null,
-    // A mark that replaces a person's drawing keeps the note they chose to show on it (ticket scl-7rb.13).
-    note: mark.drawing === undefined ? null : (prepared.shotDrawings.find((drawing) => drawing.id === mark.drawing && drawing.noteOnScreen)?.note ?? null),
+    // No words of the agent's (ticket scl-7rb.18): a mark that replaces a person's drawing keeps that drawing's own words (a tag's or a text's),
+    // and the note they chose to show on it (ticket scl-7rb.13); any other mark is drawn without words, and a label mark not at all.
+    text: replaced?.text ?? null,
+    note: replaced !== undefined && replaced.noteOnScreen ? replaced.note : null,
   });
 };
 
