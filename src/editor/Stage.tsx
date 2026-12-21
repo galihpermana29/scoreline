@@ -93,6 +93,8 @@ type Props = {
   setCalibrationUi: (ui: CalibrationUi) => void;
   /** The 3D preview's orbit mode: while on, the 3D is drawn through this hand-moved camera and the stage's gestures move it. */
   freeCamera: FreeCamera;
+  /** Inside a 3D moment, the person picked the footage (the 3D / Footage switch): the footage shows instead of the 3D, playing or not. */
+  footage: boolean;
 };
 
 const HANDLE_R = 6;
@@ -124,6 +126,7 @@ export const Stage = ({
   calibrationUi,
   setCalibrationUi,
   freeCamera,
+  footage,
 }: Props) => {
   const threeRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -142,7 +145,7 @@ export const Stage = ({
   // The whole uncropped frame: while placing the camera zoom or fitting the pitch calibration.
   const fullFrame = selection?.kind === "camera" || selection?.kind === "pitch";
   // Inside a 3D moment, paused, editing on the footage: the 3D steps aside for the footage frame of its instant.
-  const footageIn3d = !playing && (tool.gesture !== "none" || fullFrame);
+  const footageIn3d = footage || (!playing && (tool.gesture !== "none" || fullFrame));
   const aspect = clipSize.width / clipSize.height;
   const live = useRef({ doc, timeline, selection, size, moments3d, clipSize, fullFrame, footageIn3d, playing, change, seal, aspect });
   live.current = { doc, timeline, selection, size, moments3d, clipSize, fullFrame, footageIn3d, playing, change, seal, aspect };

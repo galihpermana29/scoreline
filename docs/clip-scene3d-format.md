@@ -80,7 +80,7 @@ Entries must not overlap each other.
 | `metrics` | list | The big headline number on the info card (below). |
 | `shots` | list | The camera as named shots: push-in, tactical-high, behind-goal and so on (below). Preferred. |
 | `camera` | list | The camera as raw keys (below); an entry has `shots` or `camera`, not both. |
-| `shotsBy` | `"person"` | A person set the `shots` in the editor's Shot list: the director agent keeps them unless a note inside the moment asks it to redo the camera. Written by the editor; left out otherwise. |
+| `shotsBy` | `"person"` | A person set the `shots` in the editor (its Camera POV lane, see "Camera POVs"): the director agent keeps them unless a note inside the moment asks it to redo the camera. Written by the editor; left out otherwise. |
 | `pacing` | list | Slow motion, freezes and replays inside the 3D play (below). |
 | `marks` | list | Arrows, lines, zones, circles and labels on the grass (below). |
 | `hideDrawings` | list of ids | Clip-edit drawings (their item `id`) not to draw inside this moment (below). |
@@ -301,16 +301,31 @@ A `custom` shot's `view` is an orbit, the same shape as a raw key: it looks at `
 
 Every camera that stands beyond the pitch is kept above the stands' tiers, so no shot looks out from inside a stand.
 
-#### The Shot list (the editor)
+#### Camera POVs (the editor)
 
-Each 3D moment's Inspector panel has a Shot list: a person adds a shot at the playhead, picks its framing from live thumbnails of the moment, its target (a player by their scene label or track id, the ball, or a drawn shape), its move and seconds, and reorders (each shot keeps its time and swaps its framing) or deletes shots.
+In the editor a moment's `shots` are its camera POVs, and they live on the timeline: under the 3D row, a Camera POV lane exists only beneath each 3D bar, and each shot is a marker on it (a custom angle in yellow, the others in teal).
+The lane's + (or "Add a POV" in the 3D moment's panel) adds a POV at the playhead; dragging a marker moves its time inside the moment (never closer than 0.06 s to another POV); clicking it selects it and puts the playhead where its camera has arrived; Delete removes it.
+An entry with raw `camera` keys and no shots shows those keys as faint ticks; the first POV a person adds replaces them.
 Every change is written into the moment's latest saved entry at once (created when the moment has none, holding only `from`, `to`, `shots` and `shotsBy`), with `"shotsBy": "person"`, raw `camera` keys dropped, and the entry's `from`/`to` widened when a shot lies outside them; the preview, `/clips/<id>/3d` and the render follow it.
+Like the Look and Players pickers, these writes go to the scene, not the clip edit, so the clip edit's Undo does not step back through them.
+
+The POVs belong to their 3D bar.
+Moving the bar (same length) carries them by the same offset; resizing it keeps their times, drops those left outside and clips the one still in effect at the new start onto it; deleting the bar deletes them; the editor says how many went, and Undo of the bar's change brings them back (with their `shotsBy`).
+These keep `shotsBy` as it was (moving an agent's camera with its moment does not make it the person's), and an entry holding only the person's styling and POVs follows the bar's range exactly, while an agent's story keeps its range (its times are the footage's) and only widens to hold the POVs.
+
+A selected POV fills the Inspector: on top, pinned there while the rest of the panel scrolls, the POV from above - the 105 x 68 pitch, the players and the ball where they are when its camera has arrived, and the camera as an icon with its view cone (the cone's angle is the lens's horizontal field of view at the clip's aspect).
+Dragging the camera moves where it stands, dragging the cross moves what it looks at, dragging the dot on the cone's edge zooms, and the Height slider raises or lowers it from 0.3 m to 120 m; any of these turns the POV into a `custom` shot holding exactly that camera (keeping its time, move and seconds), and the 3D preview follows while dragging.
+Below it, the framing grid (live thumbnails of every shot at the POV's time; hovering one draws a dashed cone where that shot would stand), the target (a player by their scene label or track id, the ball, or a drawn shape), the goal, an orbit's degrees, the move and its seconds, and the time.
+A POV whose camera never arrives (the moves before it run past the end of the play) says so.
 
 The editor's 3D preview has an Orbit mode for the angle that is hard to name: inside a 3D moment, Orbit hands the 3D camera to the person, starting from what the 3D shows at the playhead.
 Drag turns round what the camera looks at, Shift-drag pans across the grass, scroll (or a trackpad pinch) moves closer or further; Alt + arrows turn, Alt + Shift + arrows pan and Alt + - / = zoom from the keyboard; Reset returns to the 3D's own camera at the playhead.
-"Use this angle" writes that camera as a `custom` shot at the playhead (a shot already within 0.06 s of the playhead becomes the custom angle, keeping its time, move and seconds; the button reads "Update angle" when that shot is already custom), saved like every other Shot list change.
-A custom shot's row in the Shot list offers "Adjust in preview" (the preview goes to the shot's time in Orbit mode, starting from its stored angle) and "Update angle" (stores the preview's current camera into it).
+"Use this angle" writes that camera as a `custom` POV at the playhead (a POV already within 0.06 s of the playhead becomes the custom angle, keeping its time, move and seconds; the button reads "Update angle" when that POV is already custom) and selects it.
+A custom POV's panel offers "Adjust in preview" (the preview goes to the POV in Orbit mode, starting from its stored angle) and "Update angle" (stores the preview's current camera into it).
 Orbit mode only changes the preview; leaving it returns to the scene's camera.
+
+While the playhead is inside a 3D bar, the stage's bar switches between the 3D and the clip's own footage at that instant (playing or paused); each moment remembers the pick, and the default is the 3D once the moment is tracked, else the footage with a "Not tracked yet" hint instead of an empty 3D pitch.
+The switch only changes the editor's view: the edited video always plays the 3D.
 
 When the moment's range no longer matches its directed entry (the moment was moved or widened after the agent ran), the editor says so on the moment and offers asking the agent again; meanwhile the shots apply where they lie, and the camera holds the broadcast view before the first one.
 

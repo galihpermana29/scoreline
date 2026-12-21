@@ -234,7 +234,8 @@ export type CameraEffect =
 export type ShotCamera = { name: ShotName | null; at: (scene: number, local?: number) => CameraPose };
 
 /** One camera move of the plan: output seconds [start, end] from one shot's camera to another's. */
-export type CameraMove = { start: number; end: number; from: ShotCamera; to: ShotCamera; kind: ShotTransition };
+/** One camera move between shots, in the moment's output seconds; `shot`: the shot it moves to. */
+export type CameraMove = { start: number; end: number; from: ShotCamera; to: ShotCamera; kind: ShotTransition; shot?: CameraShot };
 
 export type SceneState = {
   pose: CameraPose;
@@ -723,11 +724,29 @@ const planCamera = (prepared: Prepared): void => {
     const kind = moveKind(current.name, shot.shot, shot.transition);
     const end = start + moveSeconds(kind, shot.shot, shot.duration);
     const to = shotCamera(prepared, shot, { previous: current.at(beatAt(beats, start).scene, start), local: start });
-    prepared.moves.push({ start, end, from: current, to, kind });
+    prepared.moves.push({ start, end, from: current, to, kind, shot });
     current = to;
     // An orbit holds the camera until it has circled.
     free = shot.shot === "orbit" ? Math.max(end, start + orbitSeconds(shot.duration)) : end;
   }
+};
+
+/**
+ * When the camera has arrived at one of the moment's shots (ticket
+ * scl-7rb.14, the editor's POV lane): the moment's output seconds at the end
+ * of the move into it (the opening shot: the end of the fly in), or null
+ * when the shot is not taken (pushed past the play's end by the moves
+ * before it). `shot` must be one of the entry's own shots (compared by
+ * time and name).
+ */
+export const shotArrival = (prepared: Prepared, shot: Pick<CameraShot, "t" | "shot">): number | null => {
+  const { range, entry } = prepared.input;
+  const opening = openingShot(range, entry);
+  if (opening !== undefined && Math.abs(opening.t - shot.t) < 1e-6 && opening.shot === shot.shot) {
+    return prepared.beats.beats.find((beat) => beat.kind === "fly-in")?.outTo ?? null;
+  }
+  const move = prepared.moves.find((candidate) => candidate.shot !== undefined && Math.abs(candidate.shot.t - shot.t) < 1e-6 && candidate.shot.shot === shot.shot);
+  return move === undefined ? null : move.end;
 };
 
 /** Turns a camera round the world's up axis through its own position (a pan) by `degrees`. */

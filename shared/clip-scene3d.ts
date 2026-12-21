@@ -265,7 +265,7 @@ export type MomentScene = {
   /** Named shots; an entry has `shots` or raw `camera` keys, not both. */
   shots?: CameraShot[];
   /**
-   * `"person"`: a person set the shots in the editor's Shot list, so the
+   * `"person"`: a person set the shots in the editor (its Camera POV lane), so the
    * director agent keeps them unless a note inside the moment asks it to
    * redo the camera.
    */
@@ -341,6 +341,93 @@ export const withMomentStyle = (scene: Scene3d, moment: Pick<Moment3d, "from" | 
   const created: MomentScene = { from: moment.from, to: moment.to, ...style, ...(style.shots !== undefined && style.shots.length > 0 ? { shotsBy: "person" as const } : {}) };
   if (created.shots?.length === 0) delete created.shots;
   return { ...scene, moments: [...scene.moments, created].sort((a, b) => a.from - b.from) };
+};
+
+/** The fields of an entry that only style the moment (the editor's pickers and POV lane write an entry holding nothing else). */
+export const STYLE_ONLY_FIELDS: ReadonlySet<string> = new Set(["from", "to", "look", "players", "grass", "shots", "shotsBy"]);
+
+/** Whether an entry holds only a person's styling and camera (no story tied to the footage's own times). */
+export const styleOnlyEntry = (entry: MomentScene): boolean => Object.keys(entry).every((key) => STYLE_ONLY_FIELDS.has(key));
+
+/** Shots in time order, each at least this far after the one before (validated). */
+export const SHOT_MIN_GAP = 0.06;
+
+/**
+ * A 3D moment's camera POVs (its `shots`, ticket scl-7rb.14) after the
+ * moment's range changed in the editor: a moved moment (same length)
+ * carries them along by the same offset; a resized one keeps their times.
+ * Then every POV outside the new range goes, except the one still in
+ * effect at the new start, which is clipped onto it (so the camera the
+ * moment opens on stays the one it had there). Answers the new list and
+ * how many POVs were dropped.
+ */
+export const shotsAfterRangeChange = (
+  shots: readonly CameraShot[],
+  before: { from: number; to: number },
+  after: { from: number; to: number },
+): { shots: CameraShot[]; dropped: number } => {
+  const moved = Math.abs(after.to - after.from - (before.to - before.from)) < 1e-6;
+  const shift = moved ? after.from - before.from : 0;
+  const sorted = [...shots].sort((a, b) => a.t - b.t).map((shot) => (shift === 0 ? shot : { ...shot, t: round3(shot.t + shift) }));
+  const inside = sorted.filter((shot) => shot.t >= after.from - 1e-6 && shot.t <= after.to + 1e-6);
+  const before0 = sorted.filter((shot) => shot.t < after.from - 1e-6);
+  const carried = before0[before0.length - 1];
+  const kept = [...inside];
+  if (carried !== undefined && !inside.some((shot) => shot.t - after.from < SHOT_MIN_GAP)) kept.unshift({ ...carried, t: round3(after.from) });
+  return { shots: kept, dropped: sorted.length - kept.length };
+};
+
+/**
+ * The scene with one 3D moment's shots replaced (the POV lane: the moment
+ * moved, was resized or deleted). The moment's entry is the one that
+ * matched it at `before` (its range before the change), else the one
+ * matching `after`. `shotsBy` is kept as it was (moving an agent's camera
+ * along with its moment does not make it the person's). An entry holding
+ * only styling follows the moment exactly; an agent's story keeps its
+ * range (its times are the footage's), widened to hold every shot. With no
+ * entry, a non-empty list makes one holding just the shots as the
+ * person's. `by` restores a remembered owner along with the shots (an undo
+ * bringing back POVs that a delete had cleared, `shotsBy` and all).
+ */
+export const withMomentShots = (
+  scene: Scene3d,
+  before: { from: number; to: number },
+  after: { from: number; to: number },
+  shots: readonly CameraShot[],
+  by?: { shotsBy: MomentScene["shotsBy"] },
+): Scene3d => {
+  const entry = sceneFor(scene, before) ?? sceneFor(scene, after);
+  const sorted = [...shots].sort((a, b) => a.t - b.t);
+  if (entry === undefined) {
+    if (sorted.length === 0) return scene;
+    const created: MomentScene = { from: after.from, to: after.to, shots: sorted, ...(by === undefined || by.shotsBy !== undefined ? { shotsBy: "person" as const } : {}) };
+    return { ...scene, moments: [...scene.moments, created].sort((a, b) => a.from - b.from) };
+  }
+  const next: MomentScene = { ...entry };
+  if (sorted.length === 0) {
+    delete next.shots;
+    delete next.shotsBy;
+  } else {
+    next.shots = sorted;
+    delete next.camera;
+    if (by !== undefined) {
+      if (by.shotsBy === undefined) delete next.shotsBy;
+      else next.shotsBy = by.shotsBy;
+    }
+  }
+  if (styleOnlyEntry(entry)) {
+    next.from = after.from;
+    next.to = after.to;
+  }
+  for (const shot of sorted) {
+    // A target pinned to an instant (`{track, at}`) keeps its footage time: the entry must still hold it.
+    const pinned = shot.target !== undefined && "track" in shot.target && shot.target.at !== undefined ? [shot.target.at] : [];
+    for (const t of [shot.t, ...pinned]) {
+      next.from = Math.min(next.from, t);
+      next.to = Math.max(next.to, t);
+    }
+  }
+  return { ...scene, moments: scene.moments.map((candidate) => (candidate === entry ? next : candidate)).sort((a, b) => a.from - b.from) };
 };
 
 export const emptyScene3d = (clipId: string): Scene3d => ({ version: SCENE3D_VERSION, clipId, moments: [] });

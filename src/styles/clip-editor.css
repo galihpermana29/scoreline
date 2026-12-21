@@ -1615,3 +1615,267 @@ kbd {
   color: var(--label);
   font: var(--style-subhead);
 }
+
+/* ---------- camera POVs (ticket scl-7rb.14) ---------- */
+
+/* The Camera POV lane: it exists only under each 3D bar. */
+.ce-tl-row.is-pov .ce-tl-label {
+  justify-content: space-between;
+  padding-right: 6px;
+}
+
+.ce-tl-add {
+  min-width: 20px;
+  height: 20px;
+  padding: 0 4px;
+  border-radius: 5px;
+  background: var(--fill);
+  color: var(--label);
+  font: 600 13px/1 var(--font);
+}
+
+.ce-tl-add:hover {
+  background: var(--fill-selected);
+}
+
+.ce-tl-povzone {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  border-radius: 5px;
+  background: color-mix(in srgb, #2ed3b7 9%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, #2ed3b7 30%, transparent);
+}
+
+.ce-tl-pov {
+  position: absolute;
+  top: 50%;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 16px;
+  margin: -8px 0 0 -9px;
+  border-radius: 4px;
+  background: #2ed3b7;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55);
+  color: #000;
+  cursor: grab;
+}
+
+.ce-tl-pov svg {
+  fill: currentColor;
+}
+
+.ce-tl-pov.is-custom {
+  background: #ffd60a;
+}
+
+.ce-tl-pov.is-selected {
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.55),
+    0 0 0 3px var(--focus-ring);
+}
+
+.ce-tl-pov.is-out {
+  opacity: 0.35;
+}
+
+.ce-tl-povraw {
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: color-mix(in srgb, #2ed3b7 55%, transparent);
+  pointer-events: none;
+}
+
+/* The 3D / Footage switch, at the start of the stage's camera bar. */
+.ce-view-switch {
+  display: inline-flex;
+  gap: 2px;
+}
+
+.ce-view-switch button[aria-checked="true"] {
+  background: #fff;
+  color: #000;
+}
+
+.ce-view-switch button[aria-checked="true"]:hover {
+  background: rgba(255, 255, 255, 0.86);
+}
+
+.ce-orbit-divider {
+  width: 1px;
+  height: 18px;
+  margin: 0 3px;
+  background: rgba(255, 255, 255, 0.25);
+}
+
+/* The camera bar takes the stage's top-left; the stage flag moves below it. */
+.ce-orbit-bar ~ .ce-stage-flag,
+.ce-stage-flag:has(~ .ce-orbit-bar) {
+  top: 52px;
+}
+
+.ce-pov {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  min-width: 0;
+}
+
+/* The POV from above: the pitch, the players, the camera and its view cone. Its box dissolves into the POV panel so the pitch
+   can stay pinned at the inspector's top while the shot grid and fields scroll under it (hovering a shot draws its cone there). */
+.ce-cone {
+  display: contents;
+}
+
+.ce-cone-pitch {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: block;
+  width: 100%;
+  max-height: 260px;
+  border-radius: 8px;
+  box-shadow: 0 -8px 0 0 var(--bg), 0 6px 0 0 var(--bg);
+  touch-action: none;
+  user-select: none;
+}
+
+.ce-cone-surround {
+  fill: #1c1d1f;
+}
+
+.ce-cone-grass {
+  fill: #3a3c3e;
+}
+
+.ce-cone-line {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.7);
+  stroke-width: 0.35;
+}
+
+.ce-cone-spot {
+  fill: rgba(255, 255, 255, 0.7);
+}
+
+.ce-cone-goal {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.7);
+  stroke-width: 0.35;
+}
+
+.ce-cone-fill {
+  fill: color-mix(in srgb, #ffd60a 22%, transparent);
+  cursor: grab;
+}
+
+.ce-cone-edge {
+  fill: none;
+  stroke: #ffd60a;
+  stroke-width: 0.45;
+  pointer-events: none;
+}
+
+.ce-cone-sight {
+  fill: none;
+  stroke: #ffd60a;
+  stroke-width: 0.3;
+  stroke-dasharray: 1.2 1;
+  pointer-events: none;
+}
+
+.ce-cone-ghost path {
+  fill: none;
+  stroke: #64d2ff;
+  stroke-width: 0.45;
+  stroke-dasharray: 1.6 1.2;
+}
+
+.ce-cone-ghost circle {
+  fill: #64d2ff;
+}
+
+.ce-cone-person circle {
+  stroke: rgba(0, 0, 0, 0.75);
+  stroke-width: 0.3;
+  pointer-events: none;
+}
+
+.ce-cone-person .ce-cone-focus {
+  fill: none;
+  stroke: #ffd60a;
+  stroke-width: 0.5;
+}
+
+.ce-cone-ball {
+  fill: #fff;
+  stroke: #000;
+  stroke-width: 0.25;
+  pointer-events: none;
+}
+
+.ce-cone-handle {
+  fill: #ffd60a;
+  stroke: #000;
+  stroke-width: 0.35;
+  cursor: ew-resize;
+}
+
+.ce-cone-aim {
+  cursor: move;
+}
+
+.ce-cone-aim circle {
+  fill: rgba(0, 0, 0, 0.35);
+  stroke: #ffd60a;
+  stroke-width: 0.5;
+}
+
+.ce-cone-aim path {
+  fill: none;
+  stroke: #ffd60a;
+  stroke-width: 0.4;
+}
+
+.ce-cone-camera {
+  cursor: grab;
+}
+
+.ce-cone-camera rect,
+.ce-cone-camera path {
+  fill: #ffd60a;
+  stroke: #000;
+  stroke-width: 0.35;
+}
+
+.ce-cone-pitch.is-dragging,
+.ce-cone-pitch.is-dragging * {
+  cursor: grabbing;
+}
+
+.ce-cone-height .ce-field-control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ce-cone-height input[type="range"] {
+  flex: 1;
+  min-width: 0;
+}
+
+.ce-cone-value {
+  min-width: 42px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.ce-cone-readout {
+  margin: 0;
+}

@@ -1,6 +1,8 @@
 import type { ClipEdit } from "../../shared/clip-edit";
 import { beatAt, localAtScene, orbitSeconds, sceneFor, type CameraShot, type Scene3d } from "../../shared/clip-scene3d";
-import { prepareMoment, sceneStateAt, shotCamera, type Prepared, type SceneState } from "../../shared/clip-scene3d-state";
+import { prepareMoment, sceneStateAt, shotArrival, shotCamera, type Prepared, type SceneState } from "../../shared/clip-scene3d-state";
+import { worldToPitch, type CameraPose } from "../../shared/clip-camera3d";
+import type { Vec2 } from "../../shared/clip-pitch";
 import type { GrassLook } from "../../shared/clip-grass";
 import type { ClipTracking } from "../../shared/clip-tracking";
 import type { Moment } from "../../shared/clip-timeline";
@@ -18,6 +20,19 @@ export type ClipLook = { width: number; height: number; fps: number; insetLabel:
 
 /** The key a moment's tracking slice is stored under. */
 export const sliceKey = (from: number, to: number): string => `${from.toFixed(3)}-${to.toFixed(3)}`;
+
+/**
+ * One camera POV of a 3D moment seen from above (the editor's view cone,
+ * ticket scl-7rb.14): the camera it settles on, when it has arrived (the
+ * moment's own output seconds; null when the shot is not taken), and the
+ * players and ball on the pitch at the POV's time.
+ */
+export type PovPlan = {
+  pose: CameraPose;
+  arrival: number | null;
+  people: { id: number; at: Vec2; colour: string; label: string | null }[];
+  ball: Vec2 | null;
+};
 
 export class Moments3d {
   private edit: Pick<ClipEdit, "camera" | "pitch" | "pitches" | "items" | "time"> | null = null;
@@ -113,6 +128,35 @@ export class Moments3d {
     const camera = shotCamera(prepared, shot, { previous: state.pose, local });
     const at = shot.shot === "orbit" ? local + orbitSeconds(shot.duration) / 2 : local;
     return { ...state, pose: camera.at(state.scene, at), effect: null, hud: 0, alpha: 1 };
+  }
+
+  /**
+   * A POV of the moment's entry from above: the camera of `shot` (an orbit at
+   * its start) at the instant it has arrived, and who stands where then.
+   * Null before the clip edit is loaded.
+   */
+  povPlan(from: number, to: number, shot: CameraShot): PovPlan | null {
+    const prepared = this.preparedFor(from, to);
+    if (prepared === null) return null;
+    const arrival = shotArrival(prepared, shot);
+    const local = arrival ?? localAtScene(prepared.beats, Math.min(to, Math.max(from, shot.t)));
+    const state = sceneStateAt(prepared, beatAt(prepared.beats, local));
+    // A shot the moment takes: exactly the camera the preview and the render show once it has arrived.
+    const pose = arrival !== null ? state.pose : shotCamera(prepared, shot, { previous: state.pose, local }).at(state.scene, local);
+    return {
+      pose,
+      arrival,
+      people: state.figures.map((figure) => ({ id: figure.id, at: worldToPitch(figure.body.at), colour: figure.colour, label: figure.label })),
+      ball: state.ball === null ? null : worldToPitch(state.ball),
+    };
+  }
+
+  /** Whether the moment's tracking is loaded and measured anything inside it (the editor's 3D / Footage default). */
+  isTracked(from: number, to: number): boolean {
+    const tracking = this.slices.get(sliceKey(from, to));
+    if (tracking === null || tracking === undefined) return false;
+    const fps = tracking.analysis.fps;
+    return tracking.tracks.length > 0 && tracking.frames.some((frame) => frame.i / fps >= from - 1e-6 && frame.i / fps <= to + 1e-6);
   }
 
   /** Who and what a shot can frame inside a moment: its tracked people (their scene label, else the track id) and its drawings on the pitch. */

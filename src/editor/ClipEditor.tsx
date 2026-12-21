@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { cameraAt, MOMENT3D_SECONDS, round3, round4, SLOW_RATES, type CameraKeyframe, type ClipEdit, type Freeze, type Style, type TimeEffect } from "../../shared/clip-edit";
-import { emptyScene3d, sceneFor, withMomentStyle, type MomentStyle, type Scene3d } from "../../shared/clip-scene3d";
-import { buildTimeline, playheadSource } from "../../shared/clip-timeline";
+import { emptyScene3d, sceneFor, shotsAfterRangeChange, styleOnlyEntry, withMomentShots, withMomentStyle, type CameraShot, type MomentScene, type MomentStyle, type Scene3d } from "../../shared/clip-scene3d";
+import { buildTimeline, playheadSource, type TimelinePiece } from "../../shared/clip-timeline";
 import { saveClipEdit } from "../api/clipEdit";
 import { fetchGrass, fetchScene3d, fetchTrackingSlice, saveScene3d } from "../api/scene3d";
 import { Moments3d } from "../scene3d/runtime";
@@ -14,7 +14,7 @@ import { addKeyframeAt, duplicateItem, removeTimeEffect, updateItem, useEditStat
 import { Inspector, Swatches } from "./Inspector";
 import { FreeCamera } from "./freeCamera";
 import { RenderControl } from "./RenderControl";
-import { MIN_GAP, withCustomAngle } from "./ShotList";
+import { freeTime, MIN_GAP, pairRanges, rangeKey, withCustomAngle, type Range } from "./povs";
 import { Stage } from "./Stage";
 import { formatTime, Timeline } from "./Timeline";
 import { TOOLS, ToolGlyph, toolById, type ToolId } from "./tools";
@@ -31,6 +31,8 @@ import { TOOLS, ToolGlyph, toolById, type ToolId } from "./tools";
  * 3D drawing as the render (src/scene3d/), from the clip's 3D scene and
  * each moment's tracking. Desktop only.
  */
+
+type Piece3d = Extract<TimelinePiece, { kind: "3d" }>;
 
 type SaveState = { status: "saved" | "pending" | "saving" | "error"; message?: string };
 
@@ -79,15 +81,18 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
     setSceneTick((value) => value + 1);
     setTrackedTick((value) => value + 1);
   }, []);
-  // A 3D moment's Look or Players picker: the preview takes the choice at once, then it is written into the
-  // latest saved scene (so an agent's or another tab's entries are kept), one save at a time in click order.
-  const styleQueue = useRef<Promise<unknown>>(Promise.resolve());
-  const styleMoment = useCallback(
-    (moment: { from: number; to: number }, style: MomentStyle): Promise<string | null> => {
-      setScene3d((current) => withMomentStyle(current ?? emptyScene3d(clip.id), moment, style));
-      const run = styleQueue.current.then(async (): Promise<string | null> => {
+  // Every change to the 3D scene from the editor (the Look and Players pickers, the Camera POV lane and cone): the preview
+  // takes it at once; when persisted it is applied again to the latest saved scene (so an agent's or another tab's
+  // entries are kept) and saved, one save at a time in the order made. Each change is a pure transform, so applying it
+  // again on a fresh copy is safe.
+  const sceneQueue = useRef<Promise<unknown>>(Promise.resolve());
+  const updateScene = useCallback(
+    (transform: (scene: Scene3d) => Scene3d, persist = true): Promise<string | null> => {
+      setScene3d((current) => transform(current ?? emptyScene3d(clip.id)));
+      if (!persist) return Promise.resolve(null);
+      const run = sceneQueue.current.then(async (): Promise<string | null> => {
         try {
-          const next = withMomentStyle(await fetchScene3d(clip.id), moment, style);
+          const next = transform(await fetchScene3d(clip.id));
           const outcome = await saveScene3d(next);
           if (outcome.kind === "saved") {
             // The render status and the grass refresh as after an edit save (a finished render is now stale).
@@ -103,11 +108,17 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
           return `Not saved: ${error instanceof Error ? error.message : String(error)}`;
         }
       });
-      styleQueue.current = run;
+      sceneQueue.current = run;
       return run;
     },
     [clip.id],
   );
+  const styleMoment = useCallback(
+    (moment: { from: number; to: number }, style: MomentStyle): Promise<string | null> => updateScene((scene) => withMomentStyle(scene, moment, style)),
+    [updateScene],
+  );
+  // Bumped whenever a moment's tracking slice arrives (the 3D / Footage default reads it).
+  const [slicesTick, setSlicesTick] = useState(0);
   const pieces3d = timeline.pieces.flatMap((piece) => (piece.kind === "3d" ? [`${piece.from}|${piece.to}`] : [])).join(",");
   useEffect(() => {
     let cancelled = false;
@@ -115,7 +126,9 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
       if (piece.kind !== "3d") continue;
       fetchTrackingSlice(clip.id, piece.from, piece.to).then(
         (tracking) => {
-          if (!cancelled) moments3d.setTracking(piece.from, piece.to, tracking);
+          if (cancelled) return;
+          moments3d.setTracking(piece.from, piece.to, tracking);
+          setSlicesTick((value) => value + 1);
         },
         () => undefined,
       );
@@ -134,7 +147,6 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
   const [freeCamera] = useState(() => new FreeCamera());
   const orbitVersion = useSyncExternalStore(freeCamera.subscribe, freeCamera.snapshot);
   const orbitOn = orbitVersion >= 0 && freeCamera.on;
-  const [shotFocus, setShotFocus] = useState<{ t: number; serial: number } | null>(null);
   // The calibration tool's pin mode and pins: they belong to one calibration, so selecting another (or anything else) clears them.
   const [calibrationUi, setCalibrationUi] = useState<CalibrationUi>(NO_CALIBRATION_UI);
   const calibrationRef = selection?.kind === "pitch" ? selection.ref : null;
@@ -268,24 +280,185 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
     return () => window.clearTimeout(timer);
   }, [notice]);
 
-  // ---------- the 3D preview's camera ----------
+  // ---------- camera POVs (ticket scl-7rb.14): each 3D moment's shots, on the timeline's lane ----------
   /** The 3D moment under the playhead (its index in the clip edit's time effects), or -1. */
   const moment3dIndex = doc.time.findIndex((effect) => effect.kind === "3d" && now.source >= effect.from - 1e-6 && now.source <= effect.to + 1e-6);
   const found3d = moment3dIndex >= 0 ? doc.time[moment3dIndex] : undefined;
   const moment3d = found3d?.kind === "3d" ? found3d : undefined;
+  /** A 3D moment's POVs in time order (its scene entry's shots). */
+  const povsOf = useCallback(
+    (moment: number): CameraShot[] => {
+      const effect = doc.time[moment];
+      return effect?.kind === "3d" ? [...(sceneFor(scene3d, effect)?.shots ?? [])].sort((a, b) => a.t - b.t) : [];
+    },
+    [doc.time, scene3d],
+  );
+  /** The output timeline's piece of a 3D moment (its range inside the trim; none when trimmed away). */
+  const pieceOf = useCallback(
+    (moment: number): Piece3d | undefined => {
+      const effect = doc.time[moment];
+      if (effect?.kind !== "3d") return undefined;
+      return timeline.pieces.find((candidate): candidate is Piece3d => candidate.kind === "3d" && candidate.from >= effect.from - 1e-6 && candidate.to <= effect.to + 1e-6);
+    },
+    [doc.time, timeline],
+  );
+  /** The moment's range as the 3D draws it: inside the trim (the 3D's tracking and plans are keyed by it). */
+  const drawnRange = useCallback(
+    (moment: number): Range | null => {
+      const effect = doc.time[moment];
+      if (effect?.kind !== "3d") return null;
+      const piece = pieceOf(moment);
+      return piece === undefined ? { from: effect.from, to: effect.to } : { from: piece.from, to: piece.to };
+    },
+    [doc.time, pieceOf],
+  );
+  /** Selects a POV and puts the playhead where its camera has arrived (the start of its move when it is never reached). */
+  const openPov = useCallback(
+    (moment: number, index: number, shots?: CameraShot[]) => {
+      const list = shots ?? povsOf(moment);
+      const shot = list[index];
+      if (shot === undefined) return;
+      select({ kind: "pov", moment, index });
+      const piece = pieceOf(moment);
+      const arrival = piece === undefined ? null : moments3d.povPlan(piece.from, piece.to, shot)?.arrival;
+      if (piece !== undefined && arrival !== null && arrival !== undefined) clock.seekOutput(piece.outFrom + arrival);
+      else clock.seekSource(shot.t);
+    },
+    [povsOf, select, pieceOf, moments3d, clock],
+  );
+  /** Writes a moment's POVs as the person's (the preview at once; saved when `persist`), keeping POV `select` selected. */
+  const writePovs = useCallback(
+    (moment: number, shots: CameraShot[], options: { persist: boolean; select?: number | null } = { persist: true }): Promise<string | null> => {
+      const effect = doc.time[moment];
+      if (effect?.kind !== "3d") return Promise.resolve(null);
+      if (options.select !== undefined) select(options.select === null ? { kind: "time", index: moment } : { kind: "pov", moment, index: options.select });
+      return updateScene((scene) => withMomentStyle(scene, { from: effect.from, to: effect.to }, { shots: [...shots].sort((a, b) => a.t - b.t) }), options.persist);
+    },
+    [doc.time, select, updateScene],
+  );
+  /** A POV at the playhead (inside the 3D moment under it): the first free time at or after it, selected. */
+  const addPov = () => {
+    if (moment3d === undefined) {
+      flash("Put the playhead inside a 3D moment to add a camera POV there.");
+      return;
+    }
+    const shots = povsOf(moment3dIndex);
+    const t = freeTime(shots, now.source, { from: moment3d.from, to: moment3d.to });
+    if (t === null) {
+      flash("No room for another camera POV here: move the playhead.");
+      return;
+    }
+    const shot: CameraShot = { t, shot: "push-in" };
+    const next = [...shots, shot].sort((a, b) => a.t - b.t);
+    void writePovs(moment3dIndex, next, { persist: true, select: next.indexOf(shot) }).then((message) => {
+      if (message !== null) flash(message);
+    });
+  };
+  const removePov = (moment: number, index: number) => {
+    const shots = povsOf(moment);
+    if (shots[index] === undefined) return;
+    void writePovs(
+      moment,
+      shots.filter((_, at) => at !== index),
+      { persist: true, select: null },
+    ).then((message) => {
+      if (message !== null) flash(message);
+    });
+  };
+
+  // A 3D moment that moves takes its POVs along; resizing drops (and clips) those left outside; deleting it deletes them.
+  // Compared once the change has settled (a drag's end, an undo), against the ranges last synced; what a change drops is
+  // remembered by the range it had, so an undo back to that range brings it back.
+  const ranges3d: Range[] = doc.time.flatMap((effect) => (effect.kind === "3d" ? [{ from: effect.from, to: effect.to }] : [])).sort((a, b) => a.from - b.from);
+  const rangesKey = JSON.stringify(ranges3d);
+  const syncedRanges = useRef<Range[]>(ranges3d);
+  const dropped = useRef(new Map<string, { shots: CameraShot[]; shotsBy: MomentScene["shotsBy"] }>());
+  const latestScene = useRef(scene3d);
+  latestScene.current = scene3d;
+  const latestRanges = useRef(ranges3d);
+  latestRanges.current = ranges3d;
+  useEffect(() => {
+    const sync = () => {
+      const before = syncedRanges.current;
+      const after = latestRanges.current;
+      const scene = latestScene.current;
+      if (scene === null) return;
+      syncedRanges.current = after;
+      const { changed, removed, added } = pairRanges(before, after);
+      const transforms: ((scene: Scene3d) => Scene3d)[] = [];
+      let lost = 0;
+      let deleted = 0;
+      let restored = 0;
+      const restore = (range: Range, from: Range): boolean => {
+        const kept = dropped.current.get(rangeKey(range));
+        if (kept === undefined) return false;
+        dropped.current.delete(rangeKey(range));
+        transforms.push((current) => withMomentShots(current, from, range, kept.shots, { shotsBy: kept.shotsBy }));
+        restored += 1;
+        return true;
+      };
+      for (const [was, is] of changed) {
+        if (restore(is, was)) continue;
+        const entry = sceneFor(scene, was);
+        const shots = entry?.shots ?? [];
+        // Nothing to carry: no entry, or an agent's story without POVs (its range is the footage's, it stays).
+        if (entry === undefined || (shots.length === 0 && !styleOnlyEntry(entry))) continue;
+        const next = shotsAfterRangeChange(shots, was, is);
+        if (next.dropped > 0) {
+          dropped.current.set(rangeKey(was), { shots, shotsBy: entry.shotsBy });
+          lost += next.dropped;
+        }
+        transforms.push((current) => withMomentShots(current, was, is, next.shots));
+      }
+      for (const range of removed) {
+        const entry = sceneFor(scene, range);
+        const shots = entry?.shots ?? [];
+        if (shots.length === 0) continue;
+        dropped.current.set(rangeKey(range), { shots, shotsBy: entry?.shotsBy });
+        deleted += shots.length;
+        transforms.push((current) => withMomentShots(current, range, range, []));
+      }
+      for (const range of added) {
+        if ((sceneFor(scene, range)?.shots ?? []).length === 0) restore(range, range);
+      }
+      if (transforms.length === 0) return;
+      void updateScene((current) => transforms.reduce((acc, transform) => transform(acc), current)).then((message) => {
+        if (message !== null) flash(message);
+      });
+      const pov = (count: number) => `${count} camera POV${count === 1 ? "" : "s"}`;
+      if (deleted > 0) flash(`The 3D moment's ${pov(deleted)} went with it. Undo brings ${deleted === 1 ? "it" : "them"} back.`);
+      else if (lost > 0) flash(`${pov(lost)} outside the 3D moment ${lost === 1 ? "was" : "were"} dropped. Undo brings ${lost === 1 ? "it" : "them"} back.`);
+      else if (restored > 0) flash("The 3D moment's camera POVs are back.");
+    };
+    if (edit.settled) {
+      sync();
+      return;
+    }
+    // A change stream nobody sealed still syncs once it has been quiet for a moment.
+    const timer = window.setTimeout(sync, 1500);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rangesKey, edit.settled, scene3d === null]);
+
+  // ---------- 3D or footage inside a 3D moment ----------
+  // Each moment remembers the person's pick; by default it shows the 3D once tracked, else the footage (an untracked 3D is an empty pitch).
+  const [viewPicks, setViewPicks] = useState<Record<string, "3d" | "footage">>({});
+  const viewRange = moment3d === undefined ? null : drawnRange(moment3dIndex);
+  const tracked3d = viewRange !== null && slicesTick >= 0 && moments3d.isTracked(viewRange.from, viewRange.to);
+  const momentView: "3d" | "footage" = moment3d === undefined ? "3d" : (viewPicks[rangeKey(moment3d)] ?? (tracked3d ? "3d" : "footage"));
+  const footagePicked = now.inThree && momentView === "footage";
+
+  // ---------- the 3D preview's camera ----------
   const angleT = moment3d === undefined ? null : round3(Math.min(moment3d.to, Math.max(moment3d.from, now.source)));
-  const shotHere =
-    moment3d === undefined || angleT === null ? undefined : (sceneFor(scene3d, moment3d)?.shots ?? []).find((shot) => Math.abs(shot.t - angleT) < MIN_GAP);
-  /** "Use this angle": the orbit camera becomes a custom shot at the playhead (replacing a shot already there), saved like the Shot list's. */
+  const shotHere = moment3d === undefined || angleT === null ? undefined : povsOf(moment3dIndex).find((shot) => Math.abs(shot.t - angleT) < MIN_GAP);
+  /** "Use this angle": the orbit camera becomes a custom POV at the playhead (replacing a POV already there), selected. */
   const useAngle = () => {
     const view = freeCamera.captured();
     const effect = moment3d;
     if (view === null || effect === undefined) return;
     const t = round3(Math.min(effect.to, Math.max(effect.from, clock.moment().source)));
-    const placed = withCustomAngle(sceneFor(scene3d, effect)?.shots ?? [], t, view);
-    select({ kind: "time", index: moment3dIndex });
-    setShotFocus((current) => ({ t: placed.t, serial: (current?.serial ?? 0) + 1 }));
-    void styleMoment({ from: effect.from, to: effect.to }, { shots: placed.shots }).then((message) => {
+    const placed = withCustomAngle(povsOf(moment3dIndex), t, view);
+    void writePovs(moment3dIndex, placed.shots, { persist: true, select: placed.index }).then((message) => {
       if (message !== null) flash(message);
     });
   };
@@ -371,6 +544,9 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
       case "pitch":
         change(withoutCalibration(doc, selection.ref), { selection: null });
         return;
+      case "pov":
+        removePov(selection.moment, selection.index);
+        return;
     }
   };
   const setTrim = (edge: "start" | "end") => {
@@ -406,10 +582,16 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
   const onPlaced = useCallback(() => {
     if (clock.moment().three !== undefined) setToolId("select");
   }, [clock]);
-  const footageIn3d = now.inThree && !now.playing && (tool.gesture !== "none" || selection?.kind === "camera" || selection?.kind === "pitch");
+  const footageIn3d = now.inThree && (footagePicked || (!now.playing && (tool.gesture !== "none" || selection?.kind === "camera" || selection?.kind === "pitch")));
   const stageFlag = now.outside
     ? "Outside the trim · not in the edited video"
-    : footageIn3d
+    : footagePicked
+      ? tool.gesture !== "none"
+        ? `Drawing on the footage at ${formatTime(now.source)}`
+        : tracked3d
+          ? `The footage at ${formatTime(now.source)} · the edited video shows the 3D here`
+          : `Not tracked yet: showing the footage at ${formatTime(now.source)} · track this moment (Inspector) to see it in 3D`
+      : footageIn3d
       ? tool.gesture !== "none"
         ? `Drawing on the footage at ${formatTime(now.source)} · the 3D shows again once it is placed`
         : `Editing on the footage at ${formatTime(now.source)} · deselect to see the 3D`
@@ -548,41 +730,65 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
             calibrationUi={calibrationUi}
             setCalibrationUi={setCalibrationUi}
             freeCamera={freeCamera}
+            footage={footagePicked}
           />
           {stageFlag !== null ? <span className="ce-stage-flag">{stageFlag}</span> : null}
-          {now.inThree && !footageIn3d && moment3d !== undefined ? (
-            <div className="ce-orbit-bar" role="toolbar" aria-label="3D camera">
-              <button
-                type="button"
-                className={orbitOn ? "is-on" : undefined}
-                aria-pressed={orbitOn}
-                onClick={() => (orbitOn ? freeCamera.stop() : freeCamera.start())}
-                title="Set the 3D camera by hand: drag to turn round, Shift-drag to pan, scroll or pinch to zoom (Alt + arrows, Alt + Shift + arrows, Alt + - / =)"
-              >
-                <Icon name="orbit" size={14} /> Orbit
-              </button>
-              {orbitOn ? (
-                <>
-                  <button type="button" onClick={() => freeCamera.reset()} title="Back to the 3D's own camera at the playhead">
-                    Reset
+          {now.inThree && moment3d !== undefined ? (
+            <div className="ce-orbit-bar" role="toolbar" aria-label="3D moment view">
+              <span className="ce-view-switch" role="radiogroup" aria-label="Show">
+                {(["3d", "footage"] as const).map((value) => (
+                  <button
+                    key={value}
+                    type="button"
+                    role="radio"
+                    aria-checked={momentView === value}
+                    className={momentView === value ? "is-on" : undefined}
+                    onClick={() => {
+                      setViewPicks((current) => ({ ...current, [rangeKey(moment3d)]: value }));
+                      if (value === "footage") freeCamera.stop();
+                    }}
+                    title={value === "3d" ? "Show the 3D replay, as the edited video plays it" : "Show the clip's own footage at this instant"}
+                  >
+                    {value === "3d" ? "3D" : "Footage"}
                   </button>
+                ))}
+              </span>
+              {footageIn3d ? null : (
+                <>
+                  <span className="ce-orbit-divider" aria-hidden />
                   <button
                     type="button"
-                    className="is-primary"
-                    onClick={useAngle}
-                    title={
-                      shotHere === undefined
-                        ? "Add a shot at the playhead that holds exactly this view"
-                        : shotHere.shot === "custom"
-                          ? "Store this view as the custom angle at the playhead"
-                          : "Turn the shot at the playhead into exactly this view"
-                    }
+                    className={orbitOn ? "is-on" : undefined}
+                    aria-pressed={orbitOn}
+                    onClick={() => (orbitOn ? freeCamera.stop() : freeCamera.start())}
+                    title="Set the 3D camera by hand: drag to turn round, Shift-drag to pan, scroll or pinch to zoom (Alt + arrows, Alt + Shift + arrows, Alt + - / =)"
                   >
-                    {shotHere?.shot === "custom" ? "Update angle" : "Use this angle"}
+                    <Icon name="orbit" size={14} /> Orbit
                   </button>
-                  <span className="ce-orbit-hint">Drag to turn · Shift-drag to pan · scroll to zoom</span>
+                  {orbitOn ? (
+                    <>
+                      <button type="button" onClick={() => freeCamera.reset()} title="Back to the 3D's own camera at the playhead">
+                        Reset
+                      </button>
+                      <button
+                        type="button"
+                        className="is-primary"
+                        onClick={useAngle}
+                        title={
+                          shotHere === undefined
+                            ? "Add a camera POV at the playhead that holds exactly this view"
+                            : shotHere.shot === "custom"
+                              ? "Store this view as the custom angle of the POV at the playhead"
+                              : "Turn the POV at the playhead into exactly this view"
+                        }
+                      >
+                        {shotHere?.shot === "custom" ? "Update angle" : "Use this angle"}
+                      </button>
+                      <span className="ce-orbit-hint">Drag to turn · Shift-drag to pan · scroll to zoom</span>
+                    </>
+                  ) : null}
                 </>
-              ) : null}
+              )}
             </div>
           ) : null}
           {notice !== null ? (
@@ -647,7 +853,7 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
           calibrationUi={calibrationUi}
           setCalibrationUi={setCalibrationUi}
           freeCamera={freeCamera}
-          shotFocus={shotFocus}
+          povs={{ of: povsOf, range: drawnRange, write: writePovs, open: openPov, add: addPov, remove: removePov }}
         />
       </aside>
 
@@ -666,6 +872,14 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
           seal={seal}
           seek={seek}
           seekOutput={seekOutput}
+          scene={scene3d}
+          onPovOpen={openPov}
+          onPovMove={(moment, shots, index, persist) => {
+            void writePovs(moment, shots, { persist, select: index }).then((message) => {
+              if (message !== null) flash(message);
+            });
+          }}
+          onPovAdd={addPov}
         />
       </section>
     </div>

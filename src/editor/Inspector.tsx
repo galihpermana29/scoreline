@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ShotList } from "./ShotList";
+import { PovPanel, SHOT_LABELS } from "./PovPanel";
+import type { Range } from "./povs";
 import type { FreeCamera } from "./freeCamera";
 import type { Moments3d } from "../scene3d/runtime";
 import { MAX_NOTE } from "../../shared/clip-note";
-import { sceneFor, type MomentStyle, type PlayerStyle, type Scene3d, type SceneLook } from "../../shared/clip-scene3d";
+import { sceneFor, styleOnlyEntry, type CameraShot, type MomentStyle, type PlayerStyle, type Scene3d, type SceneLook } from "../../shared/clip-scene3d";
 import {
   fetchDirectStatus,
   fetchTrackStatus,
@@ -98,8 +99,22 @@ type Props = {
   setCalibrationUi: (ui: CalibrationUi) => void;
   /** The 3D preview's orbit mode (a custom shot re-opens and re-captures its angle there). */
   freeCamera: FreeCamera;
-  /** Bumped by the preview's "Use this angle": the Shot list opens the shot it wrote. */
-  shotFocus: { t: number; serial: number } | null;
+  /** The 3D moments' camera POVs (their scene entries' shots, ticket scl-7rb.14). */
+  povs: PovApi;
+};
+
+/** What the Inspector does with camera POVs; `moment` is a 3D moment's index in the clip edit's `time`. */
+export type PovApi = {
+  /** A moment's POVs in time order. */
+  of: (moment: number) => CameraShot[];
+  /** The moment's range as the 3D draws it (inside the trim). */
+  range: (moment: number) => Range | null;
+  write: (moment: number, shots: CameraShot[], options: { persist: boolean; select?: number | null }) => Promise<string | null>;
+  /** Selects a POV and puts the playhead where its camera has arrived. */
+  open: (moment: number, index: number) => void;
+  /** Adds a POV at the playhead (inside the 3D moment under it). */
+  add: () => void;
+  remove: (moment: number, index: number) => void;
 };
 
 const FILLABLE = new Set(["ellipse", "rect", "zone", "chain", "spotlight"]);
@@ -232,11 +247,52 @@ export const Inspector = (props: Props) => {
   if (selection?.kind === "camera" && doc.camera[selection.index] !== undefined) return <CameraPanel {...props} index={selection.index} />;
   if (selection?.kind === "time" && doc.time[selection.index] !== undefined) return <TimePanel {...props} index={selection.index} />;
   if (selection?.kind === "note" && doc.notes[selection.index] !== undefined) return <NotePanel {...props} index={selection.index} />;
+  if (selection?.kind === "pov") {
+    const shots = props.povs.of(selection.moment);
+    const range = props.povs.range(selection.moment);
+    if (shots[selection.index] !== undefined && range !== null) return <PovInspector {...props} moment={selection.moment} index={selection.index} shots={shots} range={range} />;
+    if (doc.time[selection.moment]?.kind === "3d") return <TimePanel {...props} index={selection.moment} />;
+  }
   if (selection?.kind === "pitch") {
     const calibration = calibrationOf(doc, selection.ref);
     if (calibration !== undefined) return <PitchPanel {...props} calibration={calibration} calRef={selection.ref} />;
   }
   return <EditPanel {...props} />;
+};
+
+/** A selected camera POV: its view cone on the pitch from above, its framing, target, move and time. */
+const PovInspector = (props: Props & { moment: number; index: number; shots: CameraShot[]; range: Range }) => {
+  const { doc, moment, index, shots, range, scene, moments3d, aspect, povs, seek, freeCamera, select } = props;
+  const effect = doc.time[moment]!;
+  const shot = shots[index]!;
+  return (
+    <div className="ce-panel">
+      <PanelHead
+        title={`Camera POV ${index + 1} of ${shots.length}`}
+        onDelete={() => povs.remove(moment, index)}
+        extra={
+          <button type="button" className="ce-mini" onClick={() => select({ kind: "time", index: moment })} title="The 3D moment this POV belongs to">
+            3D moment
+          </button>
+        }
+      />
+      <p className="ce-stat">
+        {SHOT_LABELS[shot.shot]} · {shot.t.toFixed(2)} s
+      </p>
+      <PovPanel
+        range={range}
+        shots={shots}
+        index={index}
+        entry={effect.kind === "3d" ? sceneFor(scene, effect) : undefined}
+        moments3d={moments3d}
+        aspect={aspect}
+        write={(next, options) => povs.write(moment, next, options)}
+        open={(at) => povs.open(moment, at)}
+        seek={seek}
+        freeCamera={freeCamera}
+      />
+    </div>
+  );
 };
 
 const PanelHead = ({ title, onDelete, extra }: { title: string; onDelete?: () => void; extra?: ReactNode }) => (
@@ -779,8 +835,6 @@ const PLAYER_OPTIONS: readonly { value: PlayerStyle; label: string }[] = [
   { value: "stick", label: "Stick" },
 ];
 
-/** The fields of an entry that only style the moment (the Look and Players pickers write an entry holding nothing else). */
-const STYLE_ONLY = new Set(["from", "to", "look", "players", "grass", "shots", "shotsBy"]);
 
 const LOOK_HELP: Record<SceneLook, string> = {
   grey: "A dark-grey analysis pitch, so the cut from the footage clearly reads as entering the 3D analysis.",
@@ -788,7 +842,7 @@ const LOOK_HELP: Record<SceneLook, string> = {
   studio: "The earlier dark-navy dashboard world.",
 };
 
-const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, scene, onTracked, onDirected, styleMoment, moments3d, now, seek, aspect, freeCamera, shotFocus }: Props & { index: number }) => {
+const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, scene, onTracked, onDirected, styleMoment, now, povs }: Props & { index: number }) => {
   const effect = doc.time[index]!;
   const [status, setStatus] = useState<TrackStatus | null>(null);
   const [mac, setMac] = useState<MacWorker>({ connected: false, name: null });
@@ -838,7 +892,7 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
   const percent = running ? Math.round(status.progress * 100) : 0;
   // The agent's entry no longer spans the moment (the moment was moved or widened after it ran).
   const mismatch =
-    entry !== undefined && !Object.keys(entry).every((key) => STYLE_ONLY.has(key)) && (Math.abs(entry.from - effect.from) > 0.05 || Math.abs(entry.to - effect.to) > 0.05);
+    entry !== undefined && !styleOnlyEntry(entry) && (Math.abs(entry.from - effect.from) > 0.05 || Math.abs(entry.to - effect.to) > 0.05);
   const look = entry?.look ?? "grey";
   const players = entry?.players ?? "solid";
   const style = (next: MomentStyle) => {
@@ -870,18 +924,7 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
           {styleError}
         </p>
       ) : null}
-      <ShotList
-        from={effect.from}
-        to={effect.to}
-        now={now}
-        entry={entry}
-        moments3d={moments3d}
-        aspect={aspect}
-        save={(shots) => styleMoment({ from: effect.from, to: effect.to }, { shots })}
-        seek={seek}
-        freeCamera={freeCamera}
-        focus={shotFocus}
-      />
+      <PovSummary index={index} from={effect.from} to={effect.to} now={now} povs={povs} raw={entry?.camera?.length ?? 0} />
       <h3 className="ce-subhead">Tracking</h3>
       {running ? (
         <p className="ce-stat" role="status" aria-live="polite">
@@ -945,7 +988,7 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
       ) : null}
       <h3 className="ce-subhead">Scene</h3>
       <p className="ce-help">
-        {entry === undefined || Object.keys(entry).every((key) => STYLE_ONLY.has(key))
+        {entry === undefined || styleOnlyEntry(entry)
           ? "No scene story yet: drawn with defaults (every tracked player, the ball and a default camera). Callouts, events and measurements come from the clip's 3D scene (docs/clip-scene3d-format.md)."
           : `Scene entry${entry.title !== undefined ? ` "${entry.title}"` : ""}: ${entry.callouts?.length ?? 0} callouts, ${entry.events?.length ?? 0} events, ${entry.measurements?.length ?? 0} measurements.`}
       </p>
@@ -965,6 +1008,44 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
       <a className="ce-wide" href={browsePath({ kind: "clip-3d", id: clipId })} target="_blank" rel="noreferrer">
         Open the 3D viewer
       </a>
+    </div>
+  );
+};
+
+/** A 3D moment's camera POVs in the moment panel: what they are, each one a button that opens it, and adding one at the playhead. */
+const PovSummary = ({ index, from, to, now, povs, raw }: { index: number; from: number; to: number; now: number; povs: PovApi; raw: number }) => {
+  const shots = povs.of(index);
+  const inside = now >= from - 1e-6 && now <= to + 1e-6;
+  return (
+    <div className="ce-shots">
+      <h3 className="ce-subhead">Camera POVs</h3>
+      <p className="ce-help">
+        {shots.length === 0
+          ? raw > 0
+            ? `The agent set this moment's camera with ${raw} raw camera key${raw === 1 ? "" : "s"}. Adding a POV replaces them with your POVs.`
+            : "The 3D camera holds one analysis view. Add a POV at each beat to change the angle there: it sits on the Camera POV lane under the 3D bar, and selecting it shows its camera with a view cone on the pitch."
+          : "Each POV sets the 3D camera from its time on. Drag a POV on the Camera POV lane to move it; select it to set its angle."}
+      </p>
+      {shots.length > 0 ? (
+        <ol className="ce-shot-list">
+          {shots.map((shot, at) => (
+            <li key={`${shot.t}-${at}`} className="ce-shot">
+              <div className="ce-shot-row">
+                <button type="button" className="ce-shot-name" onClick={() => povs.open(index, at)}>
+                  <span className="ce-shot-time">{shot.t.toFixed(2)} s</span>
+                  <span>{SHOT_LABELS[shot.shot]}</span>
+                </button>
+                <button type="button" className="ce-mini is-destructive" aria-label={`Delete POV ${at + 1}`} onClick={() => povs.remove(index, at)}>
+                  ✕
+                </button>
+              </div>
+            </li>
+          ))}
+        </ol>
+      ) : null}
+      <button type="button" className="ce-wide" onClick={povs.add} disabled={!inside} title={inside ? undefined : "Put the playhead inside this 3D moment first"}>
+        {inside ? `Add a POV at ${round3(Math.min(to, Math.max(from, now))).toFixed(2)} s` : "Add a POV at the playhead"}
+      </button>
     </div>
   );
 };

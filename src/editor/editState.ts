@@ -34,6 +34,11 @@ export type Selection =
    * `ref` 0 is the document's `pitch`, `ref` n the n-th entry of `pitches` (see calibrationRefs).
    */
   | { kind: "pitch"; ref: number }
+  /**
+   * One camera POV of a 3D moment (ticket scl-7rb.14): `moment` is the 3D moment's index in the document's `time`,
+   * `index` the POV's place in that moment's shots (time order). POVs live in the 3D scene, not the clip edit.
+   */
+  | { kind: "pov"; moment: number; index: number }
   | null;
 
 type State = {
@@ -114,6 +119,8 @@ const keepSelection = (selection: Selection, doc: ClipEdit): Selection => {
       return selection.index < doc.notes.length ? selection : null;
     case "pitch":
       return calibrationOf(doc, selection.ref) !== undefined ? selection : null;
+    case "pov":
+      return doc.time[selection.moment]?.kind === "3d" ? selection : null;
   }
 };
 
@@ -135,7 +142,8 @@ export const useEditState = (initial: ClipEdit) => {
   const undo = useCallback(() => dispatch({ type: "undo" }), []);
   const redo = useCallback(() => dispatch({ type: "redo" }), []);
   const seal = useCallback(() => dispatch({ type: "seal" }), []);
-  return { ...state, canUndo: state.past.length > 0, canRedo: state.future.length > 0, change, select, undo, redo, seal };
+  // `settled`: no stream of changes (a drag, a slider move) is still folding into one undo step.
+  return { ...state, settled: state.coalesce === null, canUndo: state.past.length > 0, canRedo: state.future.length > 0, change, select, undo, redo, seal };
 };
 
 // ---------- document operations (pure) ----------

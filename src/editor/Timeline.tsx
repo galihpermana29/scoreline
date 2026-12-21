@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { attachedAt, MAX_FREEZE_HOLD, MIN_TRIM_SECONDS, round3, type ClipEdit, type TimeEffect } from "../../shared/clip-edit";
 import { holdStartAt, type Timeline as OutputTimeline } from "../../shared/clip-timeline";
+import { sceneFor, type CameraShot, type Scene3d } from "../../shared/clip-scene3d";
 import { moveFreeze, shiftItemTime, type Selection } from "./editState";
+import { freeTime } from "./povs";
+import { SHOT_LABELS } from "./PovPanel";
 import { Icon } from "../components/icons";
 import { KIND_LABEL } from "./tools";
 
@@ -21,6 +24,10 @@ import { KIND_LABEL } from "./tools";
  * playhead, camera keyframes, freezes and slow stretches, 3D moments,
  * notes (packed into sub-rows so close notes never overlap), and one lane
  * per drawing - its bar from `from` to `to`, its keyframes as diamonds.
+ * Under the 3D row, the Camera POV lane (ticket scl-7rb.14) exists only
+ * beneath each 3D bar: its markers are the moment's camera POVs (the 3D
+ * scene entry's shots); drag one to move its time, click to select it.
+ *
  * Everything drags (one undo step per drag) and snaps to the playhead,
  * freeze edges, the trim and other bars' ends. Ctrl/Cmd + wheel or a
  * trackpad pinch zooms around the pointer; - / + / Fit sit by the clock.
@@ -44,6 +51,14 @@ type Props = {
   seek: (source: number) => void;
   /** Puts the playhead on an output time (inside a freeze's hold). */
   seekOutput: (output: number) => void;
+  /** The clip's 3D scene: each 3D moment's camera POVs (null while loading). */
+  scene: Scene3d | null;
+  /** Selects a POV (by its 3D moment's index in `time` and its place in the moment's POVs) and shows its camera. */
+  onPovOpen: (moment: number, index: number) => void;
+  /** A POV was dragged: the moment's new POV list and where the dragged one is in it; `persist` on the drag's end. */
+  onPovMove: (moment: number, shots: CameraShot[], index: number, persist: boolean) => void;
+  /** Adds a POV at the playhead. */
+  onPovAdd: () => void;
 };
 
 type Drag =
@@ -54,7 +69,8 @@ type Drag =
   | { type: "camera"; index: number; key: string; moved: boolean; t: number }
   | { type: "freeze"; index: number; edge: "to" | "body"; grab: number; blockStart: number; base: ClipEdit; key: string; moved: boolean; startA: number }
   | { type: "effect"; index: number; edge: "from" | "to" | "body"; startT: number; base: TimeEffect; key: string; moved: boolean; t: number }
-  | { type: "note"; index: number; key: string; moved: boolean; t: number };
+  | { type: "note"; index: number; key: string; moved: boolean; t: number }
+  | { type: "pov"; moment: number; index: number; base: CameraShot[]; moved: boolean; t: number; last: { shots: CameraShot[]; index: number } | null };
 
 const LABEL_W = 150;
 const SNAP_PX = 6;
@@ -121,7 +137,7 @@ const tickStep = (pxPerSecond: number): number => [0.1, 0.2, 0.5, 1, 2, 5, 10, 1
 
 const noteLabel = (note: ClipEdit["notes"][number]): string => note.tags[0] ?? (note.text.trim() === "" ? "Note" : note.text.trim().slice(0, 18));
 
-export const Timeline = ({ doc, duration, now, output, outside, playing, timeline, selection, change, select, seal, seek, seekOutput }: Props) => {
+export const Timeline = ({ doc, duration, now, output, outside, playing, timeline, selection, change, select, seal, seek, seekOutput, scene, onPovOpen, onPovMove, onPovAdd }: Props) => {
   const scrollRef = useRef<HTMLDivElement>(null);
   const trackRef = useRef<HTMLDivElement>(null);
   const [viewWidth, setViewWidth] = useState(600);
@@ -304,6 +320,7 @@ export const Timeline = ({ doc, duration, now, output, outside, playing, timelin
     const camera = data("cam");
     const effect = data("effect");
     const note = data("note");
+    const pov = data("pov");
     const edge = (data("edge") ?? "body") as "from" | "to" | "body";
     if (trim === "start" || trim === "end") drag.current = { type: "trim", edge: trim, key };
     else if (keyframe !== null) {
@@ -333,6 +350,13 @@ export const Timeline = ({ doc, duration, now, output, outside, playing, timelin
         drag.current = { type: "freeze", index, edge: edge === "to" ? "to" : "body", grab: a - block.start, blockStart: block.start, base: doc, key, moved: false, startA: a };
       } else drag.current = { type: "effect", index, edge, startT: t, base, key, moved: false, t };
       select({ kind: "time", index });
+    } else if (pov !== null) {
+      const [moment = "0", index = "0"] = pov.split("|");
+      const effect = doc.time[Number(moment)];
+      if (effect?.kind !== "3d") return;
+      const base = [...(sceneFor(scene, effect)?.shots ?? [])].sort((x, y) => x.t - y.t);
+      if (base[Number(index)] === undefined) return;
+      drag.current = { type: "pov", moment: Number(moment), index: Number(index), base, moved: false, t, last: null };
     } else if (note !== null) {
       drag.current = { type: "note", index: Number(note), key, moved: false, t };
       select({ kind: "note", index: Number(note) });
@@ -474,6 +498,23 @@ export const Timeline = ({ doc, duration, now, output, outside, playing, timelin
         change({ ...doc, notes: doc.notes.map((note, index) => (index === current.index ? { ...note, t } : note)) }, { coalesce: current.key });
         return;
       }
+      case "pov": {
+        const t = timeAt(event.clientX);
+        if (Math.abs(t - current.t) < 0.01 && !current.moved) return;
+        current.moved = true;
+        const effect = doc.time[current.moment];
+        const shot = current.base[current.index];
+        if (effect?.kind !== "3d" || shot === undefined) return;
+        const others = current.base.filter((_, at) => at !== current.index);
+        const placed = freeTime(others, t, effect);
+        if (placed === null) return;
+        const moved = { ...shot, t: placed };
+        const shots = [...others, moved].sort((x, y) => x.t - y.t);
+        current.last = { shots, index: shots.indexOf(moved) };
+        onPovMove(current.moment, shots, current.last.index, false);
+        seek(placed);
+        return;
+      }
     }
   };
 
@@ -492,11 +533,14 @@ export const Timeline = ({ doc, duration, now, output, outside, playing, timelin
       } else if (current.type === "note") {
         const t = doc.notes[current.index]?.t;
         if (t !== undefined) seek(t);
+      } else if (current.type === "pov") {
+        onPovOpen(current.moment, current.index);
       } else if (current.type === "effect" || current.type === "freeze") {
         const effect = doc.time[current.index];
         if (effect !== undefined) seek(effect.kind === "freeze" ? effect.at : effect.from);
       }
     }
+    if (current.type === "pov" && current.moved && current.last !== null) onPovMove(current.moment, current.last.shots, current.last.index, true);
     seal();
   };
 
@@ -653,6 +697,69 @@ export const Timeline = ({ doc, duration, now, output, outside, playing, timelin
                 })}
               </div>
             </div>
+
+            {doc.time.some((effect) => effect.kind === "3d") ? (
+              <div className="ce-tl-row is-pov">
+                <div className="ce-tl-label">
+                  Camera POV
+                  <button
+                    type="button"
+                    className="ce-tl-add"
+                    onClick={onPovAdd}
+                    title="Add a camera POV at the playhead (inside a 3D moment)"
+                    aria-label="Add a camera POV at the playhead"
+                  >
+                    +
+                  </button>
+                </div>
+                <div className="ce-tl-track" data-lane-bg style={trackStyle}>
+                  {doc.time.map((effect, index) => {
+                    if (effect.kind !== "3d") return null;
+                    // While the 3D bar is being dragged, its POVs ride along (they are carried over once the drag ends).
+                    const dragging = drag.current;
+                    const base = dragging?.type === "effect" && dragging.index === index && dragging.base.kind === "3d" ? dragging.base : null;
+                    const was = base ?? effect;
+                    const carried = base !== null && Math.abs(base.to - base.from - (effect.to - effect.from)) < 1e-6 ? effect.from - base.from : 0;
+                    const entry = sceneFor(scene, was);
+                    const shots = [...(entry?.shots ?? [])].sort((a, b) => a.t - b.t);
+                    const raw = shots.length === 0 ? (entry?.camera ?? []) : [];
+                    return (
+                      <span key={index} className="ce-tl-povzone" style={{ left: xl(effect.from), width: Math.max(6, xf(effect.to) - xl(effect.from)) }}>
+                        {raw.map((key, at) =>
+                          key.t >= effect.from - 1e-6 && key.t <= effect.to + 1e-6 ? (
+                            <span
+                              key={`raw-${at}`}
+                              className="ce-tl-povraw"
+                              style={{ left: xf(key.t) - xl(effect.from) }}
+                              title={`A raw camera key of the agent's at ${formatTime(key.t)} (adding a POV replaces them)`}
+                            />
+                          ) : null,
+                        )}
+                        {shots.map((shot, at) => {
+                          const t = shot.t + carried;
+                          const out = t < effect.from - 1e-6 || t > effect.to + 1e-6;
+                          const picked = selection?.kind === "pov" && selection.moment === index && selection.index === at;
+                          return (
+                            <span
+                              key={`${shot.t}-${at}`}
+                              data-pov={`${index}|${at}`}
+                              className={`ce-tl-pov${picked ? " is-selected" : ""}${out ? " is-out" : ""}${shot.shot === "custom" ? " is-custom" : ""}`}
+                              style={{ left: xf(t) - xl(effect.from) }}
+                              title={`${SHOT_LABELS[shot.shot]} from ${formatTime(shot.t)}${out ? " - outside the 3D moment: dropped when you let go" : " - drag to move it, click to set its angle"}`}
+                            >
+                              <svg width="12" height="10" viewBox="0 0 12 10" aria-hidden>
+                                <rect x="0.5" y="2" width="7" height="6" rx="1.2" />
+                                <path d="M7.5 4 L11.5 2 L11.5 8 L7.5 6 Z" />
+                              </svg>
+                            </span>
+                          );
+                        })}
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
 
             <div className="ce-tl-row" style={{ height: noteRows * NOTE_ROW + 4 }}>
               <div className="ce-tl-label">Notes</div>
