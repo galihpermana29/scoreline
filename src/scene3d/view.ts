@@ -594,6 +594,18 @@ class Overlay {
         ctx.fill();
       }
     }
+    // A ball in the air casts a small round shadow straight below it, fainter and softer the higher it flies.
+    if (state.ballShadow !== null && state.ball !== null) {
+      const height = Math.max(0, state.ball[1] - 0.11);
+      const alpha = Math.max(0.12, 0.42 - height * 0.03);
+      const runs = this.polyline(this.groundCircle(state.ballShadow, 0.22 + Math.min(0.25, height * 0.02), 20));
+      ctx.fillStyle = this.daylight ? `rgba(${this.tone.shade}, ${alpha})` : `rgba(2, 6, 12, ${alpha})`;
+      for (const run of runs) {
+        ctx.beginPath();
+        run.forEach(([x, y], index) => (index === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
+        ctx.fill();
+      }
+    }
     for (const ring of state.rings) {
       const circle = this.groundCircle(ring.centre, ring.radius);
       const runs = this.polyline(circle);

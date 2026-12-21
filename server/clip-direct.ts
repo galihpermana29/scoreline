@@ -467,7 +467,7 @@ const drawingLines = (brief: DrawingsBrief): string[] => {
 const describeNote = (note: ClipEdit["notes"][number]): string => `- at ${note.t} s: "${note.text}"${note.tags.length > 0 ? ` (tags: ${note.tags.join(", ")})` : ""}`;
 
 /** The brief the agent starts from: the clip, the moment, the person's notes, the API. */
-/** The brief's reminder of what the person set in the editor (look, players, their shot list), which the new entry must carry unchanged. */
+/** The brief's reminder of what the person set in the editor (look, players, their shot list, their ball), which the new entry must carry unchanged. */
 const keptStyle = (entry: MomentScene): string => {
   const picked = [
     ...(entry.look !== undefined ? [`\`"look": "${entry.look}"\``] : []),
@@ -484,7 +484,17 @@ const keptStyle = (entry: MomentScene): string => {
     customs.length === 0
       ? ""
       : ` Their \`"custom"\` shot${customs.length === 1 ? "" : "s"} at ${customs.map((shot) => `${shot.t} s`).join(", ")} ${customs.length === 1 ? "is an angle" : "are angles"} they set by hand (in the 3D preview, or by dragging the POV's view cone on the pitch): keep ${customs.length === 1 ? "it" : "each"} with its \`"view"\` exactly as below even if you redo the other shots, unless a note asks you to change that angle.`;
-  return style + shots + custom;
+  const ball = entry.corrections;
+  const ballParts = [
+    ...((ball?.ball?.length ?? 0) > 0 ? [`\`"corrections.ball"\` (${ball!.ball!.length} key${ball!.ball!.length === 1 ? "" : "s"})`] : []),
+    ...((ball?.ballWith?.length ?? 0) > 0 ? [`\`"corrections.ballWith"\` (the ball at a player's feet)`] : []),
+    ...((ball?.ballAir?.length ?? 0) > 0 ? [`\`"corrections.ballAir"\` (the ball in the air)`] : []),
+  ];
+  const person =
+    entry.ballBy === "person" && ballParts.length > 0
+      ? ` The person corrected the ball themselves in the editor's Ball mode (\`"ballBy": "person"\`): carry ${ballParts.join(", ")} exactly as below (keys with their \`"image"\`) and \`"ballBy": "person"\` unchanged, add your other corrections (\`merge\`, \`hide\`) beside them, time passes and shots against that ball, and say in your summary that you kept their ball. Only when a note inside the moment asks you to redo the ball (for example "redo the ball", "fix the ball", "the ball is wrong") write your own ball keys instead, leave out \`"ballBy"\`, and say so.`
+      : "";
+  return style + shots + custom + person;
 };
 
 export const writeBrief = (args: {

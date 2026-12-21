@@ -1,8 +1,10 @@
 import type { ClipEdit } from "../../shared/clip-edit";
-import { beatAt, localAtScene, orbitSeconds, sceneFor, type CameraShot, type Scene3d } from "../../shared/clip-scene3d";
-import { prepareMoment, sceneStateAt, shotArrival, shotCamera, type Prepared, type SceneState } from "../../shared/clip-scene3d-state";
-import { worldToPitch, type CameraPose } from "../../shared/clip-camera3d";
-import type { Vec2 } from "../../shared/clip-pitch";
+import { beatAt, localAtScene, orbitSeconds, sceneFor, type CameraShot, type MomentBall, type Scene3d } from "../../shared/clip-scene3d";
+import { ballModelOf, prepareMoment, sceneStateAt, shotArrival, shotCamera, type Prepared, type SceneState } from "../../shared/clip-scene3d-state";
+import { pitchToWorld, projectPoint, worldToPitch, type CameraPose } from "../../shared/clip-camera3d";
+import { project, type Mat3, type Vec2 } from "../../shared/clip-pitch";
+import { groundMappingAt } from "../../shared/clip-ground";
+import { framePose, type Arc } from "../../shared/clip-ball";
 import type { GrassLook } from "../../shared/clip-grass";
 import type { ClipTracking } from "../../shared/clip-tracking";
 import type { Moment } from "../../shared/clip-timeline";
@@ -33,6 +35,25 @@ export type PovPlan = {
   people: { id: number; at: Vec2; colour: string; label: string | null }[];
   ball: Vec2 | null;
 };
+
+/**
+ * The ball of a 3D moment as the editor's Ball mode draws it on the footage
+ * frame at one instant (ticket scl-7rb.15), every point in that frame's
+ * picture units: the tracked samples around it (detected or filled in), the
+ * person's keys, and the ball the 3D draws (its path around the instant and
+ * where it is now), seen through that frame's camera with its height.
+ */
+export type BallOverlay = {
+  /** The instant (source seconds). */
+  t: number;
+  samples: { t: number; image: Vec2; detected: boolean }[];
+  keys: { index: number; t: number; image: Vec2 | null; height: number }[];
+  path: { t: number; image: Vec2; air: boolean }[];
+  now: { image: Vec2; height: number; source: "key" | "with" | "tracked" } | null;
+};
+
+/** A tracked person on one frame of a moment, for picking who has the ball on the footage. */
+export type BallPerson = { track: number; box: [number, number, number, number]; label: string };
 
 export class Moments3d {
   private edit: Pick<ClipEdit, "camera" | "pitch" | "pitches" | "items" | "time"> | null = null;
@@ -149,6 +170,91 @@ export class Moments3d {
       people: state.figures.map((figure) => ({ id: figure.id, at: worldToPitch(figure.body.at), colour: figure.colour, label: figure.label })),
       ball: state.ball === null ? null : worldToPitch(state.ball),
     };
+  }
+
+  /** The input a moment is prepared from (null before the clip edit is loaded), with `entry` replaced when given. */
+  private inputFor(from: number, to: number, entry?: ReturnType<typeof sceneFor>) {
+    if (this.edit === null) return null;
+    const key = sliceKey(from, to);
+    return {
+      range: { from, to },
+      entry: entry ?? sceneFor(this.scene, { from, to }),
+      tracking: this.slices.get(key) ?? null,
+      edit: this.edit,
+      aspect: this.look.width / this.look.height,
+      fps: this.look.fps,
+      insetLabel: this.look.insetLabel,
+      grass: this.grass.get(key) ?? null,
+    };
+  }
+
+  /** A moment's ball with every clicked key's spot solved from its picture point as the 3D will draw it (the stored `at`). */
+  resolveBall(from: number, to: number, ball: MomentBall): MomentBall {
+    const base = sceneFor(this.scene, { from, to }) ?? { from, to };
+    const input = this.inputFor(from, to, { ...base, corrections: { ...(base.corrections ?? {}), ball: ball.ball, ballWith: ball.ballWith, ballAir: ball.ballAir } });
+    if (input === null) return ball;
+    const model = ballModelOf(input);
+    return { ...ball, ball: model.keys.map((key) => ({ ...key, at: [Math.round(key.at[0] * 100) / 100, Math.round(key.at[1] * 100) / 100] as Vec2 })) };
+  }
+
+  /** A moment's air stretches with their peaks decided (the automatic ones computed). */
+  ballArcs(from: number, to: number): Arc[] {
+    return this.preparedFor(from, to)?.ball.arcs ?? [];
+  }
+
+  /** The footage frame's camera at source time t: its pitch -> picture mapping and the 3D pose fitted to it. */
+  private frameCamera(t: number): { toImage: Mat3; pose: CameraPose | null } | null {
+    if (this.edit === null) return null;
+    const mapping = groundMappingAt(this.edit, this.trackings(), t);
+    return mapping === null ? null : { toImage: mapping.toImage, pose: framePose(mapping.toImage, this.look.width / this.look.height) };
+  }
+
+  /** The ball of a moment on the footage frame at source time t (see BallOverlay), `window` seconds either side; null before anything is loaded. */
+  ballOverlay(from: number, to: number, t: number, window = 1): BallOverlay | null {
+    const prepared = this.preparedFor(from, to);
+    const camera = this.frameCamera(t);
+    if (prepared === null || camera === null) return null;
+    const aspect = this.look.width / this.look.height;
+    const seen = (at: Vec2, height: number): Vec2 | null =>
+      height < 0.01 || camera.pose === null ? project(camera.toImage, at) : projectPoint(camera.pose, aspect, pitchToWorld(at, height));
+    const tracking = this.slices.get(sliceKey(from, to)) ?? null;
+    const fps = prepared.analysisFps;
+    const samples = (tracking?.ball.samples ?? [])
+      .filter((sample) => Math.abs(sample.f / fps - t) <= window)
+      .map((sample) => ({ t: sample.f / fps, image: sample.image, detected: sample.source === "detected" }));
+    const model = prepared.ball;
+    const keys = model.keys.flatMap((key, index) => {
+      if (Math.abs(key.t - t) > window) return [];
+      const height = model.height(key.t);
+      return [{ index, t: key.t, image: key.image ?? seen(key.at, height), height }];
+    });
+    const path: BallOverlay["path"] = [];
+    const lo = Math.max(from, t - window);
+    const hi = Math.min(to, t + window);
+    for (let s = Math.ceil(lo * fps) / fps; s <= hi + 1e-6; s += 1 / fps) {
+      const at = model.at(s);
+      if (at === null) continue;
+      const height = model.height(s);
+      const image = seen(at, height);
+      if (image !== null) path.push({ t: s, image, air: height >= 0.05 });
+    }
+    const at = t >= from - 1e-6 && t <= to + 1e-6 ? model.at(t) : null;
+    const height = model.height(t);
+    const image = at === null ? null : seen(at, height);
+    const keysSpan = model.keys.length > 0 && t >= model.keys[0]!.t - 1e-6 && t <= model.keys[model.keys.length - 1]!.t + 1e-6;
+    const source = model.withAt(t) !== undefined ? "with" : keysSpan ? "key" : "tracked";
+    return { t, samples, keys, path, now: image === null ? null : { image, height, source } };
+  }
+
+  /** The tracked people of a moment on the analysis frame nearest t: their picture boxes and how the scene names them. */
+  ballPeople(from: number, to: number, t: number): BallPerson[] {
+    const prepared = this.preparedFor(from, to);
+    if (prepared === null) return [];
+    const f = Math.round(t * prepared.analysisFps);
+    return prepared.people.flatMap((person) => {
+      const sample = person.bySample.get(f) ?? person.bySample.get(f - 1) ?? person.bySample.get(f + 1);
+      return sample === undefined ? [] : [{ track: person.id, box: sample.box, label: person.label ?? (person.number !== null ? `No. ${person.number}` : `#${person.id}`) }];
+    });
   }
 
   /** Whether the moment's tracking is loaded and measured anything inside it (the editor's 3D / Footage default). */

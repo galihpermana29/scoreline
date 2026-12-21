@@ -1879,3 +1879,196 @@ kbd {
 .ce-cone-readout {
   margin: 0;
 }
+
+/* Ball mode (ticket scl-7rb.15): the ball on the footage, and its lane under the Camera POV lane. */
+.ce-stage.is-ball {
+  cursor: crosshair;
+}
+
+.ce-stage.is-picking {
+  cursor: pointer;
+}
+
+.ce-ball {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.ce-ball-path {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.75);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  filter: drop-shadow(0 0 1.5px rgba(0, 0, 0, 0.9));
+}
+
+.ce-ball-path.is-air {
+  stroke-dasharray: 5 4;
+}
+
+.ce-ball-sample {
+  fill: none;
+  stroke: rgba(200, 200, 200, 0.85);
+  stroke-width: 1.2;
+}
+
+.ce-ball-sample.is-detected {
+  fill: #2ed3b7;
+  stroke: rgba(0, 0, 0, 0.7);
+  stroke-width: 0.8;
+}
+
+.ce-ball-now circle {
+  fill: none;
+  stroke: #ffffff;
+  stroke-width: 2;
+  filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.95));
+}
+
+.ce-ball-now.is-with circle {
+  stroke: #2ed3b7;
+}
+
+.ce-ball-now text {
+  fill: #ffffff;
+  font: 600 12px/1 var(--font);
+  paint-order: stroke;
+  stroke: rgba(0, 0, 0, 0.85);
+  stroke-width: 3px;
+}
+
+.ce-ball-key-dot {
+  fill: #ffd60a;
+  stroke: rgba(0, 0, 0, 0.8);
+  stroke-width: 1.2;
+  opacity: 0.45;
+}
+
+.ce-ball-key.is-here .ce-ball-key-dot {
+  opacity: 1;
+}
+
+.ce-ball-key.is-selected .ce-ball-key-dot {
+  stroke: #ffffff;
+  stroke-width: 2;
+}
+
+.ce-ball-key-hit {
+  fill: transparent;
+  pointer-events: all;
+  cursor: grab;
+}
+
+.ce-ball-person rect {
+  fill: rgba(46, 211, 183, 0.08);
+  stroke: #2ed3b7;
+  stroke-width: 1.5;
+}
+
+.ce-ball-person text {
+  fill: #ffffff;
+  font: 600 11px/1 var(--font);
+  paint-order: stroke;
+  stroke: rgba(0, 0, 0, 0.85);
+  stroke-width: 3px;
+}
+
+.ce-tl-ballzone {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  border-radius: 5px;
+  background: color-mix(in srgb, #ffd60a 6%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, #ffd60a 24%, transparent);
+  cursor: text;
+}
+
+.ce-tl-ballspan {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: 4px;
+  background: color-mix(in srgb, #0a84ff 30%, transparent);
+  box-shadow: inset 0 0 0 1px #0a84ff;
+  pointer-events: none;
+}
+
+.ce-tl-ballwith,
+.ce-tl-ballair {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  overflow: hidden;
+  border-radius: 4px;
+  color: #000;
+  font: 600 10px/1 var(--font);
+  cursor: pointer;
+}
+
+.ce-tl-ballwith {
+  display: flex;
+  align-items: center;
+  padding: 0 4px;
+  background: #2ed3b7;
+  white-space: nowrap;
+}
+
+.ce-tl-ballair {
+  background: color-mix(in srgb, #bf5af2 35%, transparent);
+  box-shadow: inset 0 0 0 1px #bf5af2;
+}
+
+.ce-tl-ballair svg {
+  width: 100%;
+  height: 100%;
+}
+
+.ce-tl-ballair path {
+  fill: none;
+  stroke: #e0b0ff;
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+}
+
+.ce-tl-ballwith.is-selected,
+.ce-tl-ballair.is-selected {
+  box-shadow:
+    inset 0 0 0 1px rgba(0, 0, 0, 0.5),
+    0 0 0 2px var(--focus-ring);
+}
+
+.ce-tl-ballkey {
+  position: absolute;
+  top: 50%;
+  z-index: 1;
+  width: 10px;
+  height: 10px;
+  margin: -5px 0 0 -5px;
+  border-radius: 50%;
+  background: #ffd60a;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.6);
+  cursor: pointer;
+}
+
+.ce-tl-ballkey.is-agent {
+  background: #8e8e93;
+}
+
+.ce-tl-ballkey.is-selected {
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.6),
+    0 0 0 3px var(--focus-ring);
+}
+
+.ce-wide.is-on {
+  background: var(--fill-selected);
+  color: var(--label);
+}
+
+.ce-ball-times {
+  display: grid;
+  gap: 8px;
+}

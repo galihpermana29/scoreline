@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { PovPanel, SHOT_LABELS } from "./PovPanel";
+import { BallPartPanel, BallSpanPanel, BallSummary, type BallApi } from "./BallPanel";
 import type { Range } from "./povs";
 import type { FreeCamera } from "./freeCamera";
 import type { Moments3d } from "../scene3d/runtime";
@@ -101,6 +102,8 @@ type Props = {
   freeCamera: FreeCamera;
   /** The 3D moments' camera POVs (their scene entries' shots, ticket scl-7rb.14). */
   povs: PovApi;
+  /** The 3D moments' ball corrections (ticket scl-7rb.15). */
+  ball: BallApi;
 };
 
 /** What the Inspector does with camera POVs; `moment` is a 3D moment's index in the clip edit's `time`. */
@@ -252,6 +255,33 @@ export const Inspector = (props: Props) => {
     const range = props.povs.range(selection.moment);
     if (shots[selection.index] !== undefined && range !== null) return <PovInspector {...props} moment={selection.moment} index={selection.index} shots={shots} range={range} />;
     if (doc.time[selection.moment]?.kind === "3d") return <TimePanel {...props} index={selection.moment} />;
+  }
+  if (selection?.kind === "ball" || selection?.kind === "ball-span") {
+    const common = {
+      moment: selection.moment,
+      ball: props.ball,
+      moments3d: props.moments3d,
+      seek: props.seek,
+      select: props.select,
+      head: (title: string, onDelete?: () => void) => (
+        <PanelHead
+          title={title}
+          onDelete={onDelete}
+          extra={
+            <button type="button" className="ce-mini" onClick={() => props.select({ kind: "time", index: selection.moment })} title="The 3D moment this ball belongs to">
+              3D moment
+            </button>
+          }
+        />
+      ),
+    };
+    const panel =
+      selection.kind === "ball" ? (
+        <BallPartPanel {...common} part={selection.part} index={selection.index} />
+      ) : (
+        <BallSpanPanel {...common} from={selection.from} to={selection.to} />
+      );
+    if (props.ball.range(selection.moment) !== null) return panel;
   }
   if (selection?.kind === "pitch") {
     const calibration = calibrationOf(doc, selection.ref);
@@ -842,7 +872,7 @@ const LOOK_HELP: Record<SceneLook, string> = {
   studio: "The earlier dark-navy dashboard world.",
 };
 
-const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, scene, onTracked, onDirected, styleMoment, now, povs }: Props & { index: number }) => {
+const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, scene, onTracked, onDirected, styleMoment, now, povs, ball, seek }: Props & { index: number }) => {
   const effect = doc.time[index]!;
   const [status, setStatus] = useState<TrackStatus | null>(null);
   const [mac, setMac] = useState<MacWorker>({ connected: false, name: null });
@@ -925,6 +955,7 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
         </p>
       ) : null}
       <PovSummary index={index} from={effect.from} to={effect.to} now={now} povs={povs} raw={entry?.camera?.length ?? 0} />
+      <BallSummary moment={index} from={effect.from} to={effect.to} now={now} ball={ball} seek={seek} />
       <h3 className="ce-subhead">Tracking</h3>
       {running ? (
         <p className="ce-stat" role="status" aria-live="polite">

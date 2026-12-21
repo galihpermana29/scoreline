@@ -1,6 +1,21 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { cameraAt, MOMENT3D_SECONDS, round3, round4, SLOW_RATES, type CameraKeyframe, type ClipEdit, type Freeze, type Style, type TimeEffect } from "../../shared/clip-edit";
-import { emptyScene3d, sceneFor, shotsAfterRangeChange, styleOnlyEntry, withMomentShots, withMomentStyle, type CameraShot, type MomentScene, type MomentStyle, type Scene3d } from "../../shared/clip-scene3d";
+import {
+  emptyScene3d,
+  momentBallOf,
+  sceneFor,
+  shotsAfterRangeChange,
+  styleOnlyEntry,
+  withMomentBall,
+  withMomentShots,
+  withMomentStyle,
+  type CameraShot,
+  type MomentBall,
+  type MomentScene,
+  type MomentStyle,
+  type Scene3d,
+} from "../../shared/clip-scene3d";
+import type { Vec2 } from "../../shared/clip-pitch";
 import { buildTimeline, playheadSource, type TimelinePiece } from "../../shared/clip-timeline";
 import { saveClipEdit } from "../api/clipEdit";
 import { fetchGrass, fetchScene3d, fetchTrackingSlice, saveScene3d } from "../api/scene3d";
@@ -10,11 +25,12 @@ import { Icon } from "../components/icons";
 import { browsePath, navigate } from "../lib/router";
 import { EditorClock } from "./clock";
 import { NO_CALIBRATION_UI, type CalibrationUi } from "./calibrate";
-import { addKeyframeAt, duplicateItem, removeTimeEffect, updateItem, useEditState, withoutCalibration } from "./editState";
+import { addKeyframeAt, duplicateItem, removeTimeEffect, updateItem, useEditState, withoutCalibration, type Selection } from "./editState";
 import { Inspector, Swatches } from "./Inspector";
 import { FreeCamera } from "./freeCamera";
 import { RenderControl } from "./RenderControl";
 import { freeTime, MIN_GAP, pairRanges, rangeKey, withCustomAngle, type Range } from "./povs";
+import { withKeyAt, withoutPart, withStretch, type BallPart } from "./ball";
 import { Stage } from "./Stage";
 import { formatTime, Timeline } from "./Timeline";
 import { TOOLS, ToolGlyph, toolById, type ToolId } from "./tools";
@@ -463,6 +479,85 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
     });
   };
 
+  // ---------- the ball (ticket scl-7rb.15): each 3D moment's ball corrections, on the footage and the Ball lane ----------
+  /** A 3D moment's ball corrections (its scene entry's), in time order. */
+  const ballOf = useCallback(
+    (moment: number): MomentBall => {
+      const effect = doc.time[moment];
+      return momentBallOf(effect?.kind === "3d" ? sceneFor(scene3d, effect) : undefined);
+    },
+    [doc.time, scene3d],
+  );
+  /**
+   * Writes a moment's ball as the person's: every clicked key's spot solved from its picture point first (as the 3D
+   * draws it), then into the scene like the POVs (the preview at once; saved when `persist`). Answers why it did not
+   * save, or null.
+   */
+  const writeBall = useCallback(
+    (moment: number, ball: MomentBall, options: { persist: boolean; select?: Selection } = { persist: true }): Promise<string | null> => {
+      const effect = doc.time[moment];
+      const range = drawnRange(moment);
+      if (effect?.kind !== "3d" || range === null) return Promise.resolve(null);
+      const solved = moments3d.resolveBall(range.from, range.to, ball);
+      const off = solved.ball.find((key) => key.at[0] < -20 || key.at[0] > 125 || key.at[1] < -20 || key.at[1] > 88);
+      if (off !== undefined) return Promise.resolve(`The ball at ${formatTime(off.t)} would land off the pitch: click the ball itself, or line up the pitch first.`);
+      if (options.select !== undefined) select(options.select);
+      return updateScene((scene) => withMomentBall(scene, { from: effect.from, to: effect.to }, solved), options.persist);
+    },
+    [doc.time, drawnRange, moments3d, select, updateScene],
+  );
+  const reportBall = (message: string | null) => {
+    if (message !== null) flash(message);
+  };
+  const ballMode = toolId === "ball" && moment3d !== undefined && now.inThree;
+  /** The Ball tool's player pick: the next click on the footage names who has the ball over this stretch. */
+  const [ballPick, setBallPick] = useState<{ moment: number; from: number; to: number } | null>(null);
+  useEffect(() => {
+    if (!ballMode) setBallPick(null);
+  }, [ballMode]);
+  /** A click on the ball on the footage at the playhead: a key there (moving the one already on this frame). */
+  const ballClick = (image: Vec2) => {
+    if (moment3d === undefined) {
+      flash("Put the playhead inside a 3D moment to correct its ball.");
+      return;
+    }
+    const range = drawnRange(moment3dIndex);
+    // The key belongs to the frame on screen: the browser shows the frame starting at or before the playhead, so snap down to it.
+    const fps = clip.quality.fps;
+    const source = clock.moment().source;
+    const shown = fps === null || fps <= 0 ? source : Math.floor(source * fps + 1e-6) / fps;
+    const t = round3(Math.min(moment3d.to, Math.max(moment3d.from, shown)));
+    if (range === null || moments3d.ballOverlay(range.from, range.to, t) === null) {
+      flash("This frame has no pitch camera yet: track the moment (or line up the pitch) first.");
+      return;
+    }
+    const placed = withKeyAt(ballOf(moment3dIndex), t, image, [0, 0]);
+    void writeBall(moment3dIndex, placed.ball, { persist: true, select: { kind: "ball", moment: moment3dIndex, part: "key", index: placed.index } }).then(reportBall);
+  };
+  /** A key dragged on the footage to where the ball really is (saved when the drag ends). */
+  const ballDrag = (index: number, image: Vec2, persist: boolean) => {
+    if (moment3d === undefined) return;
+    const ball = ballOf(moment3dIndex);
+    const key = ball.ball[index];
+    if (key === undefined) return;
+    const keys = ball.ball.map((other, at) => (at === index ? { ...other, image: [Math.round(image[0] * 1e4) / 1e4, Math.round(image[1] * 1e4) / 1e4] as Vec2 } : other));
+    void writeBall(moment3dIndex, { ...ball, ball: keys }, { persist, select: { kind: "ball", moment: moment3dIndex, part: "key", index } }).then(reportBall);
+  };
+  /** The player picked on the footage for the pending stretch: the ball sits at their feet there. */
+  const ballPickPlayer = (track: number) => {
+    const pick = ballPick;
+    if (pick === null) return;
+    setBallPick(null);
+    const placed = withStretch(ballOf(pick.moment), { kind: "with", from: pick.from, to: pick.to, with: track });
+    void writeBall(pick.moment, placed.ball, { persist: true, select: { kind: "ball", moment: pick.moment, part: "with", index: placed.index } }).then(reportBall);
+  };
+  const removeBall = (moment: number, part: BallPart, index: number) => {
+    void writeBall(moment, withoutPart(ballOf(moment), part, index), { persist: true, select: null }).then(reportBall);
+  };
+  const ballRange = ballMode ? drawnRange(moment3dIndex) : null;
+  const ballOverlay = ballRange === null ? null : moments3d.ballOverlay(ballRange.from, ballRange.to, now.source);
+  const ballPeople = ballRange === null || ballPick === null ? [] : moments3d.ballPeople(ballRange.from, ballRange.to, now.source);
+
   const addCamera = () => {
     const current = cameraAt(doc, at);
     const key: CameraKeyframe = { t: at, x: round4(current.x), y: round4(current.y), w: round4(current.w), ease: "ease" };
@@ -547,6 +642,12 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
       case "pov":
         removePov(selection.moment, selection.index);
         return;
+      case "ball":
+        removeBall(selection.moment, selection.part, selection.index);
+        return;
+      case "ball-span":
+        select(null);
+        return;
     }
   };
   const setTrim = (edge: "start" | "end") => {
@@ -582,9 +683,15 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
   const onPlaced = useCallback(() => {
     if (clock.moment().three !== undefined) setToolId("select");
   }, [clock]);
-  const footageIn3d = now.inThree && (footagePicked || (!now.playing && (tool.gesture !== "none" || selection?.kind === "camera" || selection?.kind === "pitch")));
+  const footageIn3d = now.inThree && (footagePicked || ballMode || (!now.playing && (tool.gesture !== "none" || selection?.kind === "camera" || selection?.kind === "pitch")));
   const stageFlag = now.outside
     ? "Outside the trim · not in the edited video"
+    : ballMode
+      ? ballPick !== null
+        ? `Click the player who has the ball from ${formatTime(ballPick.from)} to ${formatTime(ballPick.to)} · Esc cancels`
+        : ballOverlay === null
+          ? `Ball at ${formatTime(now.source)}: this frame has no pitch camera yet · track this moment (Inspector) first`
+          : `Ball at ${formatTime(now.source)} · white ring: the 3D ball${ballOverlay.now === null ? " (none here)" : ballOverlay.now.height >= 0.05 ? ` ${ballOverlay.now.height.toFixed(1)} m up` : ""} · click the real ball for a key`
     : footagePicked
       ? tool.gesture !== "none"
         ? `Drawing on the footage at ${formatTime(now.source)}`
@@ -634,7 +741,8 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
         remove();
         break;
       case "Escape":
-        if (selection !== null) select(null);
+        if (ballPick !== null) setBallPick(null);
+        else if (selection !== null) select(null);
         else setToolId("select");
         break;
       default: {
@@ -730,7 +838,21 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
             calibrationUi={calibrationUi}
             setCalibrationUi={setCalibrationUi}
             freeCamera={freeCamera}
-            footage={footagePicked}
+            footage={footagePicked || ballMode}
+            ball={
+              ballMode
+                ? {
+                    overlay: ballOverlay,
+                    people: ballPeople,
+                    picking: ballPick !== null,
+                    selectedKey: selection?.kind === "ball" && selection.part === "key" && selection.moment === moment3dIndex ? selection.index : null,
+                    click: ballClick,
+                    drag: ballDrag,
+                    pick: ballPickPlayer,
+                    open: (index) => select({ kind: "ball", moment: moment3dIndex, part: "key", index }),
+                  }
+                : null
+            }
           />
           {stageFlag !== null ? <span className="ce-stage-flag">{stageFlag}</span> : null}
           {now.inThree && moment3d !== undefined ? (
@@ -854,6 +976,22 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
           setCalibrationUi={setCalibrationUi}
           freeCamera={freeCamera}
           povs={{ of: povsOf, range: drawnRange, write: writePovs, open: openPov, add: addPov, remove: removePov }}
+          ball={{
+            of: ballOf,
+            range: drawnRange,
+            write: writeBall,
+            remove: removeBall,
+            pick: (pending) => {
+              setBallPick(pending);
+              if (pending !== null) {
+                setToolId("ball");
+                if (clock.moment().source < pending.from - 1e-6 || clock.moment().source > pending.to + 1e-6) clock.seekSource(pending.from);
+              }
+            },
+            picking: ballPick,
+            ballTool: toolId === "ball",
+            useBallTool: () => setToolId("ball"),
+          }}
         />
       </aside>
 
@@ -880,6 +1018,14 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
             });
           }}
           onPovAdd={addPov}
+          ballOf={ballOf}
+          onBallOpen={(moment, part, index) => {
+            select({ kind: "ball", moment, part, index });
+            const ball = ballOf(moment);
+            const t = part === "key" ? ball.ball[index]?.t : part === "with" ? ball.ballWith[index]?.from : ball.ballAir[index]?.from;
+            if (t !== undefined) clock.seekSource(t);
+          }}
+          onBallSpan={(moment, from, to) => select({ kind: "ball-span", moment, from, to })}
         />
       </section>
     </div>

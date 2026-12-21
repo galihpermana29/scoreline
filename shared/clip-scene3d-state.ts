@@ -80,6 +80,8 @@ import {
 import { applyEase } from "./clip-edit.js";
 import { grassWith, type GrassLook } from "./clip-grass.js";
 import type { ClipTracking, Track, TrackRole, TrackSample } from "./clip-tracking.js";
+import { BallModel, FEET_AHEAD, type TrackedBall } from "./clip-ball.js";
+import { groundMappingAt } from "./clip-ground.js";
 import { gaitWeights, GAITS, kickAt, kickBody, motionAt, motionOf, officialKit, planKick, teamKit, type GaitWeights, type Kit, type KickPlan, type Leg, type Motion } from "./clip-players.js";
 
 // ---------- the house style (the reference video's colours) ----------
@@ -154,8 +156,8 @@ export type Prepared = {
   opening: ShotCamera;
   events: SceneEvent[];
   header: string[];
-  ballKeys: { t: number; at: Vec2 }[];
-  ballByFrame: Map<number, Vec2>;
+  /** The ball: keys, feet stretches and arcs over the tracked ball (shared/clip-ball.ts). */
+  ball: BallModel;
   /** The clip edit's drawings inside the moment, on the pitch, minus those the entry hides or a mark replaces. */
   drawings: GroundDrawing[];
   /** Every clip-edit drawing inside the moment on the pitch, hidden ones too: what a shot's `{drawing}` target frames. */
@@ -245,7 +247,10 @@ export type SceneState = {
   hud: number;
   scene: number;
   figures: Figure[];
+  /** The ball's middle in the world (lifted by its arc while it is in the air). */
   ball: Vec3 | null;
+  /** Where the ball's shadow lies on the grass while it is in the air (null on the ground). */
+  ballShadow: Vec3 | null;
   trails: DrawnTrail[];
   rings: DrawnRing[];
   callouts: DrawnCallout[];
@@ -331,6 +336,31 @@ const kitOf = (role: TrackRole, tracks: Track[], id: number, entry: MomentScene 
 /** A small stable number in [0, 1) per person, so players' strides are not in lockstep. */
 const strideSeed = (id: number): number => (id * 0.6180339887) % 1;
 
+/**
+ * The ball of a moment (shared/clip-ball.ts) from its entry's ball
+ * corrections over the tracked ball a second either side of it: keys with a
+ * clicked picture point solved from it through the frame's camera (the same
+ * mapping the person's drawings use, shared/clip-ground.ts). Its `feet` is
+ * left unset (prepareMoment sets it once the players' paths are known).
+ */
+export const ballModelOf = (input: MomentInput): BallModel => {
+  const { range, entry, tracking } = input;
+  const fps = tracking?.analysis.fps ?? 25;
+  const first = Math.floor((range.from - 1) * fps);
+  const last = Math.ceil((range.to + 1) * fps);
+  const tracked = new Map<number, TrackedBall>();
+  for (const sample of tracking?.ball.samples ?? []) if (sample.pitch !== null && sample.f >= first && sample.f <= last) tracked.set(sample.f, { image: sample.image, pitch: sample.pitch });
+  return new BallModel({
+    keys: entry?.corrections?.ball ?? [],
+    with: entry?.corrections?.ballWith ?? [],
+    air: entry?.corrections?.ballAir ?? [],
+    tracked,
+    fps,
+    mappingAt: (t) => groundMappingAt(input.edit, [tracking], t),
+    aspect: input.aspect,
+  });
+};
+
 export const prepareMoment = (input: MomentInput): Prepared => {
   const { range, entry, tracking } = input;
   const fps = tracking?.analysis.fps ?? 25;
@@ -385,8 +415,7 @@ export const prepareMoment = (input: MomentInput): Prepared => {
   const broadcastIn = broadcastAt(input, range.from);
   const broadcastOut = broadcastAt(input, range.to);
 
-  const ballByFrame = new Map<number, Vec2>();
-  for (const sample of tracking?.ball.samples ?? []) if (sample.pitch !== null && sample.f >= first && sample.f <= last) ballByFrame.set(sample.f, sample.pitch);
+  const ball = ballModelOf(input);
   // The person's drawings inside the moment, unless the entry hides them or one of its marks replaces them.
   const hiddenDrawings = new Set([...(entry?.hideDrawings ?? []), ...(entry?.marks ?? []).flatMap((mark) => (mark.drawing === undefined ? [] : [mark.drawing]))]);
   const shotDrawings = groundDrawings(input.edit, range, toPitchFor(input.edit, tracking)).drawings;
@@ -404,8 +433,7 @@ export const prepareMoment = (input: MomentInput): Prepared => {
     opening: { name: null, at: () => broadcastIn ?? poseFromOrbit({ target: [52.5, 34], distance: 40, height: 20, angle: 0 }) },
     events: [...(entry?.events ?? [])].sort((a, b) => a.t - b.t),
     header: entry?.header ?? [],
-    ballKeys: [...(entry?.corrections?.ball ?? [])].sort((a, b) => a.t - b.t),
-    ballByFrame,
+    ball,
     drawings,
     shotDrawings,
     drawingTimes: {
@@ -419,8 +447,14 @@ export const prepareMoment = (input: MomentInput): Prepared => {
   };
   // Paths, facings and strides (the ball turns a standing player's head), and who kicks when.
   for (const person of people) {
-    person.motion = motionOf((f) => person.bySample.get(f)?.pitch ?? null, first, last, fps, strideSeed(person.id), (f) => ballAt(prepared, f / fps));
+    person.motion = motionOf((f) => person.bySample.get(f)?.pitch ?? null, first, last, fps, strideSeed(person.id), (f) => ball.baseAt(f / fps));
   }
+  // A ball at a player's feet sits a little in front of them, the way they face.
+  ball.feet = (track, t) => {
+    const person = prepared.personOf.get(track);
+    const moving = person === undefined ? null : motionAt(person.motion, t);
+    return moving === null ? null : [moving.at[0] + Math.sin(moving.facing) * FEET_AHEAD, moving.at[1] + Math.cos(moving.facing) * FEET_AHEAD];
+  };
   for (const event of prepared.events) {
     if ((event.kind !== "pass" && event.kind !== "shot") || event.by === null) continue;
     const person = prepared.personOf.get(event.by);
@@ -883,41 +917,8 @@ const jointOffsets = (prepared: Prepared, person: Person, t: number): Vec2[] => 
   });
 };
 
-/** Seconds over which the tracked ball hands over to the entry's ball keys (and back after the last), so it never jumps between the two. */
-const BALL_HANDOVER = 0.2;
-
-/** The ball's tracked spot at source time t (between analysis frames), or null when the tracker lost it. */
-const trackedBallAt = (prepared: Prepared, t: number): Vec2 | null => {
-  const ft = t * prepared.analysisFps;
-  const f0 = Math.floor(ft);
-  const a = prepared.ballByFrame.get(f0) ?? null;
-  const b = prepared.ballByFrame.get(f0 + 1) ?? null;
-  if (a !== null && b !== null) return lerp2(a, b, ft - f0);
-  return a ?? b ?? prepared.ballByFrame.get(f0 - 1) ?? prepared.ballByFrame.get(f0 + 2) ?? null;
-};
-
-const ballAt = (prepared: Prepared, t: number): Vec2 | null => {
-  const keys = prepared.ballKeys;
-  if (keys.length > 0 && t >= keys[0]!.t - 1e-6 && t <= keys[keys.length - 1]!.t + 1e-6) {
-    // A hair before the first key (float steps) is the first key, never the fall-through below.
-    if (t <= keys[0]!.t) return keys[0]!.at;
-    for (let index = 0; index < keys.length - 1; index += 1) {
-      const a = keys[index]!;
-      const b = keys[index + 1]!;
-      if (t >= a.t && t <= b.t) return lerp2(a.at, b.at, b.t - a.t <= 0 ? 1 : (t - a.t) / (b.t - a.t));
-    }
-    return keys[keys.length - 1]!.at;
-  }
-  const tracked = trackedBallAt(prepared, t);
-  if (keys.length === 0 || tracked === null) return tracked;
-  // Just outside the keys the tracked ball eases into the nearest key, so it cannot jump where the keys take over.
-  const first = keys[0]!;
-  const last = keys[keys.length - 1]!;
-  const near = t < first.t ? first : last;
-  const share = 1 - Math.abs(t - near.t) / BALL_HANDOVER;
-  if (share <= 0) return tracked;
-  return lerp2(tracked, near.at, share * share * (3 - 2 * share));
-};
+/** The ball's spot on the ground at source time t (shared/clip-ball.ts), or null when nothing places it. */
+const ballAt = (prepared: Prepared, t: number): Vec2 | null => prepared.ball.at(t);
 
 /** Whether the ball is travelling from a pass or shot at `t` by the events (null: no event says). */
 const passingAt = (prepared: Prepared, t: number): boolean | null => {
@@ -1032,10 +1033,12 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
   separate(figures);
 
   const ballPitch = ballAt(prepared, t);
-  const ball = ballPitch === null ? null : pitchToWorld(ballPitch, 0.11);
+  const ballHeight = prepared.ball.height(t);
+  const ball = ballPitch === null ? null : pitchToWorld(ballPitch, 0.11 + ballHeight);
+  const ballShadow = ballPitch === null || ballHeight < 0.05 ? null : pitchToWorld(ballPitch, 0.01);
   const trails: DrawnTrail[] = [];
   if (ballPitch !== null) {
-    const points: { at: Vec2; t: number }[] = [];
+    const points: { at: Vec2; t: number; h: number }[] = [];
     const step = 1 / prepared.analysisFps;
     for (let s = t - 1.2; s <= t + 1e-6; s += step) {
       const p = ballAt(prepared, Math.min(s, t));
@@ -1043,7 +1046,7 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
         points.length = 0;
         continue;
       }
-      points.push({ at: p, t: s });
+      points.push({ at: p, t: s, h: prepared.ball.height(Math.min(s, t)) });
     }
     let current: DrawnTrail | null = null;
     for (let index = 1; index < points.length; index += 1) {
@@ -1053,10 +1056,10 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
       // shot until the next event), else the ball's pace does (faster than running = a pass).
       const dashed = passingAt(prepared, b.t) ?? Math.hypot(b.at[0] - a.at[0], b.at[1] - a.at[1]) / step > 9;
       if (current === null || current.dashed !== dashed) {
-        current = { points: [pitchToWorld(a.at, 0.05)], dashed };
+        current = { points: [pitchToWorld(a.at, 0.05 + a.h)], dashed };
         trails.push(current);
       }
-      current.points.push(pitchToWorld(b.at, 0.05));
+      current.points.push(pitchToWorld(b.at, 0.05 + b.h));
     }
   }
 
@@ -1164,6 +1167,7 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
     scene: t,
     figures,
     ball,
+    ballShadow,
     trails,
     rings,
     callouts,

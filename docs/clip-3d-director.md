@@ -88,6 +88,8 @@ The look to match is a broadcast-style tactical replay:
   Keep the person's drawings in shot while they show; `tactical-high`, `top-down` and `pull-back` show the most grass.
 - When the brief says the person set the shots themselves (`"shotsBy": "person"`), keep their `shots` and `shotsBy` exactly, unless a note inside the moment asks you to redo the camera.
   A `custom` shot is an angle the person set by hand in the editor's 3D preview: keep its `view` exactly as written, even when you redo the other shots, unless a note asks you to change that angle. Never write a `custom` shot yourself; pick a named shot.
+- When the brief says the person corrected the ball themselves (`"ballBy": "person"`), keep their `corrections.ball` (keys with their `image`), `corrections.ballWith` and `corrections.ballAir` and `ballBy` exactly, unless a note inside the moment asks you to redo the ball.
+  Their ball is what the footage shows: time your `pass` and `shot` events and aim `{"ball": true}` shots against it, and put your own `merge` and `hide` beside it in `corrections`.
 - Time a freeze on or just after the event it explains (a pass at 20.85 s: freeze at 20.9 s), so the event log (when the card is on) highlights that event during the freeze.
 - `header` stats: what was measured ("22 TRACKED", "25 FPS", "1 CLIP").
 - `title`: short and specific ("3D REPLAY · THE PASS INSIDE").

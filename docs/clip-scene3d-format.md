@@ -81,6 +81,7 @@ Entries must not overlap each other.
 | `shots` | list | The camera as named shots: push-in, tactical-high, behind-goal and so on (below). Preferred. |
 | `camera` | list | The camera as raw keys (below); an entry has `shots` or `camera`, not both. |
 | `shotsBy` | `"person"` | A person set the `shots` in the editor (its Camera POV lane, see "Camera POVs"): the director agent keeps them unless a note inside the moment asks it to redo the camera. Written by the editor; left out otherwise. |
+| `ballBy` | `"person"` | A person corrected the ball in the editor (its Ball mode, see "Ball mode"): the director agent keeps `corrections.ball`, `ballWith` and `ballAir` unless a note inside the moment asks it to redo the ball. Written by the editor; left out otherwise. |
 | `pacing` | list | Slow motion, freezes and replays inside the 3D play (below). |
 | `marks` | list | Arrows, lines, zones, circles and labels on the grass (below). |
 | `hideDrawings` | list of ids | Clip-edit drawings (their item `id`) not to draw inside this moment (below). |
@@ -137,7 +138,13 @@ People without an identity are drawn in their tracked team's kit with no label.
 |---|---|
 | `merge` | Pairs `[keep, other]`: the two tracks are one person (the tracker lost and re-found them). `other` takes `keep`'s identity and fills its gaps. |
 | `hide` | Track ids that are not players (a false detection, a ball kid, a coach). |
-| `ball` | Ball positions on the ground, in increasing time order. Between the first and the last key they replace the tracked ball, glided linearly; outside them the tracked ball stays, easing into the first key over the 0.2 s before it and out of the last over the 0.2 s after, so the ball never jumps where the keys take over. |
+| `ball` | Ball keys `{t, at}` in increasing time order: the ball's spot on the ground (`at`, pitch metres) at `t`. Between the first and the last key they replace the tracked ball, glided linearly; outside them the tracked ball stays, easing into the first key over the 0.2 s before it and out of the last over the 0.2 s after, so the ball never jumps where the keys take over. A key a person clicked in the editor's Ball mode also has `image`: the picture point they clicked (frame units). Its `at` is then solved from `image` again whenever the moment is drawn, through the camera of that frame (a pitch calibration set on that frame, else the tracking's measured camera, else the clip's calibration: the same rule as the person's drawings), so it always lands on the ball the footage shows; the stored `at` is what it solved to when saved. |
+| `ballWith` | Stretches `{from, to, with}` the ball sits at the feet of track `with` (a carry, a dribble, a duel): 0.4 m in front of the player's middle, the way they face. They win over keys and the tracked ball inside them, and ease from and back to the ball around them over the 0.2 s either side. |
+| `ballAir` | Stretches `{from, to, peak}` the ball flies an arc instead of rolling: its height rises from the ground at `from` to `peak` metres half way and back to the ground at `to` (a parabola), while its spot on the ground glides as without it. `peak` left out: automatic, g T² / 8 for a stretch T seconds long (what a ball in the air that long reaches), at most half the ground it covers and at least 0.5 m. Inside a stretch, a key with `image` (and each tracked sample) is not the ground under the clicked point: the ball sits where the clicked point's camera ray reaches the arc's height at that instant, and `at` is the ground below it, so the ball lines up with the footage from the broadcast camera and flies in a true arc from every other angle (where the ray runs nearly level, where it meets the arc's vertical plane through its two ends). The 3D draws the ball at its height with its trail along the arc and a soft round shadow on the grass below it. |
+
+`ballWith` and `ballAir` stretches are each at least 0.04 s long, in time order, and never overlap each other (of either kind).
+
+The entry's `ballBy: "person"` says a person set the ball in the editor (below): the director agent keeps `ball`, `ballWith` and `ballAir` exactly unless a note inside the moment asks it to redo the ball.
 
 ### Events
 
@@ -332,6 +339,18 @@ When the moment's range no longer matches its directed entry (the moment was mov
 A move's timing is in output time, from the first instant the play reaches `t`: a shot at the instant of a freeze moves during the freeze, which is how an analysis moves between beats while the picture stands still.
 A shot whose move would start before the previous move ends waits for it; one pushed past the end of the play that way is not taken.
 If the first shot is later than `from`, the moment opens on the broadcast camera and holds it until then.
+
+#### Ball mode (the editor)
+
+The automatic ball tracking finds the ball in about half the frames and treats every ball as rolling on the grass, so a person can correct it in the editor.
+The Ball tool (B, on the drawing tools rail) works inside a 3D bar, always on the footage (the stage switches to the footage while it is on, playing or paused).
+On the footage it draws the ball as the 3D will use it: the 3D ball's path a second either side of the playhead (dashed where it flies) and a white ring where it is now (teal while it sits at a player's feet, with its height while it flies), the tracked samples (teal dots where the detector found the ball, hollow grey where the tracking filled it in) and the person's keys (yellow; the ones of other frames faded), so wrong frames stand out while scrubbing with the arrow keys.
+A click on the ball is a key at the playhead (moving the key already on that frame); a key of the frame on screen can be dragged; Delete removes the selected key or stretch.
+Under the Camera POV lane, the Ball lane (also only beneath each 3D bar) shows the keys (yellow, the agent's grey), the stretches at a player's feet (teal, with the track) and the stretches in the air (purple arcs); clicking one selects it and puts the playhead on it.
+Clicking the lane between two keys picks the stretch between them (dragging across the lane picks any stretch); the Inspector then offers "With a player" (pick from the list, or click the player on the footage) and "Mark in the air"; a selected air stretch sets its height (Auto or a peak from 0.1 to 40 m).
+A new stretch cuts back whatever stretch of either kind lay there.
+Every change is written into the moment's latest saved entry at once (created when the moment has none, holding only `from`, `to`, `corrections` and `ballBy`), with `"ballBy": "person"`, keys solved from their clicked points, and the entry's `from`/`to` widened to hold every time; the preview, `/clips/<id>/3d` and the render follow it, and the finished render turns stale.
+Like the POVs, these writes go to the scene, not the clip edit, so the clip edit's Undo does not step back through them; moving or deleting the 3D bar leaves the ball as it is (its times are the footage's; the entry keeps holding them).
 
 #### Raw keys (older entries)
 

@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { attachedAt, MAX_FREEZE_HOLD, MIN_TRIM_SECONDS, round3, type ClipEdit, type TimeEffect } from "../../shared/clip-edit";
 import { holdStartAt, type Timeline as OutputTimeline } from "../../shared/clip-timeline";
-import { sceneFor, type CameraShot, type Scene3d } from "../../shared/clip-scene3d";
+import { sceneFor, type CameraShot, type MomentBall, type Scene3d } from "../../shared/clip-scene3d";
+import { spanAround, type BallPart } from "./ball";
 import { moveFreeze, shiftItemTime, type Selection } from "./editState";
 import { freeTime } from "./povs";
 import { SHOT_LABELS } from "./PovPanel";
@@ -27,6 +28,10 @@ import { KIND_LABEL } from "./tools";
  * Under the 3D row, the Camera POV lane (ticket scl-7rb.14) exists only
  * beneath each 3D bar: its markers are the moment's camera POVs (the 3D
  * scene entry's shots); drag one to move its time, click to select it.
+ * Under it, the Ball lane (ticket scl-7rb.15), also only beneath 3D bars:
+ * the person's ball keys as dots, the stretches the ball sits at a player's
+ * feet and the stretches it flies as bars; click one to select it, click
+ * between keys (or drag across the lane) to pick a stretch of the ball.
  *
  * Everything drags (one undo step per drag) and snaps to the playhead,
  * freeze edges, the trim and other bars' ends. Ctrl/Cmd + wheel or a
@@ -59,6 +64,12 @@ type Props = {
   onPovMove: (moment: number, shots: CameraShot[], index: number, persist: boolean) => void;
   /** Adds a POV at the playhead. */
   onPovAdd: () => void;
+  /** A 3D moment's ball corrections (by its index in `time`). */
+  ballOf: (moment: number) => MomentBall;
+  /** Selects a key or stretch of a moment's ball and puts the playhead on it. */
+  onBallOpen: (moment: number, part: BallPart, index: number) => void;
+  /** A stretch of a moment's ball picked on the lane. */
+  onBallSpan: (moment: number, from: number, to: number) => void;
 };
 
 type Drag =
@@ -70,7 +81,9 @@ type Drag =
   | { type: "freeze"; index: number; edge: "to" | "body"; grab: number; blockStart: number; base: ClipEdit; key: string; moved: boolean; startA: number }
   | { type: "effect"; index: number; edge: "from" | "to" | "body"; startT: number; base: TimeEffect; key: string; moved: boolean; t: number }
   | { type: "note"; index: number; key: string; moved: boolean; t: number }
-  | { type: "pov"; moment: number; index: number; base: CameraShot[]; moved: boolean; t: number; last: { shots: CameraShot[]; index: number } | null };
+  | { type: "pov"; moment: number; index: number; base: CameraShot[]; moved: boolean; t: number; last: { shots: CameraShot[]; index: number } | null }
+  | { type: "ball"; moment: number; part: BallPart; index: number }
+  | { type: "ballspan"; moment: number; start: number; t: number; moved: boolean };
 
 const LABEL_W = 150;
 const SNAP_PX = 6;
@@ -84,8 +97,10 @@ const HOLD_SLACK = 0.0015;
 let serial = 0;
 
 const formatTime = (seconds: number): string => {
-  const whole = Math.floor(seconds);
-  return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, "0")}.${Math.floor((seconds - whole) * 10)}`;
+  // Whole tenths first, with a hair of slack: 30.4 must read 0:30.4, not 0:30.3 from (30.4 - 30) * 10 = 3.9999.
+  const tenths = Math.floor(seconds * 10 + 1e-6);
+  const whole = Math.floor(tenths / 10);
+  return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, "0")}.${tenths % 10}`;
 };
 
 // ---------- the axis: source seconds with each freeze's hold inserted ----------
@@ -137,7 +152,28 @@ const tickStep = (pxPerSecond: number): number => [0.1, 0.2, 0.5, 1, 2, 5, 10, 1
 
 const noteLabel = (note: ClipEdit["notes"][number]): string => note.tags[0] ?? (note.text.trim() === "" ? "Note" : note.text.trim().slice(0, 18));
 
-export const Timeline = ({ doc, duration, now, output, outside, playing, timeline, selection, change, select, seal, seek, seekOutput, scene, onPovOpen, onPovMove, onPovAdd }: Props) => {
+export const Timeline = ({
+  doc,
+  duration,
+  now,
+  output,
+  outside,
+  playing,
+  timeline,
+  selection,
+  change,
+  select,
+  seal,
+  seek,
+  seekOutput,
+  scene,
+  onPovOpen,
+  onPovMove,
+  onPovAdd,
+  ballOf,
+  onBallOpen,
+  onBallSpan,
+}: Props) => {
   const scrollRef = useRef<HTMLDivElement>(null);
   const trackRef = useRef<HTMLDivElement>(null);
   const [viewWidth, setViewWidth] = useState(600);
@@ -321,6 +357,8 @@ export const Timeline = ({ doc, duration, now, output, outside, playing, timelin
     const effect = data("effect");
     const note = data("note");
     const pov = data("pov");
+    const ballPart = data("ballpart");
+    const ballZone = data("ballzone");
     const edge = (data("edge") ?? "body") as "from" | "to" | "body";
     if (trim === "start" || trim === "end") drag.current = { type: "trim", edge: trim, key };
     else if (keyframe !== null) {
@@ -357,6 +395,12 @@ export const Timeline = ({ doc, duration, now, output, outside, playing, timelin
       const base = [...(sceneFor(scene, effect)?.shots ?? [])].sort((x, y) => x.t - y.t);
       if (base[Number(index)] === undefined) return;
       drag.current = { type: "pov", moment: Number(moment), index: Number(index), base, moved: false, t, last: null };
+    } else if (ballPart !== null) {
+      const [moment = "0", part = "key", index = "0"] = ballPart.split("|");
+      drag.current = { type: "ball", moment: Number(moment), part: part as BallPart, index: Number(index) };
+    } else if (ballZone !== null) {
+      drag.current = { type: "ballspan", moment: Number(ballZone), start: t, t, moved: false };
+      seek(t);
     } else if (note !== null) {
       drag.current = { type: "note", index: Number(note), key, moved: false, t };
       select({ kind: "note", index: Number(note) });
@@ -498,6 +542,17 @@ export const Timeline = ({ doc, duration, now, output, outside, playing, timelin
         change({ ...doc, notes: doc.notes.map((note, index) => (index === current.index ? { ...note, t } : note)) }, { coalesce: current.key });
         return;
       }
+      case "ballspan": {
+        const effect = doc.time[current.moment];
+        if (effect?.kind !== "3d") return;
+        const t = Math.min(effect.to, Math.max(effect.from, timeAt(event.clientX)));
+        if (!current.moved && Math.abs(t - current.start) < 0.04) return;
+        current.moved = true;
+        current.t = t;
+        onBallSpan(current.moment, round3(Math.min(current.start, t)), round3(Math.max(current.start, t)));
+        seek(t);
+        return;
+      }
       case "pov": {
         const t = timeAt(event.clientX);
         if (Math.abs(t - current.t) < 0.01 && !current.moved) return;
@@ -541,6 +596,15 @@ export const Timeline = ({ doc, duration, now, output, outside, playing, timelin
       }
     }
     if (current.type === "pov" && current.moved && current.last !== null) onPovMove(current.moment, current.last.shots, current.last.index, true);
+    if (current.type === "ball") onBallOpen(current.moment, current.part, current.index);
+    if (current.type === "ballspan" && !current.moved) {
+      // A click between two keys picks the ball's travel between them.
+      const effect = doc.time[current.moment];
+      if (effect?.kind === "3d") {
+        const around = spanAround(ballOf(current.moment), current.start, effect);
+        onBallSpan(current.moment, around.from, around.to);
+      }
+    }
     seal();
   };
 
@@ -754,6 +818,67 @@ export const Timeline = ({ doc, duration, now, output, outside, playing, timelin
                             </span>
                           );
                         })}
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+
+            {doc.time.some((effect) => effect.kind === "3d") ? (
+              <div className="ce-tl-row is-ball">
+                <div className="ce-tl-label">Ball</div>
+                <div className="ce-tl-track" data-lane-bg style={trackStyle}>
+                  {doc.time.map((effect, index) => {
+                    if (effect.kind !== "3d") return null;
+                    const ball = ballOf(index);
+                    const left = xl(effect.from);
+                    const inside = (t: number) => t >= effect.from - 1e-6 && t <= effect.to + 1e-6;
+                    const picked = (part: BallPart, at: number) => selection?.kind === "ball" && selection.moment === index && selection.part === part && selection.index === at;
+                    const span = selection?.kind === "ball-span" && selection.moment === index ? selection : null;
+                    const bar = (from: number, to: number) => ({ left: xf(Math.max(from, effect.from)) - left, width: Math.max(4, xf(Math.min(to, effect.to)) - xf(Math.max(from, effect.from))) });
+                    return (
+                      <span key={index} className="ce-tl-ballzone" data-ballzone={index} style={{ left, width: Math.max(6, xf(effect.to) - left) }} title="Click between two keys (or drag across) to pick a stretch of the ball">
+                        {span !== null ? <span className="ce-tl-ballspan" style={bar(span.from, span.to)} /> : null}
+                        {ball.ballWith.map((range, at) =>
+                          inside(range.from) || inside(range.to) ? (
+                            <span
+                              key={`w${at}`}
+                              data-ballpart={`${index}|with|${at}`}
+                              className={`ce-tl-ballwith${picked("with", at) ? " is-selected" : ""}`}
+                              style={bar(range.from, range.to)}
+                              title={`At the feet of track ${range.with} from ${formatTime(range.from)} to ${formatTime(range.to)}`}
+                            >
+                              #{range.with}
+                            </span>
+                          ) : null,
+                        )}
+                        {ball.ballAir.map((range, at) =>
+                          inside(range.from) || inside(range.to) ? (
+                            <span
+                              key={`a${at}`}
+                              data-ballpart={`${index}|air|${at}`}
+                              className={`ce-tl-ballair${picked("air", at) ? " is-selected" : ""}`}
+                              style={bar(range.from, range.to)}
+                              title={`In the air from ${formatTime(range.from)} to ${formatTime(range.to)}${range.peak !== undefined ? `, ${range.peak} m high` : ""}`}
+                            >
+                              <svg viewBox="0 0 100 10" preserveAspectRatio="none" aria-hidden>
+                                <path d="M0 10 Q50 -10 100 10" />
+                              </svg>
+                            </span>
+                          ) : null,
+                        )}
+                        {ball.ball.map((key, at) =>
+                          inside(key.t) ? (
+                            <span
+                              key={`k${at}`}
+                              data-ballpart={`${index}|key|${at}`}
+                              className={`ce-tl-ballkey${picked("key", at) ? " is-selected" : ""}${key.image === undefined ? " is-agent" : ""}`}
+                              style={{ left: xf(key.t) - left }}
+                              title={`Ball key at ${formatTime(key.t)}${key.image === undefined ? " (the agent's)" : ""}`}
+                            />
+                          ) : null,
+                        )}
                       </span>
                     );
                   })}

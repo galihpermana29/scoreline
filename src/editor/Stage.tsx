@@ -5,12 +5,13 @@ import { cameraProject, cameraRay, nudge, PIN_POINTS, solvePins, turnTowards, zo
 import { renderScene, type Lens } from "../../shared/clip-scene";
 import type { Timeline } from "../../shared/clip-timeline";
 import { poseFromOrbit } from "../../shared/clip-camera3d";
-import { Moments3d } from "../scene3d/runtime";
+import { Moments3d, type BallOverlay, type BallPerson } from "../scene3d/runtime";
 import { ensureSceneFont, Scene3dView } from "../scene3d/view";
 import type { EditorClock } from "./clock";
 import { calibrationCamera, withCamera, type CalibrationUi } from "./calibrate";
 import { dolly, pan, turn, type FreeCamera } from "./freeCamera";
 import { calibrationOf, createItem, setPointsAt, updateItem, type Selection } from "./editState";
+import { SAME_KEY } from "./ball";
 import type { Tool } from "./tools";
 
 /**
@@ -58,6 +59,7 @@ type Drag =
   | { type: "cal-pin"; camera: PitchCamera; pin: number; held: Pin[]; key: string }
   | { type: "cal-pinch"; camera: PitchCamera; direction: Vec3; distance: number; key: string }
   | { type: "orbit"; mode: "turn" | "pan"; last: [number, number] }
+  | { type: "ball-key"; index: number; moved: boolean; last: Point }
   | { type: "draw"; points: Point[] }
   | { type: "pen"; points: Point[] };
 
@@ -95,6 +97,27 @@ type Props = {
   freeCamera: FreeCamera;
   /** Inside a 3D moment, the person picked the footage (the 3D / Footage switch): the footage shows instead of the 3D, playing or not. */
   footage: boolean;
+  /** The Ball tool inside a 3D moment (ticket scl-7rb.15): the ball on this frame and what the stage's clicks do with it; null otherwise. */
+  ball: BallStage | null;
+};
+
+/** What the stage shows and does in Ball mode. */
+export type BallStage = {
+  /** The ball on the frame at the playhead (null: the frame has no pitch camera). */
+  overlay: BallOverlay | null;
+  /** While picking a player: the tracked people on this frame. */
+  people: BallPerson[];
+  picking: boolean;
+  /** The selected key's index in the moment's keys, or null. */
+  selectedKey: number | null;
+  /** A click on the ball (frame units): a key at the playhead. */
+  click: (image: Point) => void;
+  /** A key dragged to a new picture point (`persist` when the drag ends). */
+  drag: (index: number, image: Point, persist: boolean) => void;
+  /** The player clicked while picking. */
+  pick: (track: number) => void;
+  /** A key clicked without dragging: selected. */
+  open: (index: number) => void;
 };
 
 const HANDLE_R = 6;
@@ -127,6 +150,7 @@ export const Stage = ({
   setCalibrationUi,
   freeCamera,
   footage,
+  ball,
 }: Props) => {
   const threeRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -267,6 +291,23 @@ export const Stage = ({
     const key = `drag-${++dragSerial}`;
     const capture = () => stageRef.current?.setPointerCapture(event.pointerId);
 
+    if (ball !== null) {
+      // Ball mode: pick the player who has the ball, drag a key, or click the ball for a key on this frame.
+      if (ball.picking) {
+        const person = personAt(ball.people, point, aspect);
+        if (person !== null) ball.pick(person.track);
+        return;
+      }
+      const keyHit = target.closest("[data-ballkey]");
+      if (keyHit !== null) {
+        drag.current = { type: "ball-key", index: Number(keyHit.getAttribute("data-ballkey")), moved: false, last: point };
+        capture();
+        return;
+      }
+      ball.click(point);
+      return;
+    }
+
     const handle = target.closest("[data-handle]");
     if (handle !== null && selectedItem !== null) {
       const which = handle.getAttribute("data-handle");
@@ -381,6 +422,13 @@ export const Stage = ({
     if (pointers.current.has(event.pointerId)) pointers.current.set(event.pointerId, point);
     const current = drag.current;
     if (current === null) return;
+    if (current.type === "ball-key") {
+      if (!current.moved && Math.hypot(point[0] - current.last[0], (point[1] - current.last[1]) / aspect) < 0.002) return;
+      current.moved = true;
+      current.last = point;
+      ball?.drag(current.index, point, false);
+      return;
+    }
     const lineUp = (camera: PitchCamera, key: string) => {
       if (selection?.kind !== "pitch") return;
       // A camera that sees too little of the pitch to store is refused: the pitch stays where it was.
@@ -478,6 +526,11 @@ export const Stage = ({
     if (pointers.current.size > 0 && current?.type.startsWith("cal-")) return;
     drag.current = null;
     if (current === null || current.type === "orbit") return;
+    if (current.type === "ball-key") {
+      if (current.moved) ball?.drag(current.index, current.last, true);
+      else ball?.open(current.index);
+      return;
+    }
     const now = clock.moment().source;
     if (current.type === "draw" || current.type === "pen") {
       setDraft(null);
@@ -660,7 +713,7 @@ export const Stage = ({
   return (
     <div
       ref={stageRef}
-      className={`ce-stage${orbiting ? " is-orbiting" : calibrating !== null ? " is-calibrating" : tool.gesture !== "none" && editing ? " is-drawing" : ""}`}
+      className={`ce-stage${orbiting ? " is-orbiting" : calibrating !== null ? " is-calibrating" : ball !== null ? (ball.picking ? " is-picking" : " is-ball") : tool.gesture !== "none" && editing ? " is-drawing" : ""}`}
       style={{ width: size.width, height: size.height }}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
@@ -682,6 +735,7 @@ export const Stage = ({
       <div ref={sceneRef} className={`ce-scene${editing && tool.gesture === "none" ? " is-hittable" : ""}`} aria-hidden />
       <div ref={threeRef} className="ce-three" aria-hidden />
       {draftSvg !== null ? <div className="ce-draft" aria-hidden dangerouslySetInnerHTML={{ __html: draftSvg }} /> : null}
+      {ball !== null && editing ? <BallLayer ball={ball} size={size} toPx={toPx} /> : null}
       {showHandles ? (
         <svg className="ce-handles" width={size.width} height={size.height} viewBox={`0 0 ${size.width} ${size.height}`} aria-hidden>
           {cameraKey !== undefined ? (
@@ -731,6 +785,84 @@ export const Stage = ({
         </svg>
       ) : null}
     </div>
+  );
+};
+
+/** The person whose picture box holds the point (the smallest when boxes overlap), else the nearest within a little margin, or null. */
+const personAt = (people: BallPerson[], [x, y]: Point, aspect: number): BallPerson | null => {
+  const inside = people.filter(({ box }) => x >= box[0] && x <= box[2] && y >= box[1] && y <= box[3]);
+  if (inside.length > 0) return inside.sort((a, b) => (a.box[2] - a.box[0]) * (a.box[3] - a.box[1]) - (b.box[2] - b.box[0]) * (b.box[3] - b.box[1]))[0]!;
+  let best: BallPerson | null = null;
+  let gap = 0.03;
+  for (const person of people) {
+    const dx = Math.max(person.box[0] - x, 0, x - person.box[2]) * aspect;
+    const dy = Math.max(person.box[1] - y, 0, y - person.box[3]);
+    const d = Math.hypot(dx, dy);
+    if (d < gap) {
+      gap = d;
+      best = person;
+    }
+  }
+  return best;
+};
+
+/**
+ * The ball on the footage in Ball mode: the 3D ball's path around the
+ * playhead (a thin white line, dashed where it flies) and where it is now (a
+ * white ring), the tracked samples (cyan dots where the detector found the
+ * ball, hollow grey where the tracking filled it in), and the person's keys
+ * (yellow; the ones on this frame are draggable). While picking a player,
+ * every tracked person's box.
+ */
+const BallLayer = ({ ball, size, toPx }: { ball: BallStage; size: Size; toPx: (point: Point) => Point }) => {
+  const overlay = ball.overlay;
+  const path = (points: Point[]) => points.map((point, index) => `${index === 0 ? "M" : "L"}${toPx(point)[0].toFixed(1)} ${toPx(point)[1].toFixed(1)}`).join(" ");
+  // The path in runs of ground and air, so the air is dashed.
+  const runs: { air: boolean; points: Point[] }[] = [];
+  for (const point of overlay?.path ?? []) {
+    const last = runs[runs.length - 1];
+    if (last === undefined || last.air !== point.air) runs.push({ air: point.air, points: last === undefined ? [point.image] : [last.points[last.points.length - 1]!, point.image] });
+    else last.points.push(point.image);
+  }
+  return (
+    <svg className="ce-ball" width={size.width} height={size.height} viewBox={`0 0 ${size.width} ${size.height}`}>
+      {ball.picking ? <BallPeople people={ball.people} toPx={toPx} /> : null}
+      {runs.map((run, index) => (
+        <path key={index} className={`ce-ball-path${run.air ? " is-air" : ""}`} d={path(run.points)} />
+      ))}
+      {(overlay?.samples ?? []).map((sample) => {
+        const [x, y] = toPx(sample.image);
+        return <circle key={`s${sample.t}`} className={`ce-ball-sample${sample.detected ? " is-detected" : ""}`} cx={x} cy={y} r={sample.detected ? 2.6 : 2.2} />;
+      })}
+      {overlay?.now !== null && overlay?.now !== undefined
+        ? (() => {
+            const [x, y] = toPx(overlay.now.image);
+            return (
+              <g className={`ce-ball-now is-${overlay.now.source}`}>
+                <circle cx={x} cy={y} r={11} />
+                {overlay.now.height >= 0.05 ? (
+                  <text x={x + 15} y={y + 4}>
+                    {overlay.now.height.toFixed(1)} m
+                  </text>
+                ) : null}
+              </g>
+            );
+          })()
+        : null}
+      {(overlay?.keys ?? []).map((key) => {
+        if (key.image === null) return null;
+        const [x, y] = toPx(key.image);
+        // Only a key of this very frame can be dragged: the others' points belong to their own frames' pictures.
+        const here = overlay !== null && Math.abs(key.t - overlay.t) < SAME_KEY;
+        const selected = ball.selectedKey === key.index;
+        return (
+          <g key={`k${key.index}`} data-ballkey={here ? key.index : undefined} className={`ce-ball-key${selected ? " is-selected" : ""}${here ? " is-here" : ""}`}>
+            {here ? <circle className="ce-ball-key-hit" cx={x} cy={y} r={10} /> : null}
+            <circle className="ce-ball-key-dot" cx={x} cy={y} r={selected ? 6 : 4.5} />
+          </g>
+        );
+      })}
+    </svg>
   );
 };
 
@@ -835,4 +967,47 @@ const drawLenses = (lenses: Lens[], canvases: Map<string, HTMLCanvasElement>, ho
       canvases.delete(id);
     }
   }
+};
+
+
+/** Rough width of a person label at the picking font (11 px Barlow-ish), to keep labels from overlapping. */
+const LABEL_CHAR = 6.2;
+
+/**
+ * The players to pick from for a feet stretch: every box, and a label above it
+ * where it does not collide with a label already placed (the nearest players,
+ * lowest on the picture, are labelled first). A crowd near the ball keeps every
+ * box clickable while its labels stay legible.
+ */
+const BallPeople = ({ people, toPx }: { people: BallStage["people"]; toPx: (point: Point) => Point }) => {
+  const boxes = people.map((person) => {
+    const [x1, y1] = toPx([person.box[0], person.box[1]]);
+    const [x2, y2] = toPx([person.box[2], person.box[3]]);
+    return { person, x1, y1, x2, y2 };
+  });
+  const placed: { l: number; r: number; t: number; b: number }[] = [];
+  const labelled = new Set<number>();
+  for (const box of [...boxes].sort((a, b) => b.y2 - a.y2)) {
+    const half = (box.person.label.length * LABEL_CHAR) / 2 + 2;
+    const cx = (box.x1 + box.x2) / 2;
+    const area = { l: cx - half, r: cx + half, t: box.y1 - 16, b: box.y1 - 2 };
+    if (placed.some((other) => area.l < other.r && other.l < area.r && area.t < other.b && other.t < area.b)) continue;
+    placed.push(area);
+    labelled.add(box.person.track);
+  }
+  return (
+    <>
+      {boxes.map(({ person, x1, y1, x2, y2 }) => (
+        <g key={person.track} className="ce-ball-person">
+          <title>{person.label}</title>
+          <rect x={x1} y={y1} width={x2 - x1} height={y2 - y1} rx={3} />
+          {labelled.has(person.track) ? (
+            <text x={(x1 + x2) / 2} y={y1 - 4} textAnchor="middle">
+              {person.label}
+            </text>
+          ) : null}
+        </g>
+      ))}
+    </>
+  );
 };

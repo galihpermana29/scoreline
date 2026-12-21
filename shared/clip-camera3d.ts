@@ -461,3 +461,14 @@ export const projectPoint = (pose: CameraPose, aspect: number, point: Vec3): Vec
   const [ox, oy] = pose.offset ?? [0, 0];
   return [0.5 + ((f * v[0]) / -v[2] + ox) / aspect, 0.5 - (f * v[1]) / -v[2] + oy];
 };
+
+/**
+ * The camera ray through a picture point (the inverse of `projectPoint`): where it starts (the camera) and its
+ * direction in world coordinates (not normalised). Picture units of a picture `aspect` wide.
+ */
+export const pictureRay = (pose: CameraPose, aspect: number, [u, v]: Vec2): { origin: Vec3; direction: Vec3 } => {
+  const f = 0.5 / Math.tan(((pose.fov / 2) * Math.PI) / 180);
+  const [ox, oy] = pose.offset ?? [0, 0];
+  const camera: Vec3 = [((u - 0.5) * aspect - ox) / f, (0.5 + oy - v) / f, -1];
+  return { origin: pose.position, direction: rotate(pose.quaternion, camera) };
+};

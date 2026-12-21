@@ -39,6 +39,13 @@ export type Selection =
    * `index` the POV's place in that moment's shots (time order). POVs live in the 3D scene, not the clip edit.
    */
   | { kind: "pov"; moment: number; index: number }
+  /**
+   * A part of a 3D moment's ball (ticket scl-7rb.15): `part` key, a feet stretch (`with`) or an air stretch, `index`
+   * its place in that list of the moment's ball corrections (time order). Like POVs, these live in the 3D scene.
+   */
+  | { kind: "ball"; moment: number; part: "key" | "with" | "air"; index: number }
+  /** A stretch of a 3D moment's ball picked on the Ball lane (not saved), to put the ball at a player's feet or in the air. */
+  | { kind: "ball-span"; moment: number; from: number; to: number }
   | null;
 
 type State = {
@@ -120,6 +127,8 @@ const keepSelection = (selection: Selection, doc: ClipEdit): Selection => {
     case "pitch":
       return calibrationOf(doc, selection.ref) !== undefined ? selection : null;
     case "pov":
+    case "ball":
+    case "ball-span":
       return doc.time[selection.moment]?.kind === "3d" ? selection : null;
   }
 };

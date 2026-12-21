@@ -5,7 +5,7 @@ import type { ItemKind } from "../../shared/clip-edit";
  * gestures. `kind` is the document item kind a tool creates ("curve" is an
  * arrow with a bend handle).
  */
-export type ToolId = "select" | "arrow" | "curve" | "line" | "pen" | "chain" | "ellipse" | "rect" | "zone" | "spotlight" | "tag" | "text" | "magnifier";
+export type ToolId = "ball" | "select" | "arrow" | "curve" | "line" | "pen" | "chain" | "ellipse" | "rect" | "zone" | "spotlight" | "tag" | "text" | "magnifier";
 
 /** drag: press, drag, release. click: one click. multi: click points, finish with Enter / double-click. */
 export type Gesture = "none" | "drag" | "click" | "multi" | "freehand";
@@ -26,6 +26,14 @@ export const TOOLS: readonly Tool[] = [
   { id: "tag", label: "Player tag", key: "t", kind: "tag", gesture: "click", hint: "Click above a player, then type the name or number." },
   { id: "text", label: "Text callout", key: "x", kind: "text", gesture: "click", hint: "Click where the box goes, then type. Add a pointer in the panel." },
   { id: "magnifier", label: "Magnifier", key: "m", kind: "magnifier", gesture: "drag", hint: "Drag from the spot to enlarge to where the lens goes." },
+  {
+    id: "ball",
+    label: "Ball",
+    key: "b",
+    kind: null,
+    gesture: "click",
+    hint: "Inside a 3D moment: click the ball where it really is for a key at this frame, drag a key to move it; ← → step frames. Pick a stretch on the Ball lane for a player or the air.",
+  },
 ];
 
 export const toolById = (id: ToolId): Tool => TOOLS.find((tool) => tool.id === id) ?? TOOLS[0]!;
@@ -88,6 +96,13 @@ export const ToolGlyph = ({ id }: { id: ToolId }) => (
           return <path {...S} d="M4 4h12v7.4h-4.4L10 14l-1.6-2.6H4z" />;
         case "text":
           return <path {...S} d="M4.4 5h11.2M10 5v11M7.6 16h4.8" />;
+        case "ball":
+          return (
+            <>
+              <circle {...S} cx="10" cy="10" r="6.2" />
+              <path {...S} d="m10 6.6 3.2 2.3-1.2 3.7H8l-1.2-3.7z" fill="currentColor" fillOpacity={0.35} />
+            </>
+          );
         case "magnifier":
           return (
             <>

@@ -30,6 +30,7 @@ import { applyEase, clamp, EASES, round3, type Ease, type Moment3d, type TimeEff
 import { MAX_STRIPE, MIN_STRIPE, type StripeAxis } from "./clip-grass.js";
 import type { Vec2 } from "./clip-pitch.js";
 import type { TrackRole } from "./clip-tracking.js";
+import { MAX_PEAK, rangesOverlap, type BallAir, type BallKey, type BallWith } from "./clip-ball.js";
 
 export const SCENE3D_VERSION = 1;
 
@@ -230,8 +231,16 @@ export type Corrections = {
   merge?: [number, number][];
   /** Track ids that are not players (a false detection, a ball kid). */
   hide?: number[];
-  /** Ball positions on the ground, in pitch metres; between the first and last key they replace the tracked ball. */
-  ball?: { t: number; at: Vec2 }[];
+  /**
+   * Ball positions on the ground, in pitch metres; between the first and last key they replace the tracked ball.
+   * A person's key (the editor's Ball mode) also keeps the picture point they clicked (`image`), from which its
+   * spot is solved again whenever the moment is drawn.
+   */
+  ball?: BallKey[];
+  /** Stretches the ball sits at a player's feet (a carry, a dribble, a duel), in time order, never overlapping. */
+  ballWith?: BallWith[];
+  /** Stretches the ball flies an arc instead of rolling, in time order, never overlapping each other or a `ballWith`. */
+  ballAir?: BallAir[];
 };
 
 /**
@@ -270,6 +279,11 @@ export type MomentScene = {
    * redo the camera.
    */
   shotsBy?: "person";
+  /**
+   * `"person"`: a person corrected the ball in the editor (its Ball mode: `corrections.ball`, `ballWith`,
+   * `ballAir`), so the director agent keeps those unless a note inside the moment asks it to redo the ball.
+   */
+  ballBy?: "person";
   pacing?: Pace[];
   /** Shapes on the grass: arrows, lines, zones, circles, labels. */
   marks?: Mark[];
@@ -344,10 +358,73 @@ export const withMomentStyle = (scene: Scene3d, moment: Pick<Moment3d, "from" | 
 };
 
 /** The fields of an entry that only style the moment (the editor's pickers and POV lane write an entry holding nothing else). */
-export const STYLE_ONLY_FIELDS: ReadonlySet<string> = new Set(["from", "to", "look", "players", "grass", "shots", "shotsBy"]);
+export const STYLE_ONLY_FIELDS: ReadonlySet<string> = new Set(["from", "to", "look", "players", "grass", "shots", "shotsBy", "ballBy"]);
 
-/** Whether an entry holds only a person's styling and camera (no story tied to the footage's own times). */
-export const styleOnlyEntry = (entry: MomentScene): boolean => Object.keys(entry).every((key) => STYLE_ONLY_FIELDS.has(key));
+/** The correction fields the editor's Ball mode writes. */
+const BALL_FIELDS = ["ball", "ballWith", "ballAir"] as const;
+
+/**
+ * Whether an entry holds only a person's styling, camera and ball (no story tied to the footage's own times): its
+ * corrections, if any, are only the person's ball.
+ */
+export const styleOnlyEntry = (entry: MomentScene): boolean =>
+  Object.keys(entry).every((key) => STYLE_ONLY_FIELDS.has(key) || (key === "corrections" && entry.ballBy === "person" && Object.keys(entry.corrections ?? {}).every((field) => (BALL_FIELDS as readonly string[]).includes(field))));
+
+/** Every time the ball corrections name (keys, and the ends of the feet and air stretches). */
+const ballTimes = (corrections: Corrections | undefined): number[] => [
+  ...(corrections?.ball ?? []).map((key) => key.t),
+  ...[...(corrections?.ballWith ?? []), ...(corrections?.ballAir ?? [])].flatMap((range) => [range.from, range.to]),
+];
+
+/** A 3D moment's ball as the editor's Ball mode edits it: the keys, the stretches at a player's feet, the stretches in the air. */
+export type MomentBall = { ball: BallKey[]; ballWith: BallWith[]; ballAir: BallAir[] };
+
+/** The ball corrections of a scene entry (empty lists when it has none). */
+export const momentBallOf = (entry: MomentScene | undefined): MomentBall => ({
+  ball: [...(entry?.corrections?.ball ?? [])].sort((a, b) => a.t - b.t),
+  ballWith: [...(entry?.corrections?.ballWith ?? [])].sort((a, b) => a.from - b.from),
+  ballAir: [...(entry?.corrections?.ballAir ?? [])].sort((a, b) => a.from - b.from),
+});
+
+/**
+ * The scene with one 3D moment's ball replaced (the editor's Ball mode): the
+ * keys, feet stretches and air stretches are written into the moment's entry
+ * as the person's (`"ballBy": "person"`), every other correction and field
+ * kept; the entry widens to hold every time it names. With no entry yet, one
+ * spanning the moment is made holding only the ball. An empty ball clears
+ * the three lists and `ballBy`.
+ */
+export const withMomentBall = (scene: Scene3d, moment: Pick<Moment3d, "from" | "to">, ball: MomentBall): Scene3d => {
+  const sorted: MomentBall = {
+    ball: [...ball.ball].sort((a, b) => a.t - b.t),
+    ballWith: [...ball.ballWith].sort((a, b) => a.from - b.from),
+    ballAir: [...ball.ballAir].sort((a, b) => a.from - b.from),
+  };
+  const empty = sorted.ball.length === 0 && sorted.ballWith.length === 0 && sorted.ballAir.length === 0;
+  const times = ballTimes(sorted);
+  const apply = (target: MomentScene): MomentScene => {
+    const next: MomentScene = { ...target };
+    const corrections: Corrections = { ...(target.corrections ?? {}) };
+    for (const field of BALL_FIELDS) delete corrections[field];
+    if (!empty) {
+      if (sorted.ball.length > 0) corrections.ball = sorted.ball;
+      if (sorted.ballWith.length > 0) corrections.ballWith = sorted.ballWith;
+      if (sorted.ballAir.length > 0) corrections.ballAir = sorted.ballAir;
+      next.ballBy = "person";
+    } else delete next.ballBy;
+    if (Object.keys(corrections).length > 0) next.corrections = corrections;
+    else delete next.corrections;
+    for (const t of times) {
+      next.from = Math.min(next.from, t);
+      next.to = Math.max(next.to, t);
+    }
+    return next;
+  };
+  const entry = sceneFor(scene, moment);
+  if (entry !== undefined) return { ...scene, moments: scene.moments.map((candidate) => (candidate === entry ? apply(candidate) : candidate)) };
+  if (empty) return scene;
+  return { ...scene, moments: [...scene.moments, apply({ from: moment.from, to: moment.to })].sort((a, b) => a.from - b.from) };
+};
 
 /** Shots in time order, each at least this far after the one before (validated). */
 export const SHOT_MIN_GAP = 0.06;
@@ -418,6 +495,11 @@ export const withMomentShots = (
   if (styleOnlyEntry(entry)) {
     next.from = after.from;
     next.to = after.to;
+  }
+  // The ball's corrections keep their footage times (the ball is where the footage shows it): the entry must still hold them.
+  for (const t of ballTimes(next.corrections)) {
+    next.from = Math.min(next.from, t);
+    next.to = Math.max(next.to, t);
   }
   for (const shot of sorted) {
     // A target pinned to an instant (`{track, at}`) keeps its footage time: the entry must still hold it.
@@ -911,7 +993,7 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
     ctx,
     value,
     path,
-    ["from", "to", "title", "header", "teams", "identities", "corrections", "events", "callouts", "rings", "measurements", "metrics", "camera", "shots", "shotsBy", "pacing", "marks", "hideDrawings", "inset", "panel", "look", "players", "grass", "transition"],
+    ["from", "to", "title", "header", "teams", "identities", "corrections", "events", "callouts", "rings", "measurements", "metrics", "camera", "shots", "shotsBy", "ballBy", "pacing", "marks", "hideDrawings", "inset", "panel", "look", "players", "grass", "transition"],
     "a 3D moment",
   );
   const from = time(ctx, value["from"], `${path}.from`);
@@ -988,9 +1070,9 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
   const corrections = value["corrections"];
   if (corrections !== undefined) {
     const cPath = `${path}.corrections`;
-    if (!isObject(corrections)) ctx.problems.push({ path: cPath, message: "must be an object {merge, hide, ball}" });
+    if (!isObject(corrections)) ctx.problems.push({ path: cPath, message: "must be an object {merge, hide, ball, ballWith, ballAir}" });
     else {
-      only(ctx, corrections, cPath, ["merge", "hide", "ball"], "a corrections");
+      only(ctx, corrections, cPath, ["merge", "hide", "ball", "ballWith", "ballAir"], "a corrections");
       list(ctx, corrections["merge"] ?? [], `${cPath}.merge`, 100)?.forEach((pair, index) => {
         if (!Array.isArray(pair) || pair.length !== 2) return void ctx.problems.push({ path: `${cPath}.merge[${index}]`, message: "must be a pair [keep, other] of track ids" });
         trackId(ctx, pair[0], `${cPath}.merge[${index}][0]`);
@@ -1002,13 +1084,45 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
       list(ctx, corrections["ball"] ?? [], `${cPath}.ball`, 500)?.forEach((key, index) => {
         const keyPath = `${cPath}.ball[${index}]`;
         if (!isObject(key)) return void ctx.problems.push({ path: keyPath, message: "must be an object {t, at}" });
-        only(ctx, key, keyPath, ["t", "at"], "a ball key");
+        only(ctx, key, keyPath, ["t", "at", "image"], "a ball key");
         const t = time(ctx, key["t"], `${keyPath}.t`, range);
         if (t !== null) {
           if (t <= lastT) ctx.problems.push({ path: `${keyPath}.t`, message: "ball keys must be in increasing time order" });
           lastT = t;
         }
         pitchPoint(ctx, key["at"], `${keyPath}.at`);
+        if (key["image"] !== undefined) {
+          const image = key["image"];
+          if (!Array.isArray(image) || image.length !== 2) ctx.problems.push({ path: `${keyPath}.image`, message: "must be a picture point [x, y] in frame units" });
+          else {
+            num(ctx, image[0], `${keyPath}.image[0]`, -0.5, 1.5);
+            num(ctx, image[1], `${keyPath}.image[1]`, -0.5, 1.5);
+          }
+        }
+      });
+      // The ball's stretches: at a player's feet, in the air. Each in time order, at least 0.04 s long, none overlapping.
+      const stretches: { from: number; to: number; path: string }[] = [];
+      const stretchList = (field: "ballWith" | "ballAir", keys: string[], what: string, extra: (item: Record<string, unknown>, itemPath: string) => void) => {
+        let lastFrom = -Infinity;
+        list(ctx, corrections[field] ?? [], `${cPath}.${field}`, 200)?.forEach((item, index) => {
+          const itemPath = `${cPath}.${field}[${index}]`;
+          if (!isObject(item)) return void ctx.problems.push({ path: itemPath, message: `must be an object {${keys.join(", ")}}` });
+          only(ctx, item, itemPath, keys, what);
+          const from = time(ctx, item["from"], `${itemPath}.from`, range);
+          const to = time(ctx, item["to"], `${itemPath}.to`, range);
+          if (from === null || to === null) return;
+          if (to - from < 0.04 - 1e-9) return void ctx.problems.push({ path: `${itemPath}.to`, message: "must be at least 0.04s after from" });
+          if (from < lastFrom) ctx.problems.push({ path: `${itemPath}.from`, message: `${field} stretches must be in time order` });
+          lastFrom = from;
+          const clash = stretches.find((other) => rangesOverlap(other, { from, to }));
+          if (clash !== undefined) ctx.problems.push({ path: itemPath, message: `overlaps ${clash.path}` });
+          stretches.push({ from, to, path: itemPath });
+          extra(item, itemPath);
+        });
+      };
+      stretchList("ballWith", ["from", "to", "with"], "a ball-with stretch", (item, itemPath) => trackId(ctx, item["with"], `${itemPath}.with`));
+      stretchList("ballAir", ["from", "to", "peak"], "a ball-in-the-air stretch", (item, itemPath) => {
+        if (item["peak"] !== undefined) num(ctx, item["peak"], `${itemPath}.peak`, 0.1, MAX_PEAK);
       });
     }
   }
@@ -1103,6 +1217,7 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
     ctx.problems.push({ path: `${path}.shots`, message: 'cannot be used together with "camera" keys; use one or the other' });
   }
   if (value["shotsBy"] !== undefined && value["shotsBy"] !== "person") ctx.problems.push({ path: `${path}.shotsBy`, message: 'must be "person" (a person set the shots in the editor) or left out' });
+  if (value["ballBy"] !== undefined && value["ballBy"] !== "person") ctx.problems.push({ path: `${path}.ballBy`, message: 'must be "person" (a person corrected the ball in the editor) or left out' });
   let lastShotT = -Infinity;
   list(ctx, value["shots"] ?? [], `${path}.shots`, 30)?.forEach((shot, index) => {
     const itemPath = `${path}.shots[${index}]`;
