@@ -1,5 +1,5 @@
 import { round3 } from "../../shared/clip-edit";
-import { BALL_LEAD, MAX_BALL_HEIGHT, rangesOverlap, type BallAir, type BallKey, type BallWith, type FlightRefusal } from "../../shared/clip-ball";
+import { BALL_LEAD, MAX_BALL_HEIGHT, rangesOverlap, TOUCH_DISAGREE, TOUCH_NEAR, TOUCH_TOP, type BallAir, type BallKey, type BallWith, type FlightRefusal, type KeyState } from "../../shared/clip-ball";
 import type { MomentBall } from "../../shared/clip-scene3d";
 import type { Vec2 } from "../../shared/clip-pitch";
 
@@ -23,8 +23,11 @@ export const MIN_STRETCH = 0.04;
 
 export type BallPart = "key" | "with" | "air";
 
-/** The Ball tool's pending player pick: who has the ball over a stretch, or (`kick`) who kicks it on the frame the next click is made on. */
-export type BallPick = { moment: number; from: number; to: number } | { moment: number; kick: true };
+/**
+ * The Ball tool's pending player pick: who has the ball over a stretch, (`kick`) who kicks it on the frame the next
+ * click is made on, or (`touch`: the touch key's time) who touched the ball at a touch key.
+ */
+export type BallPick = { moment: number; from: number; to: number } | { moment: number; kick: true } | { moment: number; touch: number };
 
 /** A click inside a flight that puts the ball lower than this (metres) is the ball touching the grass: the flight ends there. */
 export const TOUCH_HEIGHT = 0.3;
@@ -60,6 +63,22 @@ export const flightSetMessage = (before: MomentBall, after: MomentBall): string 
       now.ball.some((key) => key.air === true && key.t > stretch.from + 1e-6 && key.t < stretch.to - 1e-6),
   );
   return fresh === undefined ? null : `In the air from ${formatSeconds(fresh.from)} to ${formatSeconds(fresh.to)}: the waiting keys fly on it now`;
+};
+
+/**
+ * How a touch key is placed, for the person (the notice after a click or a pick, and the Inspector): on whom and how
+ * high, whether the click disagrees with that player, or what is missing.
+ */
+export const touchMessage = (state: Extract<KeyState, { kind: "air" }>, name: (track: number) => string): string => {
+  if (state.unseen === true) return "Touch: the player you named is not tracked on this frame, so the ball is not placed on them. Pick who touched it.";
+  const toucher = state.toucher;
+  if (toucher === undefined)
+    return `Touch: no player near this touch (${state.alone != null ? `your click's line of sight passes ${state.alone.toFixed(1)} m from the nearest player at a volley's to a header's height` : "your click's line of sight passes over nobody at a volley's to a header's height"}) - pick who touched it.`;
+  const who = name(toucher.track);
+  const suggested = toucher.how === "suggested" ? " Suggested: your click passes closest over them. Pick who touched it to name someone else." : "";
+  const disagree = toucher.off > TOUCH_DISAGREE ? ` Your click passes ${toucher.off.toFixed(1)} m from them along the ground${toucher.off > TOUCH_NEAR ? ": is it the right player?" : "."}` : "";
+  const clamped = toucher.clamped ? ` The click's line of sight is not between the grass and ${TOUCH_TOP} m over them, so the ball is held at ${toucher.height.toFixed(1)} m.` : "";
+  return `Touch by ${who}: the ball on them ${toucher.height.toFixed(1)} m up.${suggested}${disagree}${clamped}`;
 };
 
 const formatSeconds = (t: number): string => {
@@ -222,8 +241,10 @@ export const settleAir = (ball: MomentBall): MomentBall => {
 export const withKeyAir = (ball: MomentBall, index: number, air: boolean): MomentBall => {
   const key = ball.ball[index];
   if (key === undefined) return ball;
-  const { air: _was, touch: _touch, ...rest } = key;
-  const keys = ball.ball.map((other, at) => (at === index ? (air ? { ...rest, air: true as const, ...(key.touch === true ? { touch: true as const } : {}) } : rest) : other));
+  const { air: _was, touch: _touch, by: _by, ...rest } = key;
+  const keys = ball.ball.map((other, at) =>
+    at === index ? (air ? { ...rest, air: true as const, ...(key.touch === true ? { touch: true as const, ...(key.by !== undefined ? { by: key.by } : {}) } : {}) } : rest) : other,
+  );
   if (air) return settleAir({ ...ball, ball: keys });
   const ballAir = ball.ballAir.flatMap((stretch) => {
     if (!(key.t > stretch.from + 1e-6 && key.t < stretch.to - 1e-6)) return [stretch];
@@ -248,6 +269,17 @@ const round4 = (value: number): number => Math.round(value * 10000) / 10000;
 export const withKeyTouch = (ball: MomentBall, index: number, touch: boolean): MomentBall => {
   const key = ball.ball[index];
   if (key === undefined || key.image === undefined) return ball;
-  const { touch: _was, ...rest } = key;
+  const { touch: _was, by: _by, ...rest } = key;
   return { ...ball, ball: ball.ball.map((other, at) => (at === index ? (touch ? { ...rest, touch: true as const } : rest) : other)) };
+};
+
+/**
+ * The touch key at `index` with who touched the ball named (`track`), or the name taken off (null: the editor's
+ * suggestion is used again). Only a touch key names a player.
+ */
+export const withKeyToucher = (ball: MomentBall, index: number, track: number | null): MomentBall => {
+  const key = ball.ball[index];
+  if (key === undefined || key.touch !== true) return ball;
+  const { by: _was, ...rest } = key;
+  return { ...ball, ball: ball.ball.map((other, at) => (at === index ? (track === null ? rest : { ...rest, by: track }) : other)) };
 };

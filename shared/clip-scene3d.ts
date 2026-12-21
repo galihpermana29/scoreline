@@ -1111,11 +1111,15 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
       list(ctx, corrections["ball"] ?? [], `${cPath}.ball`, 500)?.forEach((key, index) => {
         const keyPath = `${cPath}.ball[${index}]`;
         if (!isObject(key)) return void ctx.problems.push({ path: keyPath, message: "must be an object {t, at}" });
-        only(ctx, key, keyPath, ["t", "at", "image", "air", "touch"], "a ball key");
+        only(ctx, key, keyPath, ["t", "at", "image", "air", "touch", "by"], "a ball key");
         if (key["air"] !== undefined && key["air"] !== true) ctx.problems.push({ path: `${keyPath}.air`, message: "must be true (the ball was clicked in flight), or left out" });
         if (key["air"] === true && key["image"] === undefined) ctx.problems.push({ path: `${keyPath}.air`, message: "an in-air key needs the picture point it was clicked at (image)" });
         if (key["touch"] !== undefined && key["touch"] !== true) ctx.problems.push({ path: `${keyPath}.touch`, message: "must be true (a player touches the ball in the air here: a header or a volley), or left out" });
         if (key["touch"] === true && key["image"] === undefined) ctx.problems.push({ path: `${keyPath}.touch`, message: "a touch needs the picture point it was clicked at (image)" });
+        if (key["by"] !== undefined) {
+          trackId(ctx, key["by"], `${keyPath}.by`);
+          if (key["touch"] !== true) ctx.problems.push({ path: `${keyPath}.by`, message: "names who touched the ball, so only a touch key (touch: true) has it" });
+        }
         const t = time(ctx, key["t"], `${keyPath}.t`, range);
         if (t !== null) {
           if (t <= lastT) ctx.problems.push({ path: `${keyPath}.t`, message: "ball keys must be in increasing time order" });

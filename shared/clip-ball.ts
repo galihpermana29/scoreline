@@ -36,6 +36,15 @@
  *   than two clicks the flight is aimed at the touch's player, else the
  *   stretch's end: the person's ground key or feet stretch there, else the
  *   receiver of the pass that starts it, else the ground ball.
+ * - a touch key (ticket scl-7rb.22) can name who touched the ball (`by`);
+ *   one click gives the ray to the ball, never how far along it the ball is,
+ *   so a touch is placed on the player who made it: the ball's spot on the
+ *   ground is the player's spot as the 3D draws them, its height where the
+ *   click's camera ray passes above that spot (0 to 3 m). Without a name the
+ *   player the ray passes closest over at a header's or a volley's height is
+ *   suggested and used (within 1.5 m), else the touch is flagged. The flight
+ *   before the touch ends exactly there and the next one starts there, like
+ *   a flight starts at the kick spot.
  * - an in-air key (`air`, ticket scl-7rb.17) is a click on a ball in flight,
  *   for example a lofted ball that shows over the stands: its picture point
  *   is not on the grass at all. The editor writes an air stretch around it
@@ -52,9 +61,10 @@ import { MOMENT_LEAD } from "./clip-tracking.js";
 /**
  * A ball key: the ball's spot on the pitch (metres) at source time t; `image`: the picture point a person clicked
  * (normalised frame units); `air`: the person clicked the ball in flight (see the file comment); `touch`: a player
- * touched the ball in flight there (a header, a volley), so a new flight starts from that point.
+ * touched the ball in flight there (a header, a volley), so a new flight starts from that point; `by`: on a touch, the
+ * track id of the player who touched it (the ball is placed on them).
  */
-export type BallKey = { t: number; at: Vec2; image?: Vec2; air?: true; touch?: true };
+export type BallKey = { t: number; at: Vec2; image?: Vec2; air?: true; touch?: true; by?: number };
 /** The ball at a player's feet (track id `with`) from `from` to `to`: a carry, a dribble, a duel. */
 export type BallWith = { from: number; to: number; with: number };
 /** The ball in the air from `from` to `to`, `peak` metres high at the middle (left out: automatic). */
@@ -71,6 +81,16 @@ export const FEET_AHEAD = 0.4;
 export const BALL_LEAD = MOMENT_LEAD;
 /** The highest a clicked ball may be, metres: a camera ray that would put it higher is not the ball. */
 export const MAX_BALL_HEIGHT = 50;
+/** The highest a touch puts the ball, metres (a header's top): the click's ray above the player is clamped to 0..TOUCH_TOP. */
+export const TOUCH_TOP = 3;
+/** The heights (metres) a suggested toucher's touch may be at: from a low volley to a header. */
+export const TOUCH_LOW = 0.3;
+export const TOUCH_HIGH = 2.8;
+/** How far along the ground (metres) a touch's ray may pass from a player for them to be suggested; a touch with nobody that close is flagged. */
+export const TOUCH_NEAR = 1.5;
+/** How far along the ground (metres) a named toucher may be from the click's ray before the editor says the click disagrees. */
+export const TOUCH_DISAGREE = 0.75;
+
 /** How far beyond the pitch's lines a ball on the grass may lie, metres; a click whose ground spot is further out is a ball in the air. */
 export const OFF_PITCH_MARGIN = 5;
 
@@ -246,14 +266,30 @@ export type Flight = {
 /** An air stretch with its peak decided (the person's, else automatic); one with clicks inside is a solved `flight`, its `peak` the highest the ball gets on it. */
 export type Arc = { from: number; to: number; peak: number; auto: boolean; flight?: Flight };
 
+/** Who touched the ball at a touch key, and how that places it (see the file comment). */
+export type Toucher = {
+  track: number;
+  /** "named": the person picked them; "suggested": the player the click's ray passes closest over at a header's or volley's height. */
+  how: "named" | "suggested";
+  /** How far along the ground (metres) the click's camera ray passes from the player's spot. */
+  off: number;
+  /** The ball's height on them, metres. */
+  height: number;
+  /** The ray's height over the player lay outside 0..TOUCH_TOP and was clamped. */
+  clamped: boolean;
+};
+
 /**
  * How a key of the model is placed. A clicked key on a flight has its `residual` (picture heights from the click to
- * the solved flight) and `misfit` when that is over MISFIT; `touch` when it starts a new flight. A ground key a flight
- * passes high over has `midAir`: the flight's height there.
+ * the solved flight) and `misfit` when that is over MISFIT; `touch` when it starts a new flight, with its `toucher`
+ * when it is placed on a player, or `alone` (how far along the ground the click's ray passes from the nearest player
+ * it is at a volley's to a header's height over, metres; null when it is at that height over nobody) when no player is
+ * near it; `unseen` when the named player is not tracked then. A
+ * ground key a flight passes high over has `midAir`: the flight's height there.
  */
 export type KeyState =
   | { kind: "ground"; midAir?: number; residual?: number }
-  | { kind: "air"; height: number; residual?: number; misfit?: boolean; touch?: boolean }
+  | { kind: "air"; height: number; residual?: number; misfit?: boolean; touch?: boolean; toucher?: Toucher; alone?: number | null; unseen?: true }
   | { kind: "pending" };
 
 /**
@@ -481,6 +517,47 @@ const aimedLaunch = (t0: number, p0: Vec3, aim: Aim): Vec3 => {
   return [(aim.at[0] - p0[0]) / tau, (aim.at[1] - p0[1] + (GRAVITY * tau * tau) / 2) / tau, (aim.at[2] - p0[2]) / tau];
 };
 
+/** The launch from p0 at t0 that is exactly at `at` at time tA (with air drag `drag`). */
+const throughLaunch = (t0: number, p0: Vec3, at: Vec3, tA: number, drag: number): Vec3 => {
+  const tau = Math.max(0.04, tA - t0);
+  const along = carry(drag, tau);
+  return [(at[0] - p0[0]) / along, (at[1] - p0[1] + drop(drag, tau)) / along, (at[2] - p0[2]) / along];
+};
+
+/**
+ * A flight piece from p0 that ends exactly at a touch placed on a player (`at` at tA): its kick time (scanned around
+ * `from` when `scan`, like scanKick) and air drag chosen so the flight passes closest to the clicks; the touch fixes
+ * the rest. Falls back to the plain throw at `from` when nothing fast and low enough for a ball passes.
+ */
+const anchoredLaunch = (from: number, p0: Vec3, at: Vec3, tA: number, rays: readonly Ray[], aspect: number, scan: boolean, drags: readonly number[], late: number): { t0: number; v: Vec3; drag: number } => {
+  const latest = scan ? Math.min(from + late, (rays[0]?.t ?? tA) - KICK_CLEAR, tA - 0.04) : from;
+  const earliest = scan ? from - KICK_EARLY : from;
+  let best: { t0: number; v: Vec3; drag: number; cost: number } | null = null;
+  const consider = (t0: number) => {
+    for (const drag of drags) {
+      const v = throughLaunch(t0, p0, at, tA, drag);
+      if (!v.every(Number.isFinite) || Math.hypot(v[0], v[1], v[2]) > MAX_SPEED) continue;
+      if (launchAt(t0, p0, v, t0 + Math.min(tA - t0, topAfter(v, drag)), drag)[1] > MAX_BALL_HEIGHT) continue;
+      const cost = rays.reduce((sum, ray) => sum + robustCost(residualOf(ray, launchAt(t0, p0, v, ray.t, drag), aspect)), 0);
+      if (best === null || cost < best.cost - 1e-15) best = { t0, v, drag, cost };
+    }
+  };
+  for (let t0 = earliest; t0 <= latest + 1e-9; t0 += 0.01) consider(Math.round(t0 * 1e4) / 1e4);
+  const coarse = best as { t0: number } | null;
+  if (scan && coarse !== null) for (let t0 = coarse.t0 - 0.008; t0 <= coarse.t0 + 0.008 + 1e-9; t0 += 0.002) if (t0 >= earliest - 1e-9 && t0 <= latest + 1e-9) consider(Math.round(t0 * 1e4) / 1e4);
+  const found = best as { t0: number; v: Vec3; drag: number } | null;
+  return found === null ? { t0: from, v: throughLaunch(from, p0, at, tA, 0), drag: 0 } : { t0: found.t0, v: found.v, drag: found.drag };
+};
+
+/** The players a touch can be placed on: their track ids, and each one's spot on the pitch at a source time as the 3D draws them. */
+export type BallPlayers = { tracks: readonly number[]; at: (track: number, t: number) => Vec2 | null };
+
+/** A touch key placed on a player (the ball there in world metres), or why it is not: nobody near the click (`alone`), or the named player not seen then. */
+type TouchPlace = { toucher: Toucher; point: Vec3 } | { alone: number | null } | { unseen: true };
+
+/** A touch a flight can meet: when, by whom, its key, and (placed on a player) the ball's point there, world metres. */
+type Touch = { t: number; by: number | null; key?: BallKey; anchor?: Vec3 };
+
 type Flights = {
   keys: BallKey[];
   states: KeyState[];
@@ -513,6 +590,7 @@ export class BallModel {
   private readonly fps: number;
   private readonly input: BallModelInput;
   private feetOf: ((track: number, t: number) => Vec2 | null) | null = null;
+  private playersOf: BallPlayers | null = null;
   private solved: Flights | null = null;
 
   constructor(input: BallModelInput) {
@@ -572,6 +650,61 @@ export class BallModel {
     this.solved = null;
   }
 
+  /** The players a touch key is placed on (set once their paths are known); setting it solves the flights again. */
+  get players(): BallPlayers | null {
+    return this.playersOf;
+  }
+
+  set players(value: BallPlayers | null) {
+    this.playersOf = value;
+    this.solved = null;
+  }
+
+  /**
+   * Where a touch key puts the ball (see the file comment): on its named player, else on the player its click's ray
+   * passes closest over at a header's or volley's height within TOUCH_NEAR (the event's player, `hint`, first when
+   * they are that close), else nowhere. Null without a camera on its frame or without the players.
+   */
+  touchPlace(key: BallKey, hint: number | null = null): TouchPlace | null {
+    const ray = this.rayOf(key);
+    const players = this.playersOf;
+    if (ray === null || players === null) return null;
+    const flat = ray.direction[0] * ray.direction[0] + ray.direction[2] * ray.direction[2];
+    if (flat < 1e-9) return null;
+    // The ray's point closest to the player's spot along the ground: how far it passes from them, and how high.
+    const over = (track: number) => {
+      const spot = players.at(track, key.t);
+      if (spot === null) return null;
+      const w = pitchToWorld(spot);
+      const s = ((w[0] - ray.origin[0]) * ray.direction[0] + (w[2] - ray.origin[2]) * ray.direction[2]) / flat;
+      if (!(s > 0)) return null;
+      const off = Math.hypot(ray.origin[0] + ray.direction[0] * s - w[0], ray.origin[2] + ray.direction[2] * s - w[2]);
+      return { track, w, off, height: ray.origin[1] + ray.direction[1] * s };
+    };
+    const place = (seen: { track: number; w: Vec3; off: number; height: number }, how: Toucher["how"]): TouchPlace => {
+      const height = Math.max(0, Math.min(TOUCH_TOP, seen.height));
+      return { toucher: { track: seen.track, how, off: seen.off, height, clamped: Math.abs(height - seen.height) > 1e-9 }, point: [seen.w[0], height, seen.w[2]] };
+    };
+    if (key.by !== undefined) {
+      const seen = over(key.by);
+      return seen === null ? { unseen: true } : place(seen, "named");
+    }
+    const all = players.tracks.flatMap((track) => {
+      const seen = over(track);
+      return seen === null ? [] : [seen];
+    });
+    const plausible = all.filter((seen) => seen.height >= TOUCH_LOW && seen.height <= TOUCH_HIGH);
+    const near = plausible.filter((seen) => seen.off <= TOUCH_NEAR).sort((a, b) => a.off - b.off);
+    const chosen = near.find((seen) => seen.track === hint) ?? near[0];
+    if (chosen !== undefined) return place(chosen, "suggested");
+    return { alone: plausible.length === 0 ? null : Math.min(...plausible.map((seen) => seen.off)) };
+  }
+
+  /** The player of a touch event within TOUCH_GAP of a touch key, or null: who a suggestion prefers when they are near too. */
+  private touchHint(key: BallKey): number | null {
+    return this.events.find((event) => event.by !== null && TOUCH_KINDS.has(event.kind) && Math.abs(event.t - key.t) <= TOUCH_GAP)?.by ?? null;
+  }
+
   /** The broadcast camera of the frame at source time t, or null. */
   private poseAt(t: number): CameraPose | null {
     const mapping = this.input.mappingAt(t);
@@ -627,7 +760,7 @@ export class BallModel {
    * the stretch's end, the person's ground key or feet stretch there, else the receiver of the pass that starts it,
    * else the ground ball there.
    */
-  private aimFor(arc: Arc, start: number, touch: { t: number; by: number | null; key?: BallKey } | undefined): { aim: Aim; by: "end" | "receiver" | "ground" | "touch"; track?: number } | null {
+  private aimFor(arc: Arc, start: number, touch: Touch | undefined): { aim: Aim; by: "end" | "receiver" | "ground" | "touch"; track?: number } | null {
     const feet = this.feetOf;
     if (touch !== undefined) {
       const spot = touch.by === null || feet === null ? null : feet(touch.by, touch.t);
@@ -653,14 +786,23 @@ export class BallModel {
     return spot === null ? null : { aim: { t, at: pitchToWorld(spot) }, by: "ground" };
   }
 
-  /** The touches a flight can meet: keys marked as touches and events of a player touching the ball, in time order. */
-  private touchesFrom(keys: readonly BallKey[], from: number): { t: number; by: number | null; key?: BallKey }[] {
+  /**
+   * The touches a flight can meet: keys marked as touches and events of a player touching the ball, in time order. A
+   * touch key placed on a player (`touchPlace`) carries the ball's point there (`anchor`): flights end and start
+   * exactly at it.
+   */
+  private touchesFrom(keys: readonly BallKey[], from: number): Touch[] {
     const events = this.events.filter((event) => event.by !== null && TOUCH_KINDS.has(event.kind) && event.t > from);
-    // A touch key and a touch event within TOUCH_GAP of it are one touch: the key's time and ray, the event's player.
+    // A touch key and a touch event within TOUCH_GAP of it are one touch: the key's time and ray, the event's player
+    // unless the key is placed on a player (named, or suggested by its ray).
     const keyed = keys
       .filter((key) => key.touch === true && key.image !== undefined && key.t > from)
-      .map((key) => ({ t: key.t, by: events.find((event) => Math.abs(event.t - key.t) <= TOUCH_GAP)?.by ?? null, key }));
-    const touches: { t: number; by: number | null; key?: BallKey }[] = [
+      .map((key): Touch => {
+        const event = this.touchHint(key);
+        const place = this.touchPlace(key, event);
+        return place !== null && "toucher" in place ? { t: key.t, by: place.toucher.track, key, anchor: place.point } : { t: key.t, by: event, key };
+      });
+    const touches: Touch[] = [
       ...keyed,
       ...events.filter((event) => !keyed.some((touch) => Math.abs(event.t - touch.t) <= TOUCH_GAP)).map((event) => ({ t: event.t, by: event.by })),
     ];
@@ -692,15 +834,21 @@ export class BallModel {
     let endsBy: Flight["endsBy"] = "landing";
     let fit: Flight["fit"] = "clicks";
     let aimed: Flight["aim"] = null;
+    // The touch keys placed on a player: the drawing does not bend off them (the ball sits on the player there).
+    const anchored = new Set<number>();
     for (let guard = 0; guard < 8; guard += 1) {
       const nextTouch = touches.find((touch) => touch.t > start.t + (touch.key !== undefined ? 0.02 : TOUCH_GAP));
       const windowEnd = nextTouch?.t ?? Infinity;
+      const anchor = nextTouch?.anchor !== undefined && nextTouch.t > start.t + 0.04 ? nextTouch.anchor : undefined;
+      if (anchor !== undefined) anchored.add(nextTouch!.t);
       // The clicks of this piece: up to the touch that ends it (a touch key is the ball there too).
       const mine = clicks.filter((index) => {
         const t = keys[index]!.t;
         return t > start.t + 0.02 && (nextTouch?.key !== undefined ? t <= windowEnd + 1e-6 : t < windowEnd - 0.02);
       });
       const rays = mine.flatMap((index) => {
+        // A touch placed on a player is where this piece ends exactly, not a click it is fitted to.
+        if (anchor !== undefined && keys[index]!.t === nextTouch!.t) return [];
         const ray = this.rayOf(keys[index]!);
         return ray === null ? [] : [ray];
       });
@@ -710,7 +858,17 @@ export class BallModel {
       const drags = rays.length >= DRAG_CLICKS ? DRAGS : [0];
       // A kick the person clicked happened then, give or take a frame or two; a kicker's feet only say who, around when.
       const late = kickKey !== undefined && segments.length === 0 ? KICK_EARLY : KICK_LATE;
-      if (rays.length >= 2) {
+      if (anchor !== undefined) {
+        // The touch is a fixed point, like the kick spot: the piece ends exactly on the player, its kick time and drag fitted to the clicks.
+        launch = anchoredLaunch(start.t, start.p, anchor, nextTouch!.t, rays, aspect, scan, drags, late);
+        if (segments.length === 0) {
+          const off = rays.length >= 2 && medianResidual(launch.t0, start.p, launch.v, rays, aspect, launch.drag) > MISFIT;
+          if (rays.length < 2 || off) {
+            fit = rays.length < 2 ? "aimed" : "disagree";
+            aimed = { by: "touch", ...(nextTouch!.by !== null ? { track: nextTouch!.by } : {}) };
+          }
+        }
+      } else if (rays.length >= 2) {
         // The ball is in the air at every click: a flight coming down before the last one is not the ball's.
         const minLanding = rays[rays.length - 1]!.t - 0.03;
         launch = scan ? scanKick(start.t, start.p, rays, aspect, null, 0, drags, minLanding, late) : fixedLaunch(start.t, start.p, rays, aspect, null, 0, drags, minLanding);
@@ -760,9 +918,10 @@ export class BallModel {
       const landsAt = landingTime(t0, start.p, launch.v, launch.drag);
       let end = Math.min(landsAt, t0 + MAX_FLIGHT);
       endsBy = landsAt <= t0 + MAX_FLIGHT ? "landing" : "limit";
-      // A touch just after the ball comes down is still the touch (a header or volley off a dropping ball).
-      if (nextTouch !== undefined && nextTouch.t < end + TOUCH_GAP && nextTouch.t < t0 + MAX_FLIGHT) {
-        end = Math.min(end, nextTouch.t);
+      // A touch just after the ball comes down is still the touch (a header or volley off a dropping ball); a touch
+      // placed on a player is where the piece was solved to end.
+      if (nextTouch !== undefined && (anchor !== undefined || (nextTouch.t < end + TOUCH_GAP && nextTouch.t < t0 + MAX_FLIGHT))) {
+        end = anchor !== undefined ? nextTouch.t : Math.min(end, nextTouch.t);
         endsBy = "touch";
       }
       const taker = this.with.find((range) => range.from > t0 + 0.05 && range.from < end);
@@ -782,8 +941,9 @@ export class BallModel {
       if (endsBy === "touch") {
         // A new flight from where the ball is at the touch (on the touch key's ray when it has one).
         let point = segmentAt(last, end);
-        const ray = nextTouch?.key === undefined ? null : this.rayOf(nextTouch.key);
-        if (ray !== null) {
+        const ray = nextTouch?.key === undefined || (anchor !== undefined && end === nextTouch.t) ? null : this.rayOf(nextTouch.key);
+        if (anchor !== undefined && end === nextTouch!.t) point = anchor;
+        else if (ray !== null) {
           const s = Math.max(0, dot3(sub3(point, ray.origin), ray.direction));
           point = [ray.origin[0] + ray.direction[0] * s, ray.origin[1] + ray.direction[1] * s, ray.origin[2] + ray.direction[2] * s];
         }
@@ -795,7 +955,7 @@ export class BallModel {
       break;
     }
     if (segments.length === 0) return null;
-    for (const segment of segments) segment.bends = this.bendsOf(segment, keys, clicks);
+    for (const segment of segments) segment.bends = this.bendsOf(segment, keys, clicks.filter((index) => !anchored.has(keys[index]!.t)));
     const last = segments[segments.length - 1]!;
     const final = segmentAt(last, last.end);
     return {
@@ -858,11 +1018,17 @@ export class BallModel {
         // How far the physical flight is from the click (the drawing bends to meet it).
         const residual = ray === null ? undefined : residualOf(ray, physicsAt(flight, key.t), aspect);
         keys[index] = { ...key, at: worldToPitch(point) };
+        // A touch key: on its player (the click's distance from them is what the editor shows, not a misfit), or why not.
+        const place = key.touch === true ? this.touchPlace(key, this.touchHint(key)) : null;
+        const placed = place !== null && "toucher" in place ? place.toucher : null;
         states[index] = {
           kind: "air",
           height: point[1],
-          ...(residual !== undefined ? { residual, ...(residual > MISFIT ? { misfit: true } : {}) } : {}),
+          ...(residual !== undefined ? { residual, ...(residual > MISFIT && placed === null ? { misfit: true } : {}) } : {}),
           ...(key.touch === true ? { touch: true } : {}),
+          ...(placed !== null ? { toucher: placed } : {}),
+          ...(place !== null && "alone" in place ? { alone: place.alone } : {}),
+          ...(place !== null && "unseen" in place ? { unseen: true as const } : {}),
         };
         if (ray !== null && key.air === true) {
           // The ball on this click's ray nearest the flight: behind the camera, or higher than any ball, it cannot be the ball.

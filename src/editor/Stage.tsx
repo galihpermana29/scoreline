@@ -5,6 +5,7 @@ import { cameraProject, cameraRay, nudge, PIN_POINTS, solvePins, turnTowards, zo
 import { renderScene, type Lens } from "../../shared/clip-scene";
 import type { Timeline } from "../../shared/clip-timeline";
 import { poseFromOrbit } from "../../shared/clip-camera3d";
+import { TOUCH_DISAGREE } from "../../shared/clip-ball";
 import { Moments3d, type BallOverlay, type BallPerson } from "../scene3d/runtime";
 import { ensureSceneFont, Scene3dView } from "../scene3d/view";
 import type { EditorClock } from "./clock";
@@ -1070,13 +1071,17 @@ const BallLayer = ({ ball, size, toPx }: { ball: BallStage; size: Size; toPx: (p
           <g
             key={`k${key.index}`}
             data-ballkey={here ? key.index : undefined}
-            className={`ce-ball-key is-${key.state}${selected ? " is-selected" : ""}${here ? " is-here" : ""}${key.misfit === true || key.midAir !== undefined ? " is-flagged" : ""}`}
+            className={`ce-ball-key is-${key.state}${selected ? " is-selected" : ""}${here ? " is-here" : ""}${key.misfit === true || key.midAir !== undefined || key.alone === true || (key.toucher !== undefined && key.toucher.off > TOUCH_DISAGREE) ? " is-flagged" : ""}`}
           >
             {here ? <circle className="ce-ball-key-hit" cx={x} cy={y} r={10} /> : null}
             <circle className="ce-ball-key-dot" cx={x} cy={y} r={selected ? 6 : 4.5} />
             {here && key.state === "air" ? (
               <text className="ce-ball-key-label" x={x + 10} y={y - 16}>
-                {key.height.toFixed(1)} m{key.residual !== undefined ? ` · ${Math.round(key.residual * 1080)} px` : ""}
+                {key.toucher !== undefined
+                  ? `${key.toucher.label}${key.toucher.how === "suggested" ? "?" : ""} · ${key.height.toFixed(1)} m`
+                  : key.alone === true
+                    ? `touch: no player near · ${key.height.toFixed(1)} m`
+                    : `${key.height.toFixed(1)} m${key.residual !== undefined ? ` · ${Math.round(key.residual * 1080)} px` : ""}`}
               </text>
             ) : here && key.midAir !== undefined ? (
               <text className="ce-ball-key-label" x={x + 10} y={y - 16}>

@@ -31,7 +31,7 @@ import { Inspector, Swatches } from "./Inspector";
 import { FreeCamera } from "./freeCamera";
 import { RenderControl } from "./RenderControl";
 import { freeTime, MIN_GAP, pairRanges, rangeKey, withCustomAngle, type Range } from "./povs";
-import { flightNeeds, FLIGHT_HINTS, flightSetMessage, inAirStretch, KICK_TOUCH, refusalMessage, SAME_KEY, settleAir, TOUCH_HEIGHT, withKeyAir, withKeyAt, withoutPart, withStretch, type BallPart, type BallPick } from "./ball";
+import { flightNeeds, FLIGHT_HINTS, flightSetMessage, inAirStretch, KICK_TOUCH, refusalMessage, SAME_KEY, settleAir, TOUCH_HEIGHT, withKeyAir, withKeyAt, touchMessage, withKeyToucher, withoutPart, withStretch, type BallPart, type BallPick } from "./ball";
 import { Stage } from "./Stage";
 import { activeFormat, cropAt, followPath, momentFrame, outputSize, type BallPass } from "../../shared/clip-format";
 import { fetchBallPass } from "../api/ballPass";
@@ -587,6 +587,10 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
     const key = ball.ball[index];
     if (key === undefined || (key.air !== true && !inAirStretch(ball, key.t))) return;
     const state = moments3d.resolveBall(range.from, range.to, ball).states[index];
+    if (state?.kind === "air" && state.touch === true) {
+      flash(touchMessage(state, (track) => moments3d.ballPeople(range.from, range.to, t).find((person) => person.track === track)?.label ?? `#${track}`));
+      return;
+    }
     if (state?.kind === "air") {
       const off = state.residual === undefined ? "" : `, the flight passes ${Math.round(state.residual * 1080)} px from your click${state.misfit === true ? " (more than it should: is the click on the ball?)" : ""}`;
       flash(`In the air: ${state.height.toFixed(1)} m up${off}`);
@@ -660,6 +664,18 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
     setBallPick(null);
     const effect = doc.time[pick.moment];
     if (effect?.kind !== "3d") return;
+    if ("touch" in pick) {
+      // Who touched the ball at a touch key: the ball is placed on them there.
+      const current = ballOf(pick.moment);
+      const index = current.ball.findIndex((key) => Math.abs(key.t - pick.touch) < SAME_KEY);
+      if (index < 0) return;
+      const written = withKeyToucher(current, index, track);
+      void writeBall(pick.moment, written, { persist: true, select: { kind: "ball", moment: pick.moment, part: "key", index } }).then((message) => {
+        if (message !== null) flash(message);
+        else reportAirKey(pick.moment, written, pick.touch);
+      });
+      return;
+    }
     const stretch =
       "kick" in pick
         ? (() => {
@@ -834,7 +850,9 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
       ? ballPick !== null
         ? "kick" in ballPick
           ? `Go to the frame the ball leaves the foot, then click the player who kicks it (now ${formatTime(now.source)}) · Esc cancels`
-          : `Click the player who has the ball from ${formatTime(ballPick.from)} to ${formatTime(ballPick.to)} · Esc cancels`
+          : "touch" in ballPick
+            ? `Click the player who touched the ball at ${formatTime(ballPick.touch)} · Esc cancels`
+            : `Click the player who has the ball from ${formatTime(ballPick.from)} to ${formatTime(ballPick.to)} · Esc cancels`
         : ballOverlay === null
           ? `Ball at ${formatTime(now.source)}: this frame has no pitch camera yet · track this moment (Inspector) first`
           : `Ball at ${formatTime(now.source)}${moment3dIndex < 0 ? " · before the 3D bar" : ""} · white ring: the 3D ball${ballOverlay.now === null ? " (none here)" : ballOverlay.now.height >= 0.05 ? ` ${ballOverlay.now.height.toFixed(1)} m up` : ""} · click the real ball for a key (high in the air too)`
@@ -1142,7 +1160,8 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
               setBallPick(pending);
               if (pending !== null) {
                 setToolId("ball");
-                if (!("kick" in pending) && (clock.moment().source < pending.from - 1e-6 || clock.moment().source > pending.to + 1e-6)) clock.seekSource(pending.from);
+                if ("touch" in pending) clock.seekSource(pending.touch);
+                else if (!("kick" in pending) && (clock.moment().source < pending.from - 1e-6 || clock.moment().source > pending.to + 1e-6)) clock.seekSource(pending.from);
               }
             },
             picking: ballPick,

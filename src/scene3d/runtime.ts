@@ -62,6 +62,9 @@ export type BallOverlay = {
     misfit?: boolean;
     /** A ground key a flight passes over: how high (metres). */
     midAir?: number;
+    /** A touch key placed on a player: who (their scene label, else the track id) and how; `alone`: no player near the touch (or the named one not seen then). */
+    toucher?: { label: string; how: "named" | "suggested"; off: number };
+    alone?: true;
   }[];
   path: { t: number; image: Vec2; air: boolean }[];
   /** The solved flights around t: where each comes down (on this frame's picture) and how high it gets. */
@@ -301,7 +304,14 @@ export class Moments3d {
           : state.kind === "ground" && state.midAir !== undefined
             ? { midAir: state.midAir }
             : {};
-      return [{ index, t: key.t, image: key.image ?? seen(key.at, height), height, state: state.kind, ...extra }];
+      const touch =
+        state.kind !== "air" || state.touch !== true
+          ? {}
+          : state.toucher !== undefined
+            ? { toucher: { label: this.personLabel(prepared, state.toucher.track), how: state.toucher.how, off: state.toucher.off } }
+            : { alone: true as const };
+      return [{ index, t: key.t, image: key.image ?? seen(key.at, height), height, state: state.kind, ...extra, ...touch }];
+
     });
     const landings = model.arcs.flatMap((arc) => {
       const flight = arc.flight;
@@ -337,6 +347,12 @@ export class Moments3d {
       const sample = person.bySample.get(f) ?? person.bySample.get(f - 1) ?? person.bySample.get(f + 1);
       return sample === undefined ? [] : [{ track: person.id, box: sample.box, label: person.label ?? (person.number !== null ? `No. ${person.number}` : `#${person.id}`) }];
     });
+  }
+
+  /** A tracked person as the Ball mode names them: their scene label, else their shirt number, else the track id. */
+  private personLabel(prepared: Prepared, track: number): string {
+    const person = prepared.personOf.get(track);
+    return person?.label ?? (person?.number != null ? `No. ${person.number}` : `#${track}`);
   }
 
   /** Whether the moment's tracking is loaded and measured anything inside it (the editor's 3D / Footage default). */

@@ -470,6 +470,14 @@ export const prepareMoment = (input: MomentInput): Prepared => {
     const moving = person === undefined ? null : motionAt(person.motion, t);
     return moving === null ? null : [moving.at[0] + Math.sin(moving.facing) * FEET_AHEAD, moving.at[1] + Math.cos(moving.facing) * FEET_AHEAD];
   };
+  // A touch key is placed on its player's spot as the figures are drawn (shared/clip-ball.ts "touch key").
+  ball.players = {
+    tracks: people.map((person) => person.id),
+    at: (track, t) => {
+      const person = prepared.personOf.get(track);
+      return person === undefined ? null : (motionAt(person.motion, t)?.at ?? null);
+    },
+  };
   for (const event of prepared.events) {
     if ((event.kind !== "pass" && event.kind !== "shot") || event.by === null) continue;
     const person = prepared.personOf.get(event.by);

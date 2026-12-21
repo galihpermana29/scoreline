@@ -3,7 +3,8 @@ import { round3 } from "../../shared/clip-edit";
 import { BALL_LEAD, MAX_PEAK, type Flight } from "../../shared/clip-ball";
 import type { MomentBall } from "../../shared/clip-scene3d";
 import type { Moments3d } from "../scene3d/runtime";
-import { FLIGHT_HINTS, flightNeeds, inAirStretch, MIN_STRETCH, withKeyAir, withKeyTouch, withStretch, type BallPart, type BallPick } from "./ball";
+import { TOUCH_DISAGREE, type KeyState } from "../../shared/clip-ball";
+import { FLIGHT_HINTS, flightNeeds, inAirStretch, MIN_STRETCH, touchMessage, withKeyAir, withKeyToucher, withKeyTouch, withStretch, type BallPart, type BallPick } from "./ball";
 import type { Selection } from "./editState";
 import type { Range } from "./povs";
 import { formatTime } from "./Timeline";
@@ -80,6 +81,66 @@ const playerName = (moments3d: Moments3d, range: Range, track: number): string =
   return person === undefined || person.label === `#${track}` ? `#${track}` : `${person.label} (#${track})`;
 };
 
+/**
+ * Who touched the ball at a touch key (ticket scl-7rb.22): the ball is placed on that player. Without a name the
+ * player the click passes closest over is suggested and used; the person names someone from the list or by clicking
+ * them on the footage, or goes back to the suggestion.
+ */
+const Toucher = ({ moment, index, state, ball, moments3d, range, report }: { moment: number; index: number; state: KeyState; ball: BallApi; moments3d: Moments3d; range: Range; report: (message: Promise<string | null>) => void }) => {
+  const current = ball.of(moment);
+  const key = current.ball[index];
+  if (key === undefined || key.touch !== true || state.kind !== "air") return null;
+  const people = moments3d.shotTargets(range.from, range.to).people;
+  const name = (track: number) => playerName(moments3d, range, track);
+  // Who the suggestion is: this placement's when nobody is named, else what it would be with the name taken off.
+  const suggestion = (): number | null => {
+    if (key.by === undefined) return state.toucher?.how === "suggested" ? state.toucher.track : null;
+    const unnamed = moments3d.resolveBall(range.from, range.to, withKeyToucher(current, index, null)).states[index];
+    return unnamed?.kind === "air" && unnamed.toucher !== undefined ? unnamed.toucher.track : null;
+  };
+  const suggested = suggestion();
+  const picking = ball.picking !== null && ball.picking.moment === moment && "touch" in ball.picking;
+  const write = (track: number | null) => report(ball.write(moment, withKeyToucher(current, index, track), { persist: true, select: { kind: "ball", moment, part: "key", index } }));
+  const flagged = state.toucher === undefined || state.toucher.off > TOUCH_DISAGREE || state.toucher.clamped;
+  return (
+    <>
+      <label className="ce-field">
+        <span className="ce-field-label">Who touched it</span>
+        <span className="ce-field-control">
+          <select
+            className="ce-select"
+            value={key.by === undefined ? "" : String(key.by)}
+            onChange={(event) => write(event.target.value === "" ? null : Number(event.target.value))}
+            aria-label="Who touched the ball"
+          >
+            <option value="">{suggested !== null ? `Suggested: ${name(suggested)}` : "Suggested: nobody"}</option>
+            {key.by !== undefined && !people.some((person) => person.track === key.by) ? <option value={key.by}>#{key.by}</option> : null}
+            {people.map((person) => (
+              <option key={person.track} value={person.track}>
+                {person.label === `#${person.track}` ? `#${person.track}` : `${person.label} (#${person.track})`}
+              </option>
+            ))}
+          </select>
+        </span>
+      </label>
+      <button
+        type="button"
+        className={`ce-wide${picking ? " is-on" : ""}`}
+        aria-pressed={picking}
+        onClick={() => {
+          if (picking) ball.pick(null);
+          else ball.pick({ moment, touch: key.t });
+        }}
+      >
+        {picking ? "Click the player who touched it... (Esc cancels)" : "Pick who touched it on the footage"}
+      </button>
+      <p className={`ce-help${flagged ? " is-pending" : ""}`} role="status">
+        {touchMessage(state, name)}
+      </p>
+    </>
+  );
+};
+
 /** A picture residual (picture heights) in pixels of a 1080-line frame. */
 const pixels = (residual: number): number => Math.round(residual * 1080);
 
@@ -95,7 +156,9 @@ const flightStory = (flight: Flight, moments3d: Moments3d, range: Range): string
         : flight.aim.by === "end"
           ? "where you keyed it coming down"
           : flight.aim.by === "touch"
-            ? "the touch you keyed"
+            ? flight.aim.track !== undefined
+              ? `the touch you keyed on ${who(flight.aim.track)}`
+              : "the touch you keyed"
             : "the ball on the ground at the stretch's end";
   const drag = flight.segments.some((segment) => segment.drag > 0) ? " with air drag" : "";
   const solved =
@@ -165,7 +228,7 @@ export const BallSpanPanel = ({ moment, from, to, ball, moments3d, select, seek,
   const [error, report] = useError();
   if (range === null) return null;
   const current = ball.of(moment);
-  const picking = ball.picking !== null && ball.picking.moment === moment && !("kick" in ball.picking);
+  const picking = ball.picking !== null && ball.picking.moment === moment && "from" in ball.picking;
   const make = (stretch: Parameters<typeof withStretch>[1]) => {
     const placed = withStretch(current, stretch);
     report(ball.write(moment, placed.ball, { persist: true, select: { kind: "ball", moment, part: stretch.kind, index: placed.index } }));
@@ -237,7 +300,11 @@ export const BallPartPanel = ({ moment, part, index, ball, moments3d, seek, sele
             : state.kind === "air"
               ? `in the air ${state.height.toFixed(1)} m above ${at[0].toFixed(1)}, ${at[1].toFixed(1)} m`
               : `on the pitch at ${at[0].toFixed(1)}, ${at[1].toFixed(1)} m`}
-          {state.kind === "air" && state.residual !== undefined ? ` · ${pixels(state.residual)} px off the flight` : ""}
+          {state.kind === "air" && state.toucher !== undefined
+            ? ` · on ${playerName(moments3d, range, state.toucher.track)}`
+            : state.kind === "air" && state.residual !== undefined
+              ? ` · ${pixels(state.residual)} px off the flight`
+              : ""}
         </p>
         {state.kind === "air" && state.misfit === true ? (
           <p className="ce-help is-pending" role="status">
@@ -302,10 +369,11 @@ export const BallPartPanel = ({ moment, part, index, ball, moments3d, seek, sele
               </button>
             </span>
             <span className="ce-field-hint">
-              {key.touch === true ? "A header or volley here: the ball starts a new flight from this point." : "On: a player heads or volleys the ball here, and it starts a new flight."}
+              {key.touch === true ? "A header, chest or volley here: the ball sits on the player who touched it and starts a new flight from there." : "On: a player heads, chests or volleys the ball here, and it starts a new flight."}
             </span>
           </label>
         ) : null}
+        {key.image !== undefined && flying && key.touch === true ? <Toucher moment={moment} index={index} state={state} ball={ball} moments3d={moments3d} range={range} report={report} /> : null}
         {needs === "start" || needs === "both" ? (
           <button
             type="button"
