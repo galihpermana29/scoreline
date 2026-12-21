@@ -383,6 +383,20 @@ const ballTimes = (corrections: Corrections | undefined): number[] => [
   ...[...(corrections?.ballWith ?? []), ...(corrections?.ballAir ?? [])].flatMap((range) => [range.from, range.to]),
 ];
 
+/**
+ * Whether an entry spans exactly its moment (within 0.05 s), the room its
+ * ball corrections made aside: a ball key or stretch outside the moment (a
+ * kick keyed just before the 3D bar) widens the entry to hold it, and that
+ * is not a moved moment.
+ */
+export const entrySpansMoment = (entry: Pick<MomentScene, "from" | "to" | "corrections">, moment: Pick<Moment3d, "from" | "to">): boolean => {
+  const times = ballTimes(entry.corrections);
+  const near = (a: number, b: number) => Math.abs(a - b) <= 0.05;
+  const fromOk = near(entry.from, moment.from) || (entry.from < moment.from && times.length > 0 && near(entry.from, Math.min(...times)));
+  const toOk = near(entry.to, moment.to) || (entry.to > moment.to && times.length > 0 && near(entry.to, Math.max(...times)));
+  return fromOk && toOk;
+};
+
 /** A 3D moment's ball as the editor's Ball mode edits it: the keys, the stretches at a player's feet, the stretches in the air. */
 export type MomentBall = { ball: BallKey[]; ballWith: BallWith[]; ballAir: BallAir[] };
 
@@ -1096,7 +1110,9 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
       list(ctx, corrections["ball"] ?? [], `${cPath}.ball`, 500)?.forEach((key, index) => {
         const keyPath = `${cPath}.ball[${index}]`;
         if (!isObject(key)) return void ctx.problems.push({ path: keyPath, message: "must be an object {t, at}" });
-        only(ctx, key, keyPath, ["t", "at", "image"], "a ball key");
+        only(ctx, key, keyPath, ["t", "at", "image", "air"], "a ball key");
+        if (key["air"] !== undefined && key["air"] !== true) ctx.problems.push({ path: `${keyPath}.air`, message: "must be true (the ball was clicked in flight), or left out" });
+        if (key["air"] === true && key["image"] === undefined) ctx.problems.push({ path: `${keyPath}.air`, message: "an in-air key needs the picture point it was clicked at (image)" });
         const t = time(ctx, key["t"], `${keyPath}.t`, range);
         if (t !== null) {
           if (t <= lastT) ctx.problems.push({ path: `${keyPath}.t`, message: "ball keys must be in increasing time order" });

@@ -5,7 +5,7 @@ import type { Range } from "./povs";
 import type { FreeCamera } from "./freeCamera";
 import type { Moments3d } from "../scene3d/runtime";
 import { MAX_NOTE } from "../../shared/clip-note";
-import { sceneFor, styleOnlyEntry, type CameraShot, type MomentStyle, type PlayerStyle, type Scene3d, type SceneLook } from "../../shared/clip-scene3d";
+import { entrySpansMoment, sceneFor, styleOnlyEntry, type CameraShot, type MomentStyle, type PlayerStyle, type Scene3d, type SceneLook } from "../../shared/clip-scene3d";
 import {
   fetchDirectStatus,
   fetchTrackStatus,
@@ -921,8 +921,7 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
   };
   const percent = running ? Math.round(status.progress * 100) : 0;
   // The agent's entry no longer spans the moment (the moment was moved or widened after it ran).
-  const mismatch =
-    entry !== undefined && !styleOnlyEntry(entry) && (Math.abs(entry.from - effect.from) > 0.05 || Math.abs(entry.to - effect.to) > 0.05);
+  const mismatch = entry !== undefined && !styleOnlyEntry(entry) && !entrySpansMoment(entry, effect);
   const look = entry?.look ?? "grey";
   const players = entry?.players ?? "solid";
   const style = (next: MomentStyle) => {

@@ -141,13 +141,22 @@ export type ClipTracking = {
   ball: { samples: BallSample[]; note: string };
 };
 
+/** Seconds tracked (and sliced) after a 3D moment. */
+export const MOMENT_MARGIN = 1;
+/**
+ * Seconds tracked (and sliced) before a 3D moment: the Ball mode reaches this far back (`BALL_LEAD`), where a long
+ * ball kicked just before the 3D bar is keyed, so its kick lines up through measured cameras like the rest of the
+ * flight instead of through an older calibration (ticket scl-7rb.17).
+ */
+export const MOMENT_LEAD = 2;
+
 /**
  * The part of a tracking a stretch of the clip needs: its frames, the
- * samples of every track inside it and the ball there, `margin` seconds
- * either side. Shots, teams and the rest are kept whole.
+ * samples of every track inside it and the ball there, `lead` seconds
+ * before and `margin` seconds after. Shots, teams and the rest are kept whole.
  */
-export const sliceTracking = (tracking: ClipTracking, from: number, to: number, margin = 1): ClipTracking => {
-  const first = Math.floor((from - margin) * tracking.analysis.fps);
+export const sliceTracking = (tracking: ClipTracking, from: number, to: number, margin = MOMENT_MARGIN, lead = MOMENT_LEAD): ClipTracking => {
+  const first = Math.floor((from - lead) * tracking.analysis.fps);
   const last = Math.ceil((to + margin) * tracking.analysis.fps);
   const inside = (f: number) => f >= first && f <= last;
   return {

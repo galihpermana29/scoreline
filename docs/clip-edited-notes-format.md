@@ -103,7 +103,7 @@ One entry per 3D moment the video plays, in time order (`index` is the order; `d
   Track ids refer to the clip's tracking (`<id>.tracking.json`), which does not travel with the zip; `identities` names the ones that matter.
 - `pacing`: the scene's own slow stretches, freezes and replays: `{author, kind, rate | hold, source, label, from, to, shows}`.
 - `hideDrawings`: the clip-edit drawings the agent left out of this moment (`{author, ids}`), or null; `corrections`: the agent's track `merge`s and `hide`s, or null.
-- `ball`: the ball corrections: `keys` (`{author, at, image?, t, times, source}`, `at` in pitch metres), `withPlayer` (`{author, with, from, to, shows, source}`: the ball at that track's feet), `inAir` (`{author, peak?, from, to, shows, source}`); `author` is `person` when a person set them in Ball mode.
+- `ball`: the ball corrections: `keys` (`{author, at, image?, air?, t, times, source}`, `at` in pitch metres, `air: true` for a ball clicked in flight), `withPlayer` (`{author, with, from, to, shows, source}`: the ball at that track's feet), `inAir` (`{author, peak?, from, to, shows, source}`); `author` is `person` when a person set them in Ball mode.
 - `summary`: `{author: "agent", text}`, the director agent's closing words for this moment - what it did, what it decided against, and its answers to the person's notes - or null when no agent run left one (scenes directed before the summary was kept have none).
 
 ## Version

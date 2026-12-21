@@ -36,7 +36,7 @@ import { describeShows, groundDrawings, groundPointsAt, toPitchFor, type Drawing
 import { calibrationsOf, clamp, freezesAt, type ClipEdit } from "../shared/clip-edit.js";
 import type { Vec2 } from "../shared/clip-pitch.js";
 import { footageFreezesIn, MAX_SUMMARY, momentBeats, momentFreezes, SAME_INSTANT, sceneFor, type MomentScene, type Scene3d } from "../shared/clip-scene3d.js";
-import { sliceTracking, type ClipTracking } from "../shared/clip-tracking.js";
+import { MOMENT_LEAD, sliceTracking, type ClipTracking } from "../shared/clip-tracking.js";
 import { buildTimeline } from "../shared/clip-timeline.js";
 import type { ClipDescription } from "./recorder.js";
 
@@ -267,7 +267,7 @@ type Summary = {
 
 /** The tracking of a moment condensed for an agent reader (the raw slice is megabytes). */
 export const summariseTracking = (tracking: ClipTracking, range: DirectRange): Summary => {
-  const slice = sliceTracking(tracking, range.from, range.to, MARGIN);
+  const slice = sliceTracking(tracking, range.from, range.to, MARGIN, MARGIN);
   const fps = slice.analysis.fps;
   const every = Math.max(1, Math.round(SUMMARY_STEP * fps));
   const keep = (f: number) => f % every === 0;
@@ -783,7 +783,7 @@ export const createDirectorJobs = (config: DirectorConfig, library: DirectLibrar
       // 1. Fresh tracking for the moment, measured first when missing.
       if (!trackingIsFresh(await readTracking(id), found.edit, range)) {
         set({ phase: "tracking", stage: "Tracking the moment first", progress: 0 });
-        await ensureTracking(id, { from: Math.max(0, range.from - MARGIN), to: range.to + MARGIN }, (progress, stage) => set({ progress, stage: `Tracking: ${stage}` }), () => job.cancelled);
+        await ensureTracking(id, { from: Math.max(0, range.from - MOMENT_LEAD), to: range.to + MARGIN }, (progress, stage) => set({ progress, stage: `Tracking: ${stage}` }), () => job.cancelled);
         if (job.cancelled) throw new Error("Cancelled.");
       }
       const tracking = await readTracking(id);

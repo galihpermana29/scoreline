@@ -29,8 +29,6 @@ import { trackClip } from "./tracking/pipeline.js";
 /** A stretch of source seconds to track; the whole clip when absent. */
 export type TrackRange = { from: number; to: number };
 
-/** Seconds tracked beyond each side of a 3D moment. */
-export const MOMENT_MARGIN = 1;
 
 /** Where a Track runs: in a job process on this server, or on the Mac worker (server/track-remote.ts). */
 export type TrackWhere = "server" | "mac";

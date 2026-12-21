@@ -16,6 +16,7 @@ import {
   type Scene3d,
 } from "../../shared/clip-scene3d";
 import type { Vec2 } from "../../shared/clip-pitch";
+import { BALL_LEAD, clampToSurround, offPitch } from "../../shared/clip-ball";
 import { buildTimeline, playheadSource, type TimelinePiece } from "../../shared/clip-timeline";
 import { saveClipEdit } from "../api/clipEdit";
 import { fetchGrass, fetchScene3d, fetchTrackingSlice, saveScene3d } from "../api/scene3d";
@@ -30,7 +31,7 @@ import { Inspector, Swatches } from "./Inspector";
 import { FreeCamera } from "./freeCamera";
 import { RenderControl } from "./RenderControl";
 import { freeTime, MIN_GAP, pairRanges, rangeKey, withCustomAngle, type Range } from "./povs";
-import { withKeyAt, withoutPart, withStretch, type BallPart } from "./ball";
+import { flightNeeds, FLIGHT_HINTS, flightSetMessage, inAirStretch, KICK_TOUCH, refusalMessage, SAME_KEY, settleAir, TOUCH_HEIGHT, withKeyAir, withKeyAt, withoutPart, withStretch, type BallPart, type BallPick } from "./ball";
 import { Stage } from "./Stage";
 import { formatTime, Timeline } from "./Timeline";
 import { TOOLS, ToolGlyph, toolById, type ToolId } from "./tools";
@@ -489,72 +490,163 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
     [doc.time, scene3d],
   );
   /**
-   * Writes a moment's ball as the person's: every clicked key's spot solved from its picture point first (as the 3D
-   * draws it), then into the scene like the POVs (the preview at once; saved when `persist`). Answers why it did not
-   * save, or null.
+   * Writes a moment's ball as the person's: an air stretch set up around every in-air key whose flight's ends are
+   * known, every clicked key's spot solved from its picture point (as the 3D draws it), then into the scene like the
+   * POVs (the preview at once; saved when `persist`). Refused, with the reason, when an in-air key cannot be the ball on
+   * its flight (behind the camera, or higher than any ball flies). Answers why it did not save, or null.
    */
   const writeBall = useCallback(
     (moment: number, ball: MomentBall, options: { persist: boolean; select?: Selection } = { persist: true }): Promise<string | null> => {
       const effect = doc.time[moment];
       const range = drawnRange(moment);
       if (effect?.kind !== "3d" || range === null) return Promise.resolve(null);
-      const solved = moments3d.resolveBall(range.from, range.to, ball);
-      const off = solved.ball.find((key) => key.at[0] < -20 || key.at[0] > 125 || key.at[1] < -20 || key.at[1] > 88);
-      if (off !== undefined) return Promise.resolve(`The ball at ${formatTime(off.t)} would land off the pitch: click the ball itself, or line up the pitch first.`);
-      if (options.select !== undefined) select(options.select);
-      return updateScene((scene) => withMomentBall(scene, { from: effect.from, to: effect.to }, solved), options.persist);
+      const settled = settleAir(ball);
+      const solved = moments3d.resolveBall(range.from, range.to, settled);
+      const refused = solved.refusals.findIndex((refusal) => refusal !== null);
+      if (refused >= 0) return Promise.resolve(refusalMessage(solved.ball.ball[refused]!.t, solved.refusals[refused]!));
+      if (options.select !== undefined) {
+        // Settling can add stretches before a selected one: select it again by its times.
+        const chosen = options.select;
+        if (chosen !== null && chosen.kind === "ball" && chosen.part !== "key") {
+          const list = chosen.part === "with" ? ball.ballWith : ball.ballAir;
+          const target = list[chosen.index];
+          const now = chosen.part === "with" ? solved.ball.ballWith : solved.ball.ballAir;
+          const index = target === undefined ? -1 : now.findIndex((other) => Math.abs(other.from - target.from) < 1e-6 && Math.abs(other.to - target.to) < 1e-6);
+          select(index >= 0 ? { ...chosen, index } : null);
+        } else select(chosen);
+      }
+      return updateScene((scene) => withMomentBall(scene, { from: effect.from, to: effect.to }, solved.ball), options.persist);
     },
     [doc.time, drawnRange, moments3d, select, updateScene],
   );
   const reportBall = (message: string | null) => {
     if (message !== null) flash(message);
   };
-  const ballMode = toolId === "ball" && moment3d !== undefined && now.inThree;
-  /** The Ball tool's player pick: the next click on the footage names who has the ball over this stretch. */
-  const [ballPick, setBallPick] = useState<{ moment: number; from: number; to: number } | null>(null);
+  /**
+   * The 3D moment the Ball mode works on: the one under the playhead, or the
+   * next one when the playhead sits within BALL_LEAD before it (where a long
+   * ball kicked just before the 3D bar can be keyed).
+   */
+  const ballIndex =
+    moment3dIndex >= 0
+      ? moment3dIndex
+      : doc.time.findIndex((effect) => effect.kind === "3d" && now.source >= effect.from - BALL_LEAD - 1e-6 && now.source < effect.from - 1e-6);
+  const ballEffect = ballIndex >= 0 && doc.time[ballIndex]?.kind === "3d" ? (doc.time[ballIndex] as Extract<TimeEffect, { kind: "3d" }>) : undefined;
+  const ballMode = toolId === "ball" && ballEffect !== undefined && (moment3dIndex < 0 || now.inThree);
+  /** The Ball tool's player pick: the next click on the footage names who has the ball over a stretch, or who kicks it on this frame. */
+  const [ballPick, setBallPick] = useState<BallPick | null>(null);
   useEffect(() => {
     if (!ballMode) setBallPick(null);
   }, [ballMode]);
-  /** A click on the ball on the footage at the playhead: a key there (moving the one already on this frame). */
-  const ballClick = (image: Vec2) => {
-    if (moment3d === undefined) {
-      flash("Put the playhead inside a 3D moment to correct its ball.");
-      return;
-    }
-    const range = drawnRange(moment3dIndex);
-    // The key belongs to the frame on screen: the browser shows the frame starting at or before the playhead, so snap down to it.
+  /** The time of the frame on screen: the browser shows the frame starting at or before the playhead, so snap down to it. */
+  const shownTime = (): number => {
     const fps = clip.quality.fps;
     const source = clock.moment().source;
-    const shown = fps === null || fps <= 0 ? source : Math.floor(source * fps + 1e-6) / fps;
-    const t = round3(Math.min(moment3d.to, Math.max(moment3d.from, shown)));
+    return fps === null || fps <= 0 ? source : Math.floor(source * fps + 1e-6) / fps;
+  };
+  /** Says where an in-air key went: its height on its flight, or what its flight still needs. */
+  const reportAirKey = (moment: number, written: MomentBall, t: number) => {
+    const range = drawnRange(moment);
+    if (range === null) return;
+    // The ball as just written (the scene state of this render is older).
+    const ball = settleAir(written);
+    const index = ball.ball.findIndex((key) => Math.abs(key.t - t) < SAME_KEY);
+    const key = ball.ball[index];
+    if (key === undefined || (key.air !== true && !inAirStretch(ball, key.t))) return;
+    const state = moments3d.resolveBall(range.from, range.to, ball).states[index];
+    if (state?.kind === "air") {
+      flash(`In the air: ${state.height.toFixed(1)} m up`);
+      return;
+    }
+    const needs = flightNeeds(ball, key.t) ?? "both";
+    flash(`In the air: ${FLIGHT_HINTS[needs]}`);
+  };
+  /**
+   * A click on the ball on the footage at the playhead: a key there (moving the key already on this frame). A click
+   * whose spot on the grass falls off the pitch (or that lands inside an air stretch) is a ball in flight: an in-air key.
+   */
+  const ballClick = (image: Vec2) => {
+    if (ballEffect === undefined) {
+      flash("Put the playhead inside a 3D moment (or just before one) to correct its ball.");
+      return;
+    }
+    const range = drawnRange(ballIndex);
+    const t = round3(Math.min(ballEffect.to, Math.max(ballEffect.from - BALL_LEAD, shownTime())));
     if (range === null || moments3d.ballOverlay(range.from, range.to, t) === null) {
       flash("This frame has no pitch camera yet: track the moment (or line up the pitch) first.");
       return;
     }
-    const placed = withKeyAt(ballOf(moment3dIndex), t, image, [0, 0]);
-    void writeBall(moment3dIndex, placed.ball, { persist: true, select: { kind: "ball", moment: moment3dIndex, part: "key", index: placed.index } }).then(reportBall);
+    const current = ballOf(ballIndex);
+    const ground = moments3d.ballGround(t, image);
+    const air = inAirStretch(current, t) || offPitch(ground);
+    let placed = withKeyAt(current, t, image, clampToSurround(ground), air);
+    let landed: "starts" | "ends" | null = null;
+    if (air && !offPitch(ground)) {
+      // Inside a flight, a click the flight puts on the grass (under TOUCH_HEIGHT) is the ball touching down: the
+      // flight ends there (a landing, a bounce).
+      const state = moments3d.resolveBall(range.from, range.to, settleAir(placed.ball)).states[placed.index];
+      if (state?.kind === "air" && state.height < TOUCH_HEIGHT) {
+        const onGrass = withKeyAir(placed.ball, placed.index, false);
+        placed = { ball: onGrass, index: onGrass.ball.findIndex((key) => Math.abs(key.t - t) < 1e-6) };
+        // Keys of the flight before it: the ball lands here; none: it is kicked from here.
+        const flight = current.ballAir.find((stretch) => t > stretch.from + 1e-6 && t < stretch.to - 1e-6);
+        landed = flight !== undefined && current.ball.some((key) => key.air === true && key.t > flight.from + 1e-6 && key.t < t - 1e-6) ? "ends" : "starts";
+      }
+    }
+    const written = placed.ball;
+    void writeBall(ballIndex, written, { persist: true, select: { kind: "ball", moment: ballIndex, part: "key", index: placed.index } }).then((message) => {
+      if (message !== null) flash(message);
+      else if (landed !== null) flash(landed === "ends" ? "On the grass: the flight touches down here" : "On the grass: the flight starts here");
+      else if (air) reportAirKey(ballIndex, written, t);
+      else {
+        const flight = flightSetMessage(current, written);
+        if (flight !== null) flash(flight);
+      }
+    });
   };
-  /** A key dragged on the footage to where the ball really is (saved when the drag ends). */
+  /** A key dragged on the footage to where the ball really is (saved when the drag ends); dragged off the pitch, it flies. */
   const ballDrag = (index: number, image: Vec2, persist: boolean) => {
-    if (moment3d === undefined) return;
-    const ball = ballOf(moment3dIndex);
+    if (ballEffect === undefined) return;
+    const ball = ballOf(ballIndex);
     const key = ball.ball[index];
     if (key === undefined) return;
-    const keys = ball.ball.map((other, at) => (at === index ? { ...other, image: [Math.round(image[0] * 1e4) / 1e4, Math.round(image[1] * 1e4) / 1e4] as Vec2 } : other));
-    void writeBall(moment3dIndex, { ...ball, ball: keys }, { persist, select: { kind: "ball", moment: moment3dIndex, part: "key", index } }).then(reportBall);
+    const point: Vec2 = [Math.round(image[0] * 1e4) / 1e4, Math.round(image[1] * 1e4) / 1e4];
+    const air = key.air === true || inAirStretch(ball, key.t) || offPitch(moments3d.ballGround(key.t, point));
+    const keys = ball.ball.map((other, at) => (at === index ? { ...other, image: point, ...(air ? { air: true as const } : {}) } : other));
+    const written = { ...ball, ball: keys };
+    void writeBall(ballIndex, written, { persist, select: { kind: "ball", moment: ballIndex, part: "key", index } }).then((message) => {
+      if (message !== null) flash(message);
+      else if (persist && air) reportAirKey(ballIndex, written, key.t);
+    });
   };
-  /** The player picked on the footage for the pending stretch: the ball sits at their feet there. */
+  /** The player picked on the footage: the ball sits at their feet over the pending stretch, or until this frame (the kick). */
   const ballPickPlayer = (track: number) => {
     const pick = ballPick;
     if (pick === null) return;
     setBallPick(null);
-    const placed = withStretch(ballOf(pick.moment), { kind: "with", from: pick.from, to: pick.to, with: track });
-    void writeBall(pick.moment, placed.ball, { persist: true, select: { kind: "ball", moment: pick.moment, part: "with", index: placed.index } }).then(reportBall);
+    const effect = doc.time[pick.moment];
+    if (effect?.kind !== "3d") return;
+    const stretch =
+      "kick" in pick
+        ? (() => {
+            const to = round3(Math.min(effect.to, Math.max(effect.from - BALL_LEAD + KICK_TOUCH, shownTime())));
+            return { from: round3(Math.max(effect.from - BALL_LEAD, to - KICK_TOUCH)), to };
+          })()
+        : { from: pick.from, to: pick.to };
+    const before = ballOf(pick.moment);
+    const placed = withStretch(before, { kind: "with", ...stretch, with: track });
+    void writeBall(pick.moment, placed.ball, { persist: true, select: { kind: "ball", moment: pick.moment, part: "with", index: placed.index } }).then((message) => {
+      if (message !== null) flash(message);
+      else {
+        const flight = flightSetMessage(before, placed.ball);
+        if (flight !== null) flash(flight);
+      }
+    });
   };
   const removeBall = (moment: number, part: BallPart, index: number) => {
     void writeBall(moment, withoutPart(ballOf(moment), part, index), { persist: true, select: null }).then(reportBall);
   };
-  const ballRange = ballMode ? drawnRange(moment3dIndex) : null;
+  const ballRange = ballMode ? drawnRange(ballIndex) : null;
   const ballOverlay = ballRange === null ? null : moments3d.ballOverlay(ballRange.from, ballRange.to, now.source);
   const ballPeople = ballRange === null || ballPick === null ? [] : moments3d.ballPeople(ballRange.from, ballRange.to, now.source);
 
@@ -688,10 +780,12 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
     ? "Outside the trim · not in the edited video"
     : ballMode
       ? ballPick !== null
-        ? `Click the player who has the ball from ${formatTime(ballPick.from)} to ${formatTime(ballPick.to)} · Esc cancels`
+        ? "kick" in ballPick
+          ? `Go to the frame the ball leaves the foot, then click the player who kicks it (now ${formatTime(now.source)}) · Esc cancels`
+          : `Click the player who has the ball from ${formatTime(ballPick.from)} to ${formatTime(ballPick.to)} · Esc cancels`
         : ballOverlay === null
           ? `Ball at ${formatTime(now.source)}: this frame has no pitch camera yet · track this moment (Inspector) first`
-          : `Ball at ${formatTime(now.source)} · white ring: the 3D ball${ballOverlay.now === null ? " (none here)" : ballOverlay.now.height >= 0.05 ? ` ${ballOverlay.now.height.toFixed(1)} m up` : ""} · click the real ball for a key`
+          : `Ball at ${formatTime(now.source)}${moment3dIndex < 0 ? " · before the 3D bar" : ""} · white ring: the 3D ball${ballOverlay.now === null ? " (none here)" : ballOverlay.now.height >= 0.05 ? ` ${ballOverlay.now.height.toFixed(1)} m up` : ""} · click the real ball for a key (high in the air too)`
     : footagePicked
       ? tool.gesture !== "none"
         ? `Drawing on the footage at ${formatTime(now.source)}`
@@ -985,7 +1079,7 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
               setBallPick(pending);
               if (pending !== null) {
                 setToolId("ball");
-                if (clock.moment().source < pending.from - 1e-6 || clock.moment().source > pending.to + 1e-6) clock.seekSource(pending.from);
+                if (!("kick" in pending) && (clock.moment().source < pending.from - 1e-6 || clock.moment().source > pending.to + 1e-6)) clock.seekSource(pending.from);
               }
             },
             picking: ballPick,

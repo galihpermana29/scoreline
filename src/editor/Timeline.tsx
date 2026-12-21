@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { attachedAt, MAX_FREEZE_HOLD, MIN_TRIM_SECONDS, round3, type ClipEdit, type TimeEffect } from "../../shared/clip-edit";
 import { holdStartAt, type Timeline as OutputTimeline } from "../../shared/clip-timeline";
 import { sceneFor, type CameraShot, type MomentBall, type Scene3d } from "../../shared/clip-scene3d";
-import { spanAround, type BallPart } from "./ball";
+import { ballReachFrom, flightNeeds, inAirStretch, spanAround, type BallPart } from "./ball";
 import { moveFreeze, shiftItemTime, type Selection } from "./editState";
 import { freeTime } from "./povs";
 import { SHOT_LABELS } from "./PovPanel";
@@ -545,7 +545,7 @@ export const Timeline = ({
       case "ballspan": {
         const effect = doc.time[current.moment];
         if (effect?.kind !== "3d") return;
-        const t = Math.min(effect.to, Math.max(effect.from, timeAt(event.clientX)));
+        const t = Math.min(effect.to, Math.max(ballReachFrom(ballOf(current.moment), effect.from), timeAt(event.clientX)));
         if (!current.moved && Math.abs(t - current.start) < 0.04) return;
         current.moved = true;
         current.t = t;
@@ -601,7 +601,8 @@ export const Timeline = ({
       // A click between two keys picks the ball's travel between them.
       const effect = doc.time[current.moment];
       if (effect?.kind === "3d") {
-        const around = spanAround(ballOf(current.moment), current.start, effect);
+        const ball = ballOf(current.moment);
+        const around = spanAround(ball, current.start, { from: ballReachFrom(ball, effect.from), to: effect.to });
         onBallSpan(current.moment, around.from, around.to);
       }
     }
@@ -832,11 +833,13 @@ export const Timeline = ({
                   {doc.time.map((effect, index) => {
                     if (effect.kind !== "3d") return null;
                     const ball = ballOf(index);
-                    const left = xl(effect.from);
-                    const inside = (t: number) => t >= effect.from - 1e-6 && t <= effect.to + 1e-6;
+                    // The lane reaches back over keys and stretches set just before the 3D bar (a long ball's kick).
+                    const reach = ballReachFrom(ball, effect.from);
+                    const left = reach < effect.from - 1e-6 ? xf(reach) : xl(effect.from);
+                    const inside = (t: number) => t >= reach - 1e-6 && t <= effect.to + 1e-6;
                     const picked = (part: BallPart, at: number) => selection?.kind === "ball" && selection.moment === index && selection.part === part && selection.index === at;
                     const span = selection?.kind === "ball-span" && selection.moment === index ? selection : null;
-                    const bar = (from: number, to: number) => ({ left: xf(Math.max(from, effect.from)) - left, width: Math.max(4, xf(Math.min(to, effect.to)) - xf(Math.max(from, effect.from))) });
+                    const bar = (from: number, to: number) => ({ left: xf(Math.max(from, reach)) - left, width: Math.max(4, xf(Math.min(to, effect.to)) - xf(Math.max(from, reach))) });
                     return (
                       <span key={index} className="ce-tl-ballzone" data-ballzone={index} style={{ left, width: Math.max(6, xf(effect.to) - left) }} title="Click between two keys (or drag across) to pick a stretch of the ball">
                         {span !== null ? <span className="ce-tl-ballspan" style={bar(span.from, span.to)} /> : null}
@@ -873,9 +876,9 @@ export const Timeline = ({
                             <span
                               key={`k${at}`}
                               data-ballpart={`${index}|key|${at}`}
-                              className={`ce-tl-ballkey${picked("key", at) ? " is-selected" : ""}${key.image === undefined ? " is-agent" : ""}`}
+                              className={`ce-tl-ballkey${picked("key", at) ? " is-selected" : ""}${key.image === undefined ? " is-agent" : key.air === true && flightNeeds(ball, key.t) !== null ? " is-pending" : key.air === true || inAirStretch(ball, key.t) ? " is-air" : ""}`}
                               style={{ left: xf(key.t) - left }}
-                              title={`Ball key at ${formatTime(key.t)}${key.image === undefined ? " (the agent's)" : ""}`}
+                              title={`Ball key at ${formatTime(key.t)}${key.image === undefined ? " (the agent's)" : key.air === true && flightNeeds(ball, key.t) !== null ? " - in the air, waiting for its flight's ends" : key.air === true || inAirStretch(ball, key.t) ? " - in the air" : ""}`}
                             />
                           ) : null,
                         )}

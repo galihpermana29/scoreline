@@ -855,10 +855,24 @@ const BallLayer = ({ ball, size, toPx }: { ball: BallStage; size: Size; toPx: (p
         // Only a key of this very frame can be dragged: the others' points belong to their own frames' pictures.
         const here = overlay !== null && Math.abs(key.t - overlay.t) < SAME_KEY;
         const selected = ball.selectedKey === key.index;
+        // In-air keys are rings with their height; a pending one (its flight not known yet) is a dashed ring with a "?".
         return (
-          <g key={`k${key.index}`} data-ballkey={here ? key.index : undefined} className={`ce-ball-key${selected ? " is-selected" : ""}${here ? " is-here" : ""}`}>
+          <g
+            key={`k${key.index}`}
+            data-ballkey={here ? key.index : undefined}
+            className={`ce-ball-key is-${key.state}${selected ? " is-selected" : ""}${here ? " is-here" : ""}`}
+          >
             {here ? <circle className="ce-ball-key-hit" cx={x} cy={y} r={10} /> : null}
             <circle className="ce-ball-key-dot" cx={x} cy={y} r={selected ? 6 : 4.5} />
+            {here && key.state === "air" ? (
+              <text className="ce-ball-key-label" x={x + 10} y={y - 8}>
+                {key.height.toFixed(1)} m
+              </text>
+            ) : here && key.state === "pending" ? (
+              <text className="ce-ball-key-label" x={x + 10} y={y - 8}>
+                ? m
+              </text>
+            ) : null}
           </g>
         );
       })}

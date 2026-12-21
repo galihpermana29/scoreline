@@ -1,10 +1,10 @@
 import type { ClipEdit } from "../../shared/clip-edit";
 import { beatAt, localAtScene, orbitSeconds, sceneFor, type CameraShot, type MomentBall, type Scene3d } from "../../shared/clip-scene3d";
-import { ballModelOf, prepareMoment, sceneStateAt, shotArrival, shotCamera, type Prepared, type SceneState } from "../../shared/clip-scene3d-state";
-import { pitchToWorld, projectPoint, worldToPitch, type CameraPose } from "../../shared/clip-camera3d";
+import { prepareMoment, sceneStateAt, shotArrival, shotCamera, type Prepared, type SceneState } from "../../shared/clip-scene3d-state";
+import { pictureRay, pitchToWorld, projectPoint, worldToPitch, type CameraPose } from "../../shared/clip-camera3d";
 import { project, type Mat3, type Vec2 } from "../../shared/clip-pitch";
 import { groundMappingAt } from "../../shared/clip-ground";
-import { framePose, type Arc } from "../../shared/clip-ball";
+import { BALL_LEAD, clampToSurround, framePose, type Arc, type FlightRefusal, type KeyState } from "../../shared/clip-ball";
 import type { GrassLook } from "../../shared/clip-grass";
 import type { ClipTracking } from "../../shared/clip-tracking";
 import type { Moment } from "../../shared/clip-timeline";
@@ -47,7 +47,8 @@ export type BallOverlay = {
   /** The instant (source seconds). */
   t: number;
   samples: { t: number; image: Vec2; detected: boolean }[];
-  keys: { index: number; t: number; image: Vec2 | null; height: number }[];
+  /** The keys near t: `state` says whether each lies on the grass, flies (in-air, solved on its flight) or is pending (in the air, its flight not known yet). */
+  keys: { index: number; t: number; image: Vec2 | null; height: number; state: "ground" | "air" | "pending" }[];
   path: { t: number; image: Vec2; air: boolean }[];
   now: { image: Vec2; height: number; source: "key" | "with" | "tracked" } | null;
 };
@@ -188,13 +189,41 @@ export class Moments3d {
     };
   }
 
-  /** A moment's ball with every clicked key's spot solved from its picture point as the 3D will draw it (the stored `at`). */
-  resolveBall(from: number, to: number, ball: MomentBall): MomentBall {
+  /**
+   * A moment's ball with every clicked key's spot solved from its picture
+   * point as the 3D will draw it (the stored `at`; a pending in-air key keeps
+   * its own), plus how each key (by index) is placed and why an in-air key
+   * could not be placed on its flight. Solved through the whole prepared
+   * moment, so a flight that starts or ends at a player's feet is placed
+   * exactly as the 3D draws it.
+   */
+  resolveBall(from: number, to: number, ball: MomentBall): { ball: MomentBall; states: KeyState[]; refusals: (FlightRefusal | null)[] } {
     const base = sceneFor(this.scene, { from, to }) ?? { from, to };
     const input = this.inputFor(from, to, { ...base, corrections: { ...(base.corrections ?? {}), ball: ball.ball, ballWith: ball.ballWith, ballAir: ball.ballAir } });
-    if (input === null) return ball;
-    const model = ballModelOf(input);
-    return { ...ball, ball: model.keys.map((key) => ({ ...key, at: [Math.round(key.at[0] * 100) / 100, Math.round(key.at[1] * 100) / 100] as Vec2 })) };
+    if (input === null) return { ball, states: ball.ball.map(() => ({ kind: "ground" })), refusals: ball.ball.map(() => null) };
+    const model = prepareMoment(input).ball;
+    const keys = model.keys;
+    return {
+      ball: { ...ball, ball: keys.map((key) => ({ ...key, at: clampToSurround(key.at) })) },
+      states: keys.map((_, index) => model.keyState(index)),
+      refusals: keys.map((_, index) => model.refusal(index)),
+    };
+  }
+
+  /** Where a picture point of the frame at source time t lands on the grass through that frame's camera (null: no camera, or the ray never reaches the grass in front of it). */
+  ballGround(t: number, image: Vec2): Vec2 | null {
+    const camera = this.frameCamera(t);
+    if (camera === null) return null;
+    const aspect = this.look.width / this.look.height;
+    if (camera.pose !== null) {
+      // The ray, not the homography: a homography also "projects" points above the horizon, onto the grass behind the camera.
+      const { origin, direction } = pictureRay(camera.pose, aspect, image);
+      if (!(direction[1] < -1e-9)) return null;
+      const s = -origin[1] / direction[1];
+      return s > 0 ? worldToPitch([origin[0] + direction[0] * s, 0, origin[2] + direction[2] * s]) : null;
+    }
+    const mapping = groundMappingAt(this.edit!, this.trackings(), t);
+    return mapping === null ? null : project(mapping.toPitch, image);
   }
 
   /** A moment's air stretches with their peaks decided (the automatic ones computed). */
@@ -225,11 +254,13 @@ export class Moments3d {
     const model = prepared.ball;
     const keys = model.keys.flatMap((key, index) => {
       if (Math.abs(key.t - t) > window) return [];
-      const height = model.height(key.t);
-      return [{ index, t: key.t, image: key.image ?? seen(key.at, height), height }];
+      const state = model.keyState(index);
+      const height = state.kind === "air" ? state.height : model.height(key.t);
+      return [{ index, t: key.t, image: key.image ?? seen(key.at, height), height, state: state.kind }];
     });
     const path: BallOverlay["path"] = [];
-    const lo = Math.max(from, t - window);
+    // The Ball mode reaches a little before the 3D bar (a long ball kicked just before it).
+    const lo = Math.max(from - BALL_LEAD, t - window);
     const hi = Math.min(to, t + window);
     for (let s = Math.ceil(lo * fps) / fps; s <= hi + 1e-6; s += 1 / fps) {
       const at = model.at(s);
@@ -238,7 +269,7 @@ export class Moments3d {
       const image = seen(at, height);
       if (image !== null) path.push({ t: s, image, air: height >= 0.05 });
     }
-    const at = t >= from - 1e-6 && t <= to + 1e-6 ? model.at(t) : null;
+    const at = t >= from - BALL_LEAD - 1e-6 && t <= to + 1e-6 ? model.at(t) : null;
     const height = model.height(t);
     const image = at === null ? null : seen(at, height);
     const keysSpan = model.keys.length > 0 && t >= model.keys[0]!.t - 1e-6 && t <= model.keys[model.keys.length - 1]!.t + 1e-6;

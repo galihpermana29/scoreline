@@ -99,9 +99,9 @@ import { workerRouter } from "./media-worker.js";
 import { createRecorder, recorderConfigFrom, type ClipOutcome, type ClipRequest } from "./recorder.js";
 import { createClipLibrary, isPackageId, safeDownloadBase, safeDownloadName } from "./clip-library.js";
 import { createRenderer } from "./clip-render.js";
-import { createTrackingJobs, modelsDirFrom, MOMENT_MARGIN, type TrackResult } from "./clip-track.js";
+import { createTrackingJobs, modelsDirFrom, type TrackResult } from "./clip-track.js";
 import { createTrackWorkerHub } from "./track-remote.js";
-import { sliceTracking, type ClipTracking } from "../shared/clip-tracking.js";
+import { MOMENT_LEAD, MOMENT_MARGIN, sliceTracking, type ClipTracking } from "../shared/clip-tracking.js";
 import { createDirectorJobs, directorConfigFrom, type EnsureTracking } from "./clip-direct.js";
 import { drawTrackingOverlay } from "./tracking-overlay.js";
 import { CLIP_FONT_FILE } from "../shared/clip-scene.js";
@@ -619,7 +619,7 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
             json(res, 422, { message: "from and to must be source seconds with to after from.", problems: [{ path: "from", message: "must be a number of seconds before to" }] });
             return;
           }
-          range = { from: Math.max(0, from - MOMENT_MARGIN), to: to + MOMENT_MARGIN };
+          range = { from: Math.max(0, from - MOMENT_LEAD), to: to + MOMENT_MARGIN };
         }
       }
       const started = await tracking.start(id, range, where);

@@ -14,9 +14,9 @@ The tracking runs on the self-hosted server (it needs ffmpeg, the ONNX runtime a
 
 | Request | Answer |
 |---|---|
-| `POST /api/clips/<id>/track` | Starts tracking the clip. With a JSON body `{from, to}` (a 3D moment, source seconds) it tracks only that stretch plus a second each side and merges it into the clip's tracking (below); a bad range answers 422. 202 with the status. 409 with `{message, clipId, ...status}` while a tracking runs (one at a time across the whole library: it keeps every core busy). 404 when the clip does not exist. |
+| `POST /api/clips/<id>/track` | Starts tracking the clip. With a JSON body `{from, to}` (a 3D moment, source seconds) it tracks only that stretch plus two seconds before it (the Ball mode keys a ball kicked that far before the 3D bar) and one second after, and merges it into the clip's tracking (below); a bad range answers 422. 202 with the status. 409 with `{message, clipId, ...status}` while a tracking runs (one at a time across the whole library: it keeps every core busy). 404 when the clip does not exist. |
 | `GET /api/clips/<id>/track` | The status: `{state: "idle"}`, `{state: "running", progress: 0..1, stage, startedAt, range}`, `{state: "done", trackedAt, sizeBytes, seconds, framesPerSecond, stale, ranges}` or `{state: "failed", message, finishedAt}`. `stale` is true when the clip edit was saved after the tracking (its calibrations may have changed: track again). `seconds` and `framesPerSecond` are null after a server restart. |
-| `GET /api/clips/<id>/tracking` | The tracking document. 404 when the clip was never tracked. `?from=A&to=B` answers only that stretch plus a second each side (frames, tracks and ball trimmed to it, frame indices and times unchanged). |
+| `GET /api/clips/<id>/tracking` | The tracking document. 404 when the clip was never tracked. `?from=A&to=B` answers only that stretch plus two seconds before and one after (frames, tracks and ball trimmed to it, frame indices and times unchanged). |
 | `DELETE /api/clips/<id>` | Deletes the clip with all its files, its tracking included (a running tracking of it is stopped). |
 
 ### Tracking one 3D moment
