@@ -59,6 +59,9 @@ import {
   type Selection,
 } from "./editState";
 import { formatTime } from "./Timeline";
+import { activeFormat, FORMAT_RATIOS, outputSize, RATIO_USE, type BallPass, type CropKey, type CropMove, type CropPin, type FollowPath, type FormatRatio, type FrameMode } from "../../shared/clip-format";
+import { fetchBallPassStatus, startBallPass, stopBallPass, type BallPassStatus } from "../api/ballPass";
+import { withCropMove, withFrameMode, withRatio } from "./crop";
 import { KIND_LABEL, type Tool } from "./tools";
 
 /**
@@ -104,6 +107,23 @@ type Props = {
   povs: PovApi;
   /** The 3D moments' ball corrections (ticket scl-7rb.15). */
   ball: BallApi;
+  /** The edited video's format (ticket scl-7rb.21). */
+  format: FormatApi;
+};
+
+/** What the Inspector needs for the Format section and a crop key's panel. */
+export type FormatApi = {
+  /** The automatic path the frame follows (null: nothing says where the ball is). */
+  follow: FollowPath | null;
+  ballPass: BallPass | null;
+  /** A ball pass finished: the editor reloads it. */
+  onBallPassed: () => void;
+  /** Keys (Manual) or pins (Follow ball) the frame at the playhead. */
+  add: () => void;
+  /** The keys or pins of the frame mode in use, in time order. */
+  entries: (CropPin | CropKey)[];
+  /** The clip's own pixel size. */
+  source: { width: number; height: number };
 };
 
 /** What the Inspector does with camera POVs; `moment` is a 3D moment's index in the clip edit's `time`. */
@@ -287,6 +307,7 @@ export const Inspector = (props: Props) => {
     const calibration = calibrationOf(doc, selection.ref);
     if (calibration !== undefined) return <PitchPanel {...props} calibration={calibration} calRef={selection.ref} />;
   }
+  if (selection?.kind === "crop" && activeFormat(doc) !== null) return <CropPanel {...props} index={selection.index} />;
   return <EditPanel {...props} />;
 };
 
@@ -1449,7 +1470,8 @@ const CameraControl = ({
   );
 };
 
-const EditPanel = ({ doc, now, duration, outputDuration, tool, change, select, seal, seek, actions, aspect }: Props) => {
+const EditPanel = (props: Props) => {
+  const { doc, now, duration, outputDuration, tool, change, select, seal, seek, actions, aspect } = props;
   const setTrim = (field: "start" | "end", value: number) => {
     const trim = field === "start" ? { ...doc.trim, start: Math.min(value, doc.trim.end - MIN_TRIM_SECONDS) } : { ...doc.trim, end: Math.max(value, doc.trim.start + MIN_TRIM_SECONDS) };
     change({ ...doc, trim: { start: round3(Math.max(0, trim.start)), end: round3(Math.min(duration, trim.end)) } }, { coalesce: `trim-${field}` });
@@ -1474,6 +1496,7 @@ const EditPanel = ({ doc, now, duration, outputDuration, tool, change, select, s
       <p className="ce-stat">
         Edited video <strong>{formatTime(outputDuration)}</strong> · clip {formatTime(duration)}
       </p>
+      <FormatSection {...props} />
       <h3 className="ce-subhead">Add at the playhead</h3>
       <div className="ce-add-grid">
         <button type="button" onClick={actions.addCamera}>
@@ -1543,6 +1566,10 @@ const EditPanel = ({ doc, now, duration, outputDuration, tool, change, select, s
         <dd>Duplicate, delete the selection</dd>
         <dt>K</dt>
         <dd>Keyframe the selected drawing</dd>
+        <dt>Scroll · + - · 0</dt>
+        <dd>Zoom the picture about the pointer, fit it again</dd>
+        <dt>Space-drag</dt>
+        <dd>Pan the zoomed picture (or the middle button)</dd>
         <dt>Esc</dt>
         <dd>Finish or cancel, then deselect</dd>
       </dl>
@@ -1550,6 +1577,195 @@ const EditPanel = ({ doc, now, duration, outputDuration, tool, change, select, s
         {doc.items.length} drawing{doc.items.length === 1 ? "" : "s"} · {doc.camera.length} camera key{doc.camera.length === 1 ? "" : "s"} · {doc.time.length} time effect
         {doc.time.length === 1 ? "" : "s"} · {doc.notes.length} note{doc.notes.length === 1 ? "" : "s"}
       </p>
+    </div>
+  );
+};
+
+const RATIO_LABEL: Record<FormatRatio, string> = { original: "Original", "16:9": "16:9", "9:16": "9:16", "1:1": "1:1", "4:5": "4:5" };
+const MOVE_LABEL: Record<CropMove, string> = { ease: "Ease", linear: "Even", cut: "Hold, cut" };
+const BALL_PASS_POLL_MS = 1500;
+
+/**
+ * The edited video's format (ticket scl-7rb.21): the ratio it is cut to,
+ * and for a social ratio whether its frame follows the ball or the person's
+ * keys, plus the ball pass the follow reads.
+ */
+const FormatSection = ({ doc, change, select, clipId, aspect, format }: Props) => {
+  const active = activeFormat(doc);
+  const ratio = doc.format?.ratio ?? "original";
+  const size = outputSize(ratio, format.source);
+  return (
+    <>
+      <h3 className="ce-subhead">Format</h3>
+      <Segmented<FormatRatio>
+        fill
+        label="Format"
+        value={ratio}
+        options={FORMAT_RATIOS.map((value) => ({ value, label: RATIO_LABEL[value], title: RATIO_USE[value] }))}
+        onChange={(value) => change(withRatio(doc, value))}
+      />
+      <p className="ce-help">
+        {ratio === "original"
+          ? `The clip's own frame, ${format.source.width}x${format.source.height}.`
+          : `${RATIO_USE[ratio]}: ${size.width}x${size.height}${size.upscale > 1.005 ? `, the crop enlarged ${size.upscale.toFixed(2)}x from the clip's ${size.crop.width}x${size.crop.height}` : ""}.`}
+      </p>
+      {active === null ? null : (
+        <>
+          <Field label="Frame">
+            <Segmented<FrameMode>
+              value={active.frame}
+              options={[
+                { value: "follow", label: "Follow ball", title: "The frame follows the ball by itself; pins hold it where you put it" },
+                { value: "manual", label: "Manual", title: "The frame moves only between your keys (starts from the ball's path)" },
+              ]}
+              onChange={(value) => change(withFrameMode(doc, value, format.follow, aspect))}
+            />
+          </Field>
+          <p className="ce-help">
+            {active.frame === "follow"
+              ? format.follow === null
+                ? "Nothing says where the ball is yet: the frame holds in the middle. Run the ball pass below."
+                : `The frame follows the ball${active.pins.length > 0 ? `, held by ${active.pins.length} pin${active.pins.length === 1 ? "" : "s"}` : ""}. Select the Frame lane and drag the picture to pin it at the playhead.`
+              : `${active.keys.length} frame key${active.keys.length === 1 ? "" : "s"}: the frame moves only between them. Select the Frame lane and drag the picture to key it at the playhead.`}
+          </p>
+          <div className="ce-add-grid">
+            <button type="button" onClick={() => select({ kind: "crop", index: null })}>
+              Move the frame
+            </button>
+            <button type="button" onClick={format.add}>
+              {active.frame === "manual" ? "Key it here" : "Pin it here"}
+            </button>
+          </div>
+          <BallPassSection clipId={clipId} ballPass={format.ballPass} onBallPassed={format.onBallPassed} />
+        </>
+      )}
+    </>
+  );
+};
+
+/** The ball pass: the ball detector over the whole clip, on the server or the Mac. */
+const BallPassSection = ({ clipId, ballPass, onBallPassed }: { clipId: string; ballPass: BallPass | null; onBallPassed: () => void }) => {
+  const [status, setStatus] = useState<BallPassStatus | null>(null);
+  const [mac, setMac] = useState<MacWorker>({ connected: false, name: null });
+  const [runOnPick, setRunOnPick] = useState<TrackWhere | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    let wasRunning = false;
+    const poll = () =>
+      fetchBallPassStatus(clipId).then(
+        ({ status: next, mac: worker }) => {
+          if (cancelled) return;
+          setStatus(next);
+          setMac(worker);
+          if (wasRunning && next.state !== "running") onBallPassed();
+          wasRunning = next.state === "running";
+        },
+        () => undefined,
+      );
+    void poll();
+    const timer = window.setInterval(() => void poll(), BALL_PASS_POLL_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [clipId, onBallPassed]);
+  const running = status?.state === "running";
+  const runOn: TrackWhere = runOnPick === "mac" ? (mac.connected ? "mac" : "server") : (runOnPick ?? (mac.connected ? "mac" : "server"));
+  const run = async (where: TrackWhere = runOn) => {
+    setError(null);
+    const started = await startBallPass(clipId, where);
+    if (started.ok) setStatus(started.status);
+    else setError(started.message);
+  };
+  const percent = running ? Math.round(status.progress * 100) : 0;
+  const found = ballPass === null ? null : ballPass.samples.filter((sample) => sample.source === "detected").length;
+  return (
+    <>
+      <h4 className="ce-subhead is-minor">Ball pass</h4>
+      {running ? (
+        <p className="ce-stat" role="status" aria-live="polite">
+          <span className="ce-render-bar" aria-hidden>
+            <span style={{ width: `${percent}%` }} />
+          </span>{" "}
+          Ball pass {percent}% · {status.stage}
+        </p>
+      ) : (
+        <p className={status?.state === "failed" ? "ce-help is-error" : "ce-help"} role={status?.state === "failed" ? "alert" : undefined}>
+          {status?.state === "failed"
+            ? `The last ball pass failed: ${status.message}`
+            : ballPass !== null && found !== null
+              ? `The ball is found in ${found} of ${ballPass.analysis.frames} frames (${Math.round((found / Math.max(1, ballPass.analysis.frames)) * 100)}%); the tracking and your ball keys fill in the rest.`
+              : "No ball pass yet: the frame follows only the 3D moments' tracking and your ball keys. The pass looks for the ball over the whole clip."}
+        </p>
+      )}
+      {error !== null ? (
+        <p className="ce-help is-error" role="alert">
+          {error}
+        </p>
+      ) : null}
+      {running ? (
+        <button type="button" className="ce-wide" onClick={() => void stopBallPass(clipId).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : String(reason)))}>
+          Stop the ball pass
+        </button>
+      ) : (
+        <>
+          <Field label="Run on">
+            <Segmented<TrackWhere>
+              value={runOn}
+              options={[
+                { value: "server", label: "Server" },
+                { value: "mac", label: "Mac", disabled: !mac.connected, title: mac.connected ? `The Mac track worker on ${mac.name ?? "the Mac"}` : "No Mac track worker is connected" },
+              ]}
+              onChange={setRunOnPick}
+            />
+          </Field>
+          <button type="button" className="ce-wide" onClick={() => void run()}>
+            {ballPass === null ? "Find the ball" : "Find the ball again"}
+            {runOn === "mac" ? " on the Mac" : " on the server"}
+          </button>
+        </>
+      )}
+    </>
+  );
+};
+
+/** The crop frame selected (the Frame lane): one key or pin, or the frame itself. */
+const CropPanel = ({ doc, index, change, select, seek, actions, format }: Props & { index: number | null }) => {
+  const active = activeFormat(doc)!;
+  const manual = active.frame === "manual";
+  const entry = index === null ? undefined : format.entries[index];
+  const title = entry === undefined ? "Frame" : manual ? "Frame key" : "Frame pin";
+  return (
+    <div className="ce-panel">
+      <PanelHead title={title} onDelete={entry === undefined ? undefined : actions.remove} />
+      <p className="ce-help">
+        {entry === undefined
+          ? `Drag the picture to move the frame: it ${manual ? "keys" : "pins"} the frame at the playhead. ${manual ? "Between keys the frame glides or cuts; it never moves by itself." : "Around a pin the frame eases back onto the ball within a second."}`
+          : `At ${formatTime(entry.t)}. Drag the picture to move it${manual ? "" : "; the frame eases back onto the ball around it"}.`}
+      </p>
+      {entry !== undefined ? (
+        <button type="button" className="ce-wide" onClick={() => seek(entry.t)}>
+          Go to {formatTime(entry.t)}
+        </button>
+      ) : null}
+      {entry !== undefined && manual && "move" in entry ? (
+        <Field label="To the next">
+          <Segmented<CropMove>
+            value={(entry as CropKey).move}
+            options={(["ease", "linear", "cut"] as const).map((value) => ({ value, label: MOVE_LABEL[value] }))}
+            onChange={(value) => change(withCropMove(doc, index!, value))}
+          />
+        </Field>
+      ) : null}
+      <div className="ce-add-grid">
+        <button type="button" onClick={format.add}>
+          {manual ? "Key it at the playhead" : "Pin it at the playhead"}
+        </button>
+        <button type="button" onClick={() => select(null)}>
+          Done
+        </button>
+      </div>
     </div>
   );
 };

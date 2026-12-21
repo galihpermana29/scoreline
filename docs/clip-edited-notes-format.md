@@ -27,7 +27,7 @@ The notes carry the video's size (`video.sizeBytes`), and the library only offer
 - `source`: the same instant or stretch in seconds of the original clip (what the clip edit and the 3D scene are written in).
   Times are mapped by the render's own timeline (`shared/clip-timeline.ts`): trim, freezes, slow motion and 3D moments.
   An instant outside the trimmed part is not in the video: its `t` is `null`.
-- Picture points: `[x, y]`, 0..1 of the edited video's frame, x from the left, y from the top, with the edit's zoom (camera keys) applied.
+- Picture points: `[x, y]`, 0..1 of the edited video's frame, x from the left, y from the top, with the edit's zoom (camera keys) and a cropped format's crop frame applied.
 - 3D points: pitch metres on a 105 x 68 pitch, x from the left goal line, y from the far touchline (`docs/clip-scene3d-format.md`).
 - `author`: who made the item.
   `person` = set in the editor (the clip edit, or a person's pick in a 3D moment: Look, Players, the Camera POV lane, "Use this angle", Ball mode);
@@ -54,6 +54,10 @@ The notes carry the video's size (`video.sizeBytes`), and the library only offer
 ```
 
 `video.file` is the name the render gave the video; a downloaded zip renames both files to a readable name, and `file` keeps the library name.
+
+`video.format` (ticket scl-7rb.21) is the frame the video was cut to: `{ratio, use, frame, upscale}`.
+`ratio` is `"original"`, `"16:9"`, `"9:16"`, `"1:1"` or `"4:5"`; `use` says where that ratio is posted; `frame` is `"follow"` (the crop frame followed the ball) or `"manual"` (it moved between the person's keys), `null` for the original frame; `upscale` is how much the render enlarged the crop (1 = not at all).
+With a cropped format, picture points are 0..1 of the cropped video, so a point outside 0..1 lies outside its frame.
 
 ### `notes`: the free-standing notes
 

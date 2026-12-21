@@ -99,8 +99,9 @@ import { workerRouter } from "./media-worker.js";
 import { createRecorder, recorderConfigFrom, type ClipOutcome, type ClipRequest } from "./recorder.js";
 import { createClipLibrary, isPackageId, safeDownloadBase, safeDownloadName } from "./clip-library.js";
 import { createRenderer } from "./clip-render.js";
-import { createTrackingJobs, modelsDirFrom, type TrackResult } from "./clip-track.js";
+import { createTrackingJobs, modelsDirFrom } from "./clip-track.js";
 import { createTrackWorkerHub } from "./track-remote.js";
+import { createBallPassJobs } from "./clip-ballpass.js";
 import { MOMENT_LEAD, MOMENT_MARGIN, sliceTracking, type ClipTracking } from "../shared/clip-tracking.js";
 import { createDirectorJobs, directorConfigFrom, type EnsureTracking } from "./clip-direct.js";
 import { drawTrackingOverlay } from "./tracking-overlay.js";
@@ -138,14 +139,14 @@ const renderer = createRenderer(
 );
 
 /** Track on the Mac (ticket scl-7rb.10, server/track-remote.ts): a worker on the LAN connects out to this server and takes Track jobs. */
-const macWorkers = createTrackWorkerHub<TrackResult>();
+const macWorkers = createTrackWorkerHub();
 
 /** The tracking job (ticket scl-99s.1, server/clip-track.ts): `<id>.tracking.json` next to the clip. */
-const tracking = createTrackingJobs(
-  { ffmpeg: recorderConfig.ffmpeg, ffprobe: recorderConfig.ffprobe, modelsDir: modelsDirFrom(process.env, REPO_ROOT), libraryDir: recorderConfig.libraryDir },
-  library,
-  macWorkers,
-);
+const trackerConfig = { ffmpeg: recorderConfig.ffmpeg, ffprobe: recorderConfig.ffprobe, modelsDir: modelsDirFrom(process.env, REPO_ROOT), libraryDir: recorderConfig.libraryDir };
+const tracking = createTrackingJobs(trackerConfig, library, macWorkers);
+
+/** The ball pass (ticket scl-7rb.21, server/clip-ballpass.ts): `<id>.ballpass.json`, what the crop frame's Follow ball follows. */
+const ballPasses = createBallPassJobs(trackerConfig, library, macWorkers);
 
 /**
  * Tracks a stretch for the director (ticket scl-99s.3) through the same
@@ -190,6 +191,9 @@ const CLIP_EDITED_ROUTE = /^\/api\/clips\/([^/]+)\/edited$/;
 const CLIP_EDITED_NOTES_ROUTE = /^\/api\/clips\/([^/]+)\/edited\/(notes|zip)$/;
 const CLIP_TRACK_ROUTE = /^\/api\/clips\/([^/]+)\/track$/;
 const CLIP_TRACKING_ROUTE = /^\/api\/clips\/([^/]+)\/tracking$/;
+/** The ball pass job (`ballpass`) and its document (`ballpass.json`), ticket scl-7rb.21. */
+const CLIP_BALLPASS_ROUTE = /^\/api\/clips\/([^/]+)\/ballpass$/;
+const CLIP_BALLPASS_DOC_ROUTE = /^\/api\/clips\/([^/]+)\/ballpass\.json$/;
 const CLIP_GRASS_ROUTE = /^\/api\/clips\/([^/]+)\/grass$/;
 const CLIP_SCENE3D_ROUTE = /^\/api\/clips\/([^/]+)\/scene3d$/;
 const CLIP_SCENE3D_MOMENT_ROUTE = /^\/api\/clips\/([^/]+)\/scene3d\/moment$/;
@@ -631,6 +635,64 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
       } else json(res, 202, started.status);
       return;
     }
+    const ballPassRoute = CLIP_BALLPASS_ROUTE.exec(pathname);
+    if (ballPassRoute !== null) {
+      const id = ballPassRoute[1] ?? "";
+      if (req.method !== "GET" && req.method !== "POST" && req.method !== "DELETE") {
+        res.setHeader("allow", "GET, POST, DELETE");
+        json(res, 405, { message: "GET, POST or DELETE only." });
+        return;
+      }
+      if (!isPackageId(id) || (await library.describe(id)) === null) {
+        json(res, 404, { message: "No such clip." });
+        return;
+      }
+      if (req.method === "GET") {
+        json(res, 200, { ...(await ballPasses.status(id)), mac: ballPasses.macWorker() });
+        return;
+      }
+      if (req.method === "DELETE") {
+        ballPasses.cancel(id);
+        json(res, 200, { cancelled: id });
+        return;
+      }
+      // An optional body {where}: "mac" runs the pass on the connected Mac worker, "server" (the default) here.
+      const body = await readJsonBody(req, 1024);
+      let where: "server" | "mac" = "server";
+      if (body.ok && typeof body.value === "object" && body.value !== null) {
+        const asked = (body.value as { where?: unknown }).where;
+        if (asked !== undefined && asked !== "server" && asked !== "mac") {
+          json(res, 422, { message: 'where must be "server" or "mac".', problems: [{ path: "where", message: 'must be "server" or "mac"' }] });
+          return;
+        }
+        if (asked === "mac") where = "mac";
+      }
+      const started = await ballPasses.start(id, where);
+      if (started.kind === "no-clip") json(res, 404, { message: "No such clip." });
+      else if (started.kind === "no-worker") json(res, 409, { message: "No Mac track worker is connected: start it on the Mac (npm run track:worker), or run the ball pass on the server." });
+      else if (started.kind === "busy") {
+        const message = started.clipId === id ? "This clip's ball pass is already running." : `Clip ${started.clipId} has a ball pass running; one runs at a time.`;
+        json(res, 409, { message, clipId: started.clipId, ...started.status });
+      } else json(res, 202, started.status);
+      return;
+    }
+    const ballPassDocRoute = CLIP_BALLPASS_DOC_ROUTE.exec(pathname);
+    if (ballPassDocRoute !== null) {
+      const id = ballPassDocRoute[1] ?? "";
+      if (req.method !== "GET") {
+        res.setHeader("allow", "GET");
+        json(res, 405, { message: "GET only." });
+        return;
+      }
+      const body = isPackageId(id) ? await readFile(library.ballPassPath(id)).catch(() => null) : null;
+      if (body === null) {
+        json(res, 404, { message: "This clip has no ball pass yet: POST /api/clips/<id>/ballpass." });
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "content-length": body.length });
+      res.end(body);
+      return;
+    }
     const grassRoute = CLIP_GRASS_ROUTE.exec(pathname);
     if (grassRoute !== null) {
       const id = grassRoute[1] ?? "";
@@ -872,6 +934,7 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
       if (isPackageId(id)) {
         renderer.cancel(id);
         tracking.cancel(id);
+        ballPasses.cancel(id);
         await director.cancel(id);
       }
       if (!isPackageId(id) || !(await library.remove(id))) {

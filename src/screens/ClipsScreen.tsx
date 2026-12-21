@@ -1,5 +1,5 @@
 import { AnimatePresence, motion } from "motion/react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import {
   clipDownloadUrl,
   clipFileName,
@@ -9,6 +9,7 @@ import {
   deleteEditedVideo,
   editedDownloadUrl,
   editedFileName,
+  editedRatio,
   editedNotesZipUrl,
   editedVideoUrl,
   formatBytes,
@@ -212,7 +213,7 @@ export const ClipsScreen = () => {
                     {clipTitle(clip)}
                     {clip.edited != null ? (
                       <span className="clip-badge" title={clip.edited.stale ? "Edited video (the clip edit changed since it was rendered)" : "Has an edited video"}>
-                        Edited
+                        {editedRatio(clip) === null ? "Edited" : `Edited · ${editedRatio(clip)}`}
                       </span>
                     ) : null}
                   </span>
@@ -306,6 +307,8 @@ const ClipPlayer = ({
   const showing: Version = hasEdited ? version : "clip";
   const src = showing === "edited" ? editedVideoUrl(clip.id) : clipVideoUrl(clip.id);
   const download = showing === "edited" ? { href: editedDownloadUrl(clip), name: editedFileName(clip) } : { href: clipDownloadUrl(clip), name: clipFileName(clip) };
+  // The edited video's own shape (a social ratio is portrait or square): the player box takes it.
+  const shape = showing === "edited" && clip.edited?.format != null ? clip.edited.format : null;
 
   // The remote starts inside the dialog, on the one control it needs most.
   useEffect(() => {
@@ -331,6 +334,7 @@ const ClipPlayer = ({
       />
       <motion.div
         className={`clip-player${phone ? " is-sheet" : ""}`}
+        style={shape === null ? undefined : ({ "--clip-ratio": `${shape.width} / ${shape.height}`, "--clip-ratio-value": shape.width / shape.height } as CSSProperties)}
         role="dialog"
         aria-modal="true"
         aria-labelledby="clip-player-title"
@@ -356,7 +360,13 @@ const ClipPlayer = ({
             <h2 id="clip-player-title">{clipTitle(clip)}</h2>
             <p>
               {showing === "edited" && clip.edited != null
-                ? [contextOf(clip), "Edited video", formatBytes(clip.edited.sizeBytes), clip.edited.stale ? "the clip edit changed since this render" : null]
+                ? [
+                    contextOf(clip),
+                    "Edited video",
+                    clip.edited.format != null ? `${editedRatio(clip) ?? "Original"} · ${clip.edited.format.width}x${clip.edited.format.height}` : null,
+                    formatBytes(clip.edited.sizeBytes),
+                    clip.edited.stale ? "the clip edit changed since this render" : null,
+                  ]
                     .filter((part): part is string => part !== null && part !== "")
                     .join(" · ")
                 : [contextOf(clip), `${lengthOf(clip)}`, detailsOf(clip)].filter((part) => part !== "").join(" · ")}

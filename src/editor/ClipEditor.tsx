@@ -33,6 +33,9 @@ import { RenderControl } from "./RenderControl";
 import { freeTime, MIN_GAP, pairRanges, rangeKey, withCustomAngle, type Range } from "./povs";
 import { flightNeeds, FLIGHT_HINTS, flightSetMessage, inAirStretch, KICK_TOUCH, refusalMessage, SAME_KEY, settleAir, TOUCH_HEIGHT, withKeyAir, withKeyAt, withoutPart, withStretch, type BallPart, type BallPick } from "./ball";
 import { Stage } from "./Stage";
+import { activeFormat, cropAt, followPath, momentFrame, outputSize, type BallPass } from "../../shared/clip-format";
+import { fetchBallPass } from "../api/ballPass";
+import { cropEntries, withCropAt, withoutCrop } from "./crop";
 import { formatTime, Timeline } from "./Timeline";
 import { TOOLS, ToolGlyph, toolById, type ToolId } from "./tools";
 
@@ -154,6 +157,36 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
       cancelled = true;
     };
   }, [clip.id, pieces3d, trackedTick, moments3d]);
+  // ---------- the format (ticket scl-7rb.21): a social ratio's crop frame, following the ball or the person's keys ----------
+  const [ballPass, setBallPass] = useState<BallPass | null>(null);
+  const [ballPassTick, setBallPassTick] = useState(0);
+  const onBallPassed = useCallback(() => setBallPassTick((value) => value + 1), []);
+  useEffect(() => {
+    let cancelled = false;
+    fetchBallPass(clip.id).then(
+      (pass) => {
+        if (!cancelled) setBallPass(pass);
+      },
+      () => undefined,
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [clip.id, ballPassTick]);
+  const format = activeFormat(doc);
+  const clipAspect = clipSize.width / clipSize.height;
+  // The automatic path, from exactly what the render reads: the ball pass, the 3D moments' tracking slices, the ball corrections.
+  const follow = useMemo(() => {
+    if (format === null) return null;
+    const tracking = timeline.pieces.flatMap((piece) => (piece.kind === "3d" ? [moments3d.sliceOf(piece.from, piece.to)] : []));
+    return followPath({ aspect: clipAspect, edit: doc, ballPass, scene: scene3d, tracking }, format.ratio);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [format?.ratio, format !== null, doc.camera, doc.pitch, doc.pitches, doc.time, doc.trim, ballPass, scene3d, slicesTick, timeline, clipAspect, moments3d]);
+  // Each 3D moment is drawn at the crop's ratio, through the crop frame at its ends.
+  for (const piece of timeline.pieces) {
+    if (piece.kind === "3d") moments3d.setFrame(piece.from, piece.to, momentFrame(doc, format?.frame === "follow" ? follow : null, clipAspect, piece));
+  }
+  const cropOutput = useMemo(() => (format === null ? clipSize : outputSize(format.ratio, clipSize)), [format?.ratio, clipSize]);
   const [clock] = useState(() => new EditorClock(timeline, clip.quality.fps));
   const [toolId, setToolId] = useState<ToolId>("select");
   const tool = toolById(toolId);
@@ -741,7 +774,25 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
       case "ball-span":
         select(null);
         return;
+      case "crop":
+        if (selection.index === null) select(null);
+        else change(withoutCrop(doc, selection.index), { selection: { kind: "crop", index: null } });
+        return;
     }
+  };
+  /** The crop frame at the playhead keyed (Manual) or pinned (Follow ball) where it is now, selected. */
+  const addCrop = () => {
+    if (format === null) return;
+    const t = clock.moment().source;
+    const rect = cropAt(doc, format.frame === "follow" ? follow : null, clipAspect, t);
+    if (rect === null) return;
+    const placed = withCropAt(doc, t, [rect.x + rect.w / 2, rect.y + rect.h / 2]);
+    if (placed !== null) change(placed.doc, { selection: { kind: "crop", index: placed.index } });
+  };
+  /** The frame dragged on the stage: its key or pin at the playhead, one undo step per drag. */
+  const moveCrop = (centre: [number, number], key: string) => {
+    const placed = withCropAt(doc, clock.moment().source, centre);
+    if (placed !== null) change(placed.doc, { selection: { kind: "crop", index: placed.index }, coalesce: key });
   };
   const setTrim = (edge: "start" | "end") => {
     const trim = edge === "start" ? { start: Math.min(at, doc.trim.end - 0.5), end: doc.trim.end } : { start: doc.trim.start, end: Math.max(at, doc.trim.start + 0.5) };
@@ -934,6 +985,16 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
             setCalibrationUi={setCalibrationUi}
             freeCamera={freeCamera}
             footage={footagePicked || ballMode}
+            crop={
+              format === null
+                ? null
+                : {
+                    at: (t) => cropAt(doc, format.frame === "follow" ? follow : null, clipAspect, t),
+                    output: cropOutput,
+                    editing: selection?.kind === "crop",
+                    move: moveCrop,
+                  }
+            }
             ball={
               ballMode
                 ? {
@@ -1071,6 +1132,7 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
           setCalibrationUi={setCalibrationUi}
           freeCamera={freeCamera}
           povs={{ of: povsOf, range: drawnRange, write: writePovs, open: openPov, add: addPov, remove: removePov }}
+          format={{ follow, ballPass, onBallPassed, add: addCrop, entries: format === null ? [] : cropEntries(format), source: clipSize }}
           ball={{
             of: ballOf,
             range: drawnRange,
@@ -1121,6 +1183,7 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
             if (t !== undefined) clock.seekSource(t);
           }}
           onBallSpan={(moment, from, to) => select({ kind: "ball-span", moment, from, to })}
+          onCropAdd={addCrop}
         />
       </section>
     </div>

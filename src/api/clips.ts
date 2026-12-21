@@ -158,7 +158,7 @@ export type LibraryClip = {
   clip: { startAt: string; endAt: string; durationSeconds: number };
   sizeBytes: number;
   /** The edited video rendered from the clip edit, when there is one. `stale`: the edit changed since. */
-  edited?: { sizeBytes: number; renderedAt: string; stale: boolean; notes?: boolean } | null;
+  edited?: { sizeBytes: number; renderedAt: string; stale: boolean; notes?: boolean; format?: { ratio: string; width: number; height: number } | null } | null;
 };
 
 export type ClipListing = { clips: LibraryClip[]; totalBytes: number };
@@ -215,8 +215,17 @@ export const formatBytes = (bytes: number): string => {
 /** The edited video's player source, streamed with Range support. */
 export const editedVideoUrl = (id: string): string => `/api/clips/${encodeURIComponent(id)}/edited`;
 
-/** Save to device: the edited video under the clip's readable name, marked as edited. */
-export const editedFileName = (clip: LibraryClip): string => clipFileName(clip).replace(/\.mp4$/, " edited.mp4");
+/** The ratio a social-format edited video was cut to (`9:16`), or null for the clip's own frame (ticket scl-7rb.21). */
+export const editedRatio = (clip: LibraryClip): string | null => {
+  const ratio = clip.edited?.format?.ratio;
+  return ratio === undefined || ratio === "original" ? null : ratio;
+};
+
+/** Save to device: the edited video under the clip's readable name, marked as edited (and with its ratio when cropped, `edited 9x16`). */
+export const editedFileName = (clip: LibraryClip): string => {
+  const ratio = editedRatio(clip);
+  return clipFileName(clip).replace(/\.mp4$/, ratio === null ? " edited.mp4" : ` edited ${ratio.replace(":", "x")}.mp4`);
+};
 
 export const editedDownloadUrl = (clip: LibraryClip): string =>
   `${editedVideoUrl(clip.id)}?download=${encodeURIComponent(editedFileName(clip))}`;

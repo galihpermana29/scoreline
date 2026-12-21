@@ -12,6 +12,7 @@ import { calibrationCamera, withCamera, type CalibrationUi } from "./calibrate";
 import { dolly, pan, turn, type FreeCamera } from "./freeCamera";
 import { calibrationOf, createItem, setPointsAt, updateItem, type Selection } from "./editState";
 import { SAME_KEY } from "./ball";
+import { MAX_VIEW_ZOOM, clampView, FIT_VIEW, zoomViewAt, type ViewZoom } from "./viewZoom";
 import type { Tool } from "./tools";
 
 /**
@@ -42,6 +43,23 @@ import type { Tool } from "./tools";
  * made on the footage; placing it returns to the 3D (ClipEditor switches
  * back to Select).
  *
+ * View zoom (ticket scl-7rb.21): scroll or pinch zooms the picture about
+ * the pointer (up to 16x), Space-drag or the middle button pans, the zoom
+ * bar's Fit (or 0) goes back. The picture layers zoom together inside one
+ * transformed box; the editing overlays (handles, the ball, the pitch
+ * guides) stay outside it at their own size and map through the zoom, and
+ * every click maps back through it, so a click at 8x lands on the picture
+ * pixel under it. The zoom is a view only: never saved, never rendered.
+ * While calibrating or orbiting, scroll keeps its own meaning there; the
+ * bar and + / - / 0 still zoom.
+ *
+ * A cropped format (shared/clip-format.ts) shows its crop frame at the
+ * playhead with the rest of the picture dimmed; the overlay is laid out
+ * inside it as the render lays it out in the cropped video, and a 3D
+ * moment is drawn at the crop's ratio over it. With the frame selected
+ * (the Frame lane), a drag on the stage moves the frame and keys it at the
+ * playhead.
+ *
  * The picture updates on every animation frame straight from the clock,
  * without React renders; React only re-renders for document, selection
  * and (throttled) playhead changes.
@@ -60,6 +78,8 @@ type Drag =
   | { type: "cal-pinch"; camera: PitchCamera; direction: Vec3; distance: number; key: string }
   | { type: "orbit"; mode: "turn" | "pan"; last: [number, number] }
   | { type: "ball-key"; index: number; moved: boolean; last: Point }
+  | { type: "view-pan"; last: [number, number]; moved: boolean }
+  | { type: "crop"; start: Point; base: Point; key: string }
   | { type: "draw"; points: Point[] }
   | { type: "pen"; points: Point[] };
 
@@ -99,6 +119,20 @@ type Props = {
   footage: boolean;
   /** The Ball tool inside a 3D moment (ticket scl-7rb.15): the ball on this frame and what the stage's clicks do with it; null otherwise. */
   ball: BallStage | null;
+  /** A cropped format's frame (ticket scl-7rb.21); null for the original frame. */
+  crop: CropStage | null;
+};
+
+/** What the stage shows and does with a cropped format's frame. */
+export type CropStage = {
+  /** The crop frame at a source second (frame units), or null. */
+  at: (t: number) => CameraRect | null;
+  /** The 3D picture's pixel size at the crop's ratio. */
+  output: Size;
+  /** The frame is selected: a drag on the stage moves it. */
+  editing: boolean;
+  /** The frame dragged to a new centre (frame units) at the playhead; one drag is one undo step (`key`). */
+  move: (centre: Point, key: string) => void;
 };
 
 /** What the stage shows and does in Ball mode. */
@@ -121,6 +155,7 @@ export type BallStage = {
 };
 
 const HANDLE_R = 6;
+const round5 = (value: number): number => Math.round(value * 1e5) / 1e5;
 const CLOSE_PX = 12;
 
 let dragSerial = 0;
@@ -151,8 +186,17 @@ export const Stage = ({
   freeCamera,
   footage,
   ball,
+  crop,
 }: Props) => {
   const threeRef = useRef<HTMLDivElement>(null);
+  const zoomRef = useRef<HTMLDivElement>(null);
+  const cropShadeRef = useRef<SVGPathElement>(null);
+  const cropEdgeRef = useRef<SVGRectElement>(null);
+  // The view zoom: k times, the stage's top-left showing the unzoomed stage point (x, y).
+  const [zoom, setZoom] = useState<ViewZoom>(FIT_VIEW);
+  const zoomLive = useRef(zoom);
+  zoomLive.current = zoom;
+  const [spaceHeld, setSpaceHeld] = useState(false);
   const stageRef = useRef<HTMLDivElement>(null);
   const pictureRef = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<HTMLDivElement>(null);
@@ -171,8 +215,8 @@ export const Stage = ({
   // Inside a 3D moment, paused, editing on the footage: the 3D steps aside for the footage frame of its instant.
   const footageIn3d = footage || (!playing && (tool.gesture !== "none" || fullFrame));
   const aspect = clipSize.width / clipSize.height;
-  const live = useRef({ doc, timeline, selection, size, moments3d, clipSize, fullFrame, footageIn3d, playing, change, seal, aspect });
-  live.current = { doc, timeline, selection, size, moments3d, clipSize, fullFrame, footageIn3d, playing, change, seal, aspect };
+  const live = useRef({ doc, timeline, selection, size, moments3d, clipSize, fullFrame, footageIn3d, playing, change, seal, aspect, crop });
+  live.current = { doc, timeline, selection, size, moments3d, clipSize, fullFrame, footageIn3d, playing, change, seal, aspect, crop };
 
   // The picture, every frame.
   useEffect(() => {
@@ -187,12 +231,41 @@ export const Stage = ({
       clock.tick(time);
       const { doc: current, timeline: currentTimeline, selection: currentSelection, size: currentSize } = live.current;
       const moment = clock.moment();
+      // A cropped format's frame at this instant, in stage pixels (none while the whole frame is shown).
+      const cropFrame = live.current.fullFrame ? null : (live.current.crop?.at(moment.source) ?? null);
+      const shown = live.current.fullFrame ? FULL_FRAME : cameraAt(current, moment.source);
+      const window =
+        cropFrame === null
+          ? undefined
+          : {
+              x: ((cropFrame.x - shown.x) / shown.w) * currentSize.width,
+              y: ((cropFrame.y - shown.y) / shown.h) * currentSize.height,
+              w: (cropFrame.w / shown.w) * currentSize.width,
+              h: (cropFrame.h / shown.h) * currentSize.height,
+            };
       const scene = renderScene(current, currentTimeline, moment, currentSize, {
         fullFrame: live.current.fullFrame,
         hitAreas: true,
         ghost: !live.current.playing && currentSelection?.kind === "item" ? new Set([currentSelection.id]) : undefined,
         tracking: live.current.moments3d.trackings(),
+        ...(window === undefined ? {} : { window }),
       });
+      // The crop frame: the picture outside it dimmed, its edge drawn.
+      const shade = cropShadeRef.current;
+      const edge = cropEdgeRef.current;
+      if (shade !== null && edge !== null) {
+        if (window === undefined) {
+          shade.setAttribute("d", "");
+          edge.setAttribute("width", "0");
+        } else {
+          const { width: w, height: h } = currentSize;
+          shade.setAttribute("d", `M0 0H${w}V${h}H0Z M${window.x} ${window.y}h${window.w}v${window.h}h${-window.w}Z`);
+          edge.setAttribute("x", String(window.x));
+          edge.setAttribute("y", String(window.y));
+          edge.setAttribute("width", String(window.w));
+          edge.setAttribute("height", String(window.h));
+        }
+      }
       if (scene.svg !== lastSvg && sceneRef.current !== null) {
         sceneRef.current.innerHTML = scene.svg;
         lastSvg = scene.svg;
@@ -213,7 +286,10 @@ export const Stage = ({
       }
       const holder = threeRef.current;
       if (state !== null && holder !== null) {
-        const { width, height } = live.current.clipSize;
+        // A cropped format draws the 3D at the crop's ratio, over the crop frame; else at the clip's size over the stage.
+        const { width, height } = window === undefined ? live.current.clipSize : live.current.crop!.output;
+        const place = window === undefined ? { left: "0px", top: "0px", width: "100%", height: "100%" } : { left: `${window.x}px`, top: `${window.y}px`, width: `${window.w}px`, height: `${window.h}px` };
+        if (holder.style.left !== place.left || holder.style.top !== place.top || holder.style.width !== place.width || holder.style.height !== place.height) Object.assign(holder.style, place);
         if (three === null) {
           three = new Scene3dView(width, height);
           holder.replaceChildren(three.canvas);
@@ -246,16 +322,22 @@ export const Stage = ({
 
   /** The part of the frame on screen: the camera crop at the playhead, or the whole frame. */
   const view: CameraRect = fullFrame ? FULL_FRAME : cameraAt(doc, now);
-  const toFrame = (event: { clientX: number; clientY: number }): Point => {
-    const rect = stageRef.current?.getBoundingClientRect();
+  /** A pointer position as a fraction of the picture on the stage (through the view zoom: the zoomed box's own rectangle). */
+  const toUnit = (event: { clientX: number; clientY: number }): Point => {
+    const rect = zoomRef.current?.getBoundingClientRect();
     if (rect === undefined || rect.width === 0) return [0, 0];
-    const u = (event.clientX - rect.left) / rect.width;
-    const v = (event.clientY - rect.top) / rect.height;
+    return [(event.clientX - rect.left) / rect.width, (event.clientY - rect.top) / rect.height];
+  };
+  const toFrame = (event: { clientX: number; clientY: number }): Point => {
+    const [u, v] = toUnit(event);
     // The crop of the frame on screen right now (the throttled `now` may lag a frame behind a pause).
     const shown = fullFrame ? FULL_FRAME : cameraAt(doc, clock.moment().source);
-    return [round4(shown.x + u * shown.w), round4(shown.y + v * shown.h)];
+    // Five decimals: a pixel of a 1920-wide picture is 0.00052, and at 8x a click must land within one.
+    return [round5(shown.x + u * shown.w), round5(shown.y + v * shown.h)];
   };
-  const toPx = ([x, y]: Point): Point => [((x - view.x) / view.w) * size.width, ((y - view.y) / view.h) * size.height];
+  /** A stage pixel (unzoomed) to the screen's stage pixel through the view zoom. */
+  const zoomPx = ([x, y]: Point): Point => [(x - zoom.x) * zoom.k, (y - zoom.y) * zoom.k];
+  const toPx = ([x, y]: Point): Point => zoomPx([((x - view.x) / view.w) * size.width, ((y - view.y) / view.h) * size.height]);
 
   const finishMulti = (points: Point[], closed: boolean) => {
     setMulti(null);
@@ -276,6 +358,23 @@ export const Stage = ({
 
   const orbiting = freeCamera.on && threeShown;
   const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    // Panning the zoomed view: the middle button, or Space held with the main one.
+    if (event.button === 1 || (event.button === 0 && spaceHeld)) {
+      event.preventDefault();
+      drag.current = { type: "view-pan", last: [event.clientX, event.clientY], moved: false };
+      stageRef.current?.setPointerCapture(event.pointerId);
+      return;
+    }
+    if (crop !== null && crop.editing && editing && event.button === 0 && !fullFrame) {
+      // The frame selected: a drag moves it, keyed at the playhead.
+      clock.pause();
+      const rect = crop.at(clock.moment().source);
+      if (rect !== null) {
+        drag.current = { type: "crop", start: toFrame(event), base: [rect.x + rect.w / 2, rect.y + rect.h / 2], key: `drag-${++dragSerial}` };
+        stageRef.current?.setPointerCapture(event.pointerId);
+      }
+      return;
+    }
     if (orbiting && event.button === 0) {
       // Orbit mode: drag turns round what the camera looks at, Shift-drag pans across the grass.
       drag.current = { type: "orbit", mode: event.shiftKey ? "pan" : "turn", last: [event.clientX, event.clientY] };
@@ -403,6 +502,21 @@ export const Stage = ({
   };
 
   const onPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (drag.current?.type === "view-pan") {
+      const current = drag.current;
+      const dx = event.clientX - current.last[0];
+      const dy = event.clientY - current.last[1];
+      current.last = [event.clientX, event.clientY];
+      if (dx !== 0 || dy !== 0) current.moved = true;
+      setZoom((value) => clampView({ ...value, x: value.x - dx / value.k, y: value.y - dy / value.k }, size));
+      return;
+    }
+    if (drag.current?.type === "crop") {
+      const current = drag.current;
+      const point = toFrame(event);
+      crop?.move([current.base[0] + point[0] - current.start[0], current.base[1] + point[1] - current.start[1]], current.key);
+      return;
+    }
     if (drag.current?.type === "orbit") {
       const current = drag.current;
       const view = freeCamera.view;
@@ -526,6 +640,14 @@ export const Stage = ({
     if (pointers.current.size > 0 && current?.type.startsWith("cal-")) return;
     drag.current = null;
     if (current === null || current.type === "orbit") return;
+    if (current.type === "view-pan") {
+      if (current.moved) panned.current = true;
+      return;
+    }
+    if (current.type === "crop") {
+      seal();
+      return;
+    }
     if (current.type === "ball-key") {
       if (current.moved) ball?.drag(current.index, current.last, true);
       else ball?.open(current.index);
@@ -605,8 +727,9 @@ export const Stage = ({
     };
     const onWheel = (event: WheelEvent) => {
       event.preventDefault();
-      const rect = element.getBoundingClientRect();
-      if (rect.width === 0) return;
+      // Through the view zoom: the picture point under the pointer.
+      const rect = zoomRef.current?.getBoundingClientRect();
+      if (rect === undefined || rect.width === 0) return;
       const point: Vec2 = [(event.clientX - rect.left) / rect.width, (event.clientY - rect.top) / rect.height];
       const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1);
       // A trackpad pinch arrives as a wheel with Ctrl held, in small steps.
@@ -675,6 +798,61 @@ export const Stage = ({
     };
   }, [orbiting, freeCamera]);
 
+  // The view zoom: scroll or pinch about the pointer (unless calibrating or orbiting, whose scroll moves their camera).
+  const zoomTo = (k: number, anchor: Point) => setZoom((value) => zoomViewAt(value, k, anchor, size));
+  const wheelOwned = calibratingRef !== null || orbiting;
+  useEffect(() => {
+    const element = stageRef.current;
+    if (wheelOwned || element === null) return;
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      const rect = element.getBoundingClientRect();
+      if (rect.width === 0) return;
+      const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1);
+      const anchor: Point = [((event.clientX - rect.left) / rect.width) * live.current.size.width, ((event.clientY - rect.top) / rect.height) * live.current.size.height];
+      // A trackpad pinch arrives as a wheel with Ctrl held, in small steps.
+      setZoom((value) => zoomViewAt(value, value.k * Math.exp(-delta * (event.ctrlKey ? 0.01 : 0.0025)), anchor, live.current.size));
+    };
+    element.addEventListener("wheel", onWheel, { passive: false });
+    return () => element.removeEventListener("wheel", onWheel);
+  }, [wheelOwned]);
+  // A smaller stage (a resized window) keeps the view inside it.
+  useEffect(() => setZoom((value) => clampView(value, size)), [size.width, size.height]);
+  // Keys: + / - zoom about the middle, 0 fits; Space held pans while zoomed (a tap still plays or pauses).
+  const panned = useRef(false);
+  useEffect(() => {
+    const typing = (target: EventTarget | null) =>
+      target instanceof HTMLElement && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName));
+    const onDown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey || typing(event.target)) return;
+      const middle: Point = [zoomLive.current.x + live.current.size.width / zoomLive.current.k / 2, zoomLive.current.y + live.current.size.height / zoomLive.current.k / 2];
+      if (event.key === "=" || event.key === "+") setZoom((value) => zoomViewAt(value, value.k * 1.5, middle, live.current.size));
+      else if (event.key === "-" || event.key === "_") setZoom((value) => zoomViewAt(value, value.k / 1.5, middle, live.current.size));
+      else if (event.key === "0") setZoom(FIT_VIEW);
+      else if (event.key === " " && zoomLive.current.k > 1) {
+        if (!event.repeat) {
+          panned.current = false;
+          setSpaceHeld(true);
+        }
+      } else return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    };
+    const onUp = (event: KeyboardEvent) => {
+      if (event.key !== " ") return;
+      setSpaceHeld((held) => {
+        if (held && !panned.current) clock.toggle();
+        return false;
+      });
+    };
+    window.addEventListener("keydown", onDown, true);
+    window.addEventListener("keyup", onUp, true);
+    return () => {
+      window.removeEventListener("keydown", onDown, true);
+      window.removeEventListener("keyup", onUp, true);
+    };
+  }, [clock]);
+
   // A tool change abandons a half-drawn shape.
   useEffect(() => {
     setMulti(null);
@@ -713,58 +891,64 @@ export const Stage = ({
   return (
     <div
       ref={stageRef}
-      className={`ce-stage${orbiting ? " is-orbiting" : calibrating !== null ? " is-calibrating" : ball !== null ? (ball.picking ? " is-picking" : " is-ball") : tool.gesture !== "none" && editing ? " is-drawing" : ""}`}
+      className={`ce-stage${spaceHeld ? " is-panning" : orbiting ? " is-orbiting" : calibrating !== null ? " is-calibrating" : crop !== null && crop.editing && editing && !fullFrame ? " is-cropping" : ball !== null ? (ball.picking ? " is-picking" : " is-ball") : tool.gesture !== "none" && editing ? " is-drawing" : ""}`}
       style={{ width: size.width, height: size.height }}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerUp}
     >
-      <div ref={pictureRef} className="ce-picture">
-        <video
-          ref={(element) => {
-            video.current = element;
-            videoRef(element);
-          }}
-          src={src}
-          preload="auto"
-          playsInline
-        />
+      <div
+        ref={zoomRef}
+        className="ce-zoom"
+        style={{ width: size.width, height: size.height, transform: zoom.k === 1 ? undefined : `scale(${zoom.k}) translate(${-zoom.x}px, ${-zoom.y}px)` }}
+      >
+        <div ref={pictureRef} className="ce-picture">
+          <video
+            ref={(element) => {
+              video.current = element;
+              videoRef(element);
+            }}
+            src={src}
+            preload="auto"
+            playsInline
+          />
+        </div>
+        <div ref={lensesRef} className="ce-lenses" aria-hidden />
+        <div ref={sceneRef} className={`ce-scene${editing && tool.gesture === "none" ? " is-hittable" : ""}`} aria-hidden />
+        <div ref={threeRef} className="ce-three" aria-hidden />
+        {draftSvg !== null ? <div className="ce-draft" aria-hidden dangerouslySetInnerHTML={{ __html: draftSvg }} /> : null}
+        <svg className="ce-crop" width={size.width} height={size.height} viewBox={`0 0 ${size.width} ${size.height}`} aria-hidden>
+          <path ref={cropShadeRef} className="ce-crop-shade" fillRule="evenodd" />
+          <rect ref={cropEdgeRef} className={`ce-crop-edge${crop?.editing === true ? " is-editing" : ""}`} width={0} height={0} />
+        </svg>
       </div>
-      <div ref={lensesRef} className="ce-lenses" aria-hidden />
-      <div ref={sceneRef} className={`ce-scene${editing && tool.gesture === "none" ? " is-hittable" : ""}`} aria-hidden />
-      <div ref={threeRef} className="ce-three" aria-hidden />
-      {draftSvg !== null ? <div className="ce-draft" aria-hidden dangerouslySetInnerHTML={{ __html: draftSvg }} /> : null}
       {ball !== null && editing ? <BallLayer ball={ball} size={size} toPx={toPx} /> : null}
       {showHandles ? (
         <svg className="ce-handles" width={size.width} height={size.height} viewBox={`0 0 ${size.width} ${size.height}`} aria-hidden>
-          {cameraKey !== undefined ? (
-            <g>
-              <path
-                className="ce-camera-shade"
-                fillRule="evenodd"
-                d={`M0 0H${size.width}V${size.height}H0Z M${cameraKey.x * size.width} ${cameraKey.y * size.height}h${cameraKey.w * size.width}v${cameraKey.w * size.height}h${-cameraKey.w * size.width}Z`}
-              />
-              <rect
-                data-camera="move"
-                className="ce-camera-rect"
-                x={cameraKey.x * size.width}
-                y={cameraKey.y * size.height}
-                width={cameraKey.w * size.width}
-                height={cameraKey.w * size.height}
-              />
-              <rect
-                data-camera="size"
-                className="ce-handle is-square"
-                // Inside the box: a whole-frame key's corner is the stage's own corner.
-                x={(cameraKey.x + cameraKey.w) * size.width - 18}
-                y={(cameraKey.y + cameraKey.w) * size.height - 18}
-                width={14}
-                height={14}
-              />
-            </g>
-          ) : null}
-          {calibrating !== null ? <PitchGuides calibration={calibrating} size={size} ui={calibrationUi} /> : null}
+          {cameraKey !== undefined
+            ? (() => {
+                // The whole frame is on the stage here: frame units are stage fractions, then through the view zoom.
+                const [x0, y0] = zoomPx([cameraKey.x * size.width, cameraKey.y * size.height]);
+                const [x1, y1] = zoomPx([(cameraKey.x + cameraKey.w) * size.width, (cameraKey.y + cameraKey.w) * size.height]);
+                return (
+                  <g>
+                    <path className="ce-camera-shade" fillRule="evenodd" d={`M0 0H${size.width}V${size.height}H0Z M${x0} ${y0}H${x1}V${y1}H${x0}Z`} />
+                    <rect data-camera="move" className="ce-camera-rect" x={x0} y={y0} width={x1 - x0} height={y1 - y0} />
+                    <rect
+                      data-camera="size"
+                      className="ce-handle is-square"
+                      // Inside the box: a whole-frame key's corner is the stage's own corner.
+                      x={Math.min(x1, size.width) - 18}
+                      y={Math.min(y1, size.height) - 18}
+                      width={14}
+                      height={14}
+                    />
+                  </g>
+                );
+              })()
+            : null}
+          {calibrating !== null ? <PitchGuides calibration={calibrating} toScreen={([x, y]) => zoomPx([x * size.width, y * size.height])} width={size.width} ui={calibrationUi} /> : null}
           {selectedItem !== null && selectedPoints.length > 0 ? (
             <g>
               <SelectionBox points={selectedPoints} />
@@ -776,7 +960,7 @@ export const Stage = ({
                 ? (() => {
                     const center = selectedItem.kind === "magnifier" ? selectedPoints[1] : selectedPoints[0];
                     if (center === undefined) return null;
-                    const r = ((selectedItem.radius ?? (selectedItem.kind === "magnifier" ? 0.09 : 0.035)) / view.w) * size.width;
+                    const r = ((selectedItem.radius ?? (selectedItem.kind === "magnifier" ? 0.09 : 0.035)) / view.w) * size.width * zoom.k;
                     return <rect data-handle="radius" className="ce-handle is-square" x={center[0] + r - 6} y={center[1] - 6} width={12} height={12} />;
                   })()
                 : null}
@@ -784,6 +968,20 @@ export const Stage = ({
           ) : null}
         </svg>
       ) : null}
+      <div className="ce-zoom-bar" role="toolbar" aria-label="View zoom" onPointerDown={(event) => event.stopPropagation()}>
+        <button type="button" onClick={() => zoomTo(zoom.k / 1.5, [zoom.x + size.width / zoom.k / 2, zoom.y + size.height / zoom.k / 2])} disabled={zoom.k <= 1} title="Zoom out (-)" aria-label="Zoom out">
+          −
+        </button>
+        <span className="ce-zoom-level" aria-live="polite">
+          {zoom.k < 10 ? zoom.k.toFixed(1) : Math.round(zoom.k)}x
+        </span>
+        <button type="button" onClick={() => zoomTo(zoom.k * 1.5, [zoom.x + size.width / zoom.k / 2, zoom.y + size.height / zoom.k / 2])} disabled={zoom.k >= MAX_VIEW_ZOOM} title="Zoom in (+, or scroll on the picture)" aria-label="Zoom in">
+          +
+        </button>
+        <button type="button" onClick={() => setZoom(FIT_VIEW)} disabled={zoom.k === 1} title="Fit the whole picture (0) · pan with Space-drag or the middle button" aria-label="Fit the whole picture">
+          Fit
+        </button>
+      </div>
     </div>
   );
 };
@@ -914,19 +1112,30 @@ const heldPins = (camera: PitchCamera, pins: number[]): Pin[] =>
  * on; in pin mode the marking points that can be pinned (filled when
  * pinned).
  */
-const PitchGuides = ({ calibration, size, ui }: { calibration: PitchCalibration; size: Size; ui: CalibrationUi }) => {
+const PitchGuides = ({ calibration, toScreen, width, ui }: { calibration: PitchCalibration; toScreen: (point: Vec2) => Point; width: number; ui: CalibrationUi }) => {
   const mapping = pitchMapping(calibration);
   const guides = mapping === null ? null : pitchGuides(mapping);
-  const path = (lines: Vec2[][]) => lines.map((line) => line.map(([x, y], index) => `${index === 0 ? "M" : "L"}${(x * size.width).toFixed(1)} ${(y * size.height).toFixed(1)}`).join(" ")).join(" ");
+  const path = (lines: Vec2[][]) =>
+    lines
+      .map((line) =>
+        line
+          .map((point, index) => {
+            const [x, y] = toScreen(point);
+            return `${index === 0 ? "M" : "L"}${x.toFixed(1)} ${y.toFixed(1)}`;
+          })
+          .join(" "),
+      )
+      .join(" ");
   return (
     <g className="ce-pitch">
       {guides !== null ? (
         <>
           <path className="ce-pitch-grid" d={path(guides.grid)} />
           <path className="ce-pitch-lines" d={path(guides.markings)} />
-          {guides.spots.map(([x, y], index) => (
-            <circle key={index} className="ce-pitch-spot" cx={x * size.width} cy={y * size.height} r={2.5} />
-          ))}
+          {guides.spots.map((spot, index) => {
+            const [x, y] = toScreen(spot);
+            return <circle key={index} className="ce-pitch-spot" cx={x} cy={y} r={2.5} />;
+          })}
         </>
       ) : null}
       {ui.pinMode && mapping !== null
@@ -934,14 +1143,13 @@ const PitchGuides = ({ calibration, size, ui }: { calibration: PitchCalibration;
             const at = project(mapping.toImage, point.pitch);
             if (at === null || at[0] < -0.01 || at[0] > 1.01 || at[1] < -0.01 || at[1] > 1.01) return null;
             const pinned = ui.pins.includes(index);
-            const x = at[0] * size.width;
-            const y = at[1] * size.height;
+            const [x, y] = toScreen(at);
             return (
               <g key={index} data-pin={index} className={`ce-pin${pinned ? " is-pinned" : ""}`} aria-label={point.label}>
                 <circle className="ce-pin-hit" cx={x} cy={y} r={12} />
                 <circle className="ce-pin-dot" cx={x} cy={y} r={pinned ? 6 : 5} />
                 {/* Named on hover (and while dragged, the pointer stays on it); kept inside the frame near its edges. */}
-                <text x={x} y={y < 24 ? y + 22 : y - 12} textAnchor={x < 140 ? "start" : x > size.width - 140 ? "end" : "middle"}>
+                <text x={x} y={y < 24 ? y + 22 : y - 12} textAnchor={x < 140 ? "start" : x > width - 140 ? "end" : "middle"}>
                   {point.label}
                 </text>
               </g>

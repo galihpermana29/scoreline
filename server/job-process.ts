@@ -43,7 +43,11 @@ export type JobRequest =
    * The Mac worker's Track (server/track-worker-cli.ts): measures a downloaded clip video and writes
    * the measured tracking (not merged) to `output`; the server stores it.
    */
-  | { kind: "measure"; config: TrackerConfig; clipId: string; video: string; edit: ClipEdit | null; range: TrackRange | null; output: string };
+  | { kind: "measure"; config: TrackerConfig; clipId: string; video: string; edit: ClipEdit | null; range: TrackRange | null; output: string }
+  /** The ball pass over a clip of the library (server/clip-ballpass.ts, ticket scl-7rb.21), stored beside it. */
+  | { kind: "ballpass"; config: TrackerConfig; id: string }
+  /** The Mac worker's ball pass over a downloaded clip video, written to `output`; the server stores it. */
+  | { kind: "ballpass-measure"; config: TrackerConfig; clipId: string; video: string; output: string };
 
 /** What a job process reports back. */
 export type JobMessage =

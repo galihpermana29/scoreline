@@ -23,12 +23,17 @@ import type { ClipEdit } from "../shared/clip-edit.js";
 import type { Scene3d } from "../shared/clip-scene3d.js";
 import type { GrassLook } from "../shared/clip-grass.js";
 import type { ClipTracking } from "../shared/clip-tracking.js";
+import type { PictureWindow } from "../shared/clip-camera3d.js";
 
 export type ScenePageArgs = {
+  /** The footage: its size, rate and inset label. */
   look: { width: number; height: number; fps: number; insetLabel: string };
+  /** The edited video's frame size when a cropped format makes it differ from the footage's (ticket scl-7rb.21). */
+  output?: { width: number; height: number };
   edit: ClipEdit;
   scene: Scene3d | null;
-  slices: { from: number; to: number; tracking: ClipTracking | null; grass: GrassLook | null }[];
+  /** `frame`: the moment's crop frame at its ends, as windows of the footage's picture (shared/clip-format.ts momentFrame). */
+  slices: { from: number; to: number; tracking: ClipTracking | null; grass: GrassLook | null; frame?: { in: PictureWindow; out: PictureWindow } | null }[];
 };
 
 export type SceneFrame = { pixels: Buffer; alpha: number; hud: number; inset: boolean; source: number };
@@ -94,7 +99,7 @@ export const openScenePage = async (pageUrl: string, chromiumPath: string | null
       // SwiftShader: the same CPU WebGL on every machine, so the same frame bytes on every run.
       args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist", "--disable-gpu-rasterization", "--force-color-profile=srgb"],
     });
-    const page: Page = await browser.newPage({ viewport: { width: args.look.width, height: args.look.height }, deviceScaleFactor: 1 });
+    const page: Page = await browser.newPage({ viewport: args.output ?? { width: args.look.width, height: args.look.height }, deviceScaleFactor: 1 });
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(error.message));
     await page.goto(pageUrl, { waitUntil: "load", timeout: 30_000 });

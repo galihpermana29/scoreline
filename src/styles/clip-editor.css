@@ -2148,3 +2148,115 @@ kbd {
   display: grid;
   gap: 8px;
 }
+
+/* View zoom and the crop frame (ticket scl-7rb.21). The picture layers zoom together inside .ce-zoom; overlays stay outside at their own size. */
+.ce-zoom {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+
+.ce-stage.is-panning,
+.ce-stage.is-panning * {
+  cursor: grab !important;
+}
+
+.ce-stage.is-panning:active,
+.ce-stage.is-panning:active * {
+  cursor: grabbing !important;
+}
+
+.ce-stage.is-cropping {
+  cursor: move;
+}
+
+.ce-crop {
+  position: absolute;
+  inset: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.ce-crop-shade {
+  fill: rgba(0, 0, 0, 0.62);
+}
+
+.ce-crop-edge {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.85);
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+}
+
+.ce-crop-edge.is-editing {
+  stroke: #ffd60a;
+  stroke-width: 2;
+  stroke-dasharray: 6 4;
+}
+
+.ce-zoom-bar {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.62);
+  color: #fff;
+  z-index: 3;
+}
+
+.ce-zoom-bar button {
+  min-width: 24px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 5px;
+  color: #fff;
+  font: 600 12px/1 var(--font);
+}
+
+.ce-zoom-bar button:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.ce-zoom-bar button:disabled {
+  opacity: 0.4;
+}
+
+.ce-zoom-level {
+  min-width: 38px;
+  text-align: center;
+  font: 600 12px/1 var(--font);
+  font-variant-numeric: tabular-nums;
+}
+
+.ce-subhead.is-minor {
+  margin-top: 4px;
+  font-size: 11px;
+}
+
+.ce-tl-diamond.is-crop {
+  background: #ffd60a;
+}
+
+.ce-tl-diamond.is-crop.is-pin {
+  border-radius: 50%;
+  transform: none;
+}
+
+.ce-tl-diamond.is-crop.is-cut {
+  transform: none;
+}
+
+.ce-tl-span.is-crop {
+  position: absolute;
+  top: 11px;
+  height: 4px;
+  border-radius: 2px;
+  background: color-mix(in srgb, #ffd60a 45%, transparent);
+  pointer-events: none;
+}

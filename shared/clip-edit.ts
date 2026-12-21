@@ -18,6 +18,7 @@
  * self-hosted server (NodeNext), so no DOM and no Node APIs here.
  */
 
+import { validateFormat, type ClipFormat } from "./clip-format.js";
 import { MAX_NOTE } from "./clip-note.js";
 import { CAMERA_LIMITS, calibrationProblem, PITCH_LENGTH, PITCH_PRESETS, PITCH_WIDTH, type PitchCalibration } from "./clip-pitch.js";
 
@@ -163,6 +164,8 @@ export type ClipEdit = {
   pitch?: PitchCalibration;
   /** More calibrations, each set at its own moment (`at`), for a camera that pans, zooms or cuts. */
   pitches?: PitchCalibration[];
+  /** The edited video's ratio and how its crop frame moves (shared/clip-format.ts); left out = the clip's own frame. */
+  format?: ClipFormat;
 };
 
 /** At most this many calibrations per document (`pitch` plus `pitches`). */
@@ -702,7 +705,9 @@ export const validateClipEdit = (
     });
   });
 
-  const known = new Set(["version", "clipId", "trim", "camera", "time", "items", "notes", "pitch", "pitches"]);
+  if (value["format"] !== undefined) ctx.problems.push(...validateFormat(value["format"], ctx.duration));
+
+  const known = new Set(["version", "clipId", "trim", "camera", "time", "items", "notes", "pitch", "pitches", "format"]);
   for (const key of Object.keys(value)) {
     if (!known.has(key)) ctx.problems.push({ path: key, message: "is not a clip edit field" });
   }

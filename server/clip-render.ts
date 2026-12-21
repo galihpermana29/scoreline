@@ -55,6 +55,8 @@ import { startJobProcess, type JobProcess } from "./job-process.js";
 import type { GrassLook } from "../shared/clip-grass.js";
 import { measureMomentGrass, trackingStamp } from "./clip-grass.js";
 import { openScenePage, type ScenePage } from "./scene3d-frames.js";
+import { activeFormat, ballPassProblem, cropAt, followPath, momentFrame, outputSize, type BallPass, type FollowPath } from "../shared/clip-format.js";
+import type { CameraRect } from "../shared/clip-edit.js";
 
 export type RenderStatus =
   | { state: "idle" }
@@ -76,6 +78,8 @@ export type RenderLibrary = {
   editedNotesPath: (id: string) => string;
   trackingPath: (id: string) => string;
   scene3dPath: (id: string) => string;
+  /** The ball pass the crop frame's Follow ball follows (`<id>.ballpass.json`, ticket scl-7rb.21). */
+  ballPassPath: (id: string) => string;
 };
 
 export type RendererConfig = {
@@ -187,24 +191,31 @@ const sample = (src: Uint8Array, width: number, height: number, x: number, y: nu
   out[o + 3] = 255;
 };
 
-/** The source frame cropped to the camera rectangle and scaled to the output (same size as the source). */
-const drawCamera = (src: Uint8Array, width: number, height: number, camera: Scene["camera"], out: Uint8Array): void => {
-  if (camera.x === 0 && camera.y === 0 && camera.w >= 1 && camera.h >= 1) {
+/**
+ * The source frame (`width` x `height`) cropped to the camera rectangle and
+ * scaled to the output (`outWidth` x `outHeight`: the source's own size, or
+ * a cropped format's).
+ */
+const drawCamera = (src: Uint8Array, width: number, height: number, camera: Scene["camera"], out: Uint8Array, outWidth = width, outHeight = height): void => {
+  if (camera.x === 0 && camera.y === 0 && camera.w >= 1 && camera.h >= 1 && outWidth === width && outHeight === height) {
     out.set(src);
     return;
   }
-  const xs = new Float64Array(width);
-  for (let ox = 0; ox < width; ox += 1) xs[ox] = camera.x * width + (ox + 0.5) * camera.w - 0.5;
-  for (let oy = 0; oy < height; oy += 1) {
-    const sy = camera.y * height + (oy + 0.5) * camera.h - 0.5;
+  // Source pixels per output pixel (the original frame's exact expression when the sizes match).
+  const stepX = outWidth === width ? camera.w : (camera.w * width) / outWidth;
+  const stepY = outHeight === height ? camera.h : (camera.h * height) / outHeight;
+  const xs = new Float64Array(outWidth);
+  for (let ox = 0; ox < outWidth; ox += 1) xs[ox] = camera.x * width + (ox + 0.5) * stepX - 0.5;
+  for (let oy = 0; oy < outHeight; oy += 1) {
+    const sy = camera.y * height + (oy + 0.5) * stepY - 0.5;
     const cy = Math.min(Math.max(sy, 0), height - 1);
     const y0 = Math.floor(cy);
     const y1 = Math.min(y0 + 1, height - 1);
     const fy = cy - y0;
     const row0 = y0 * width * 4;
     const row1 = y1 * width * 4;
-    let o = oy * width * 4;
-    for (let ox = 0; ox < width; ox += 1) {
+    let o = oy * outWidth * 4;
+    for (let ox = 0; ox < outWidth; ox += 1) {
       const cx = Math.min(Math.max(xs[ox]!, 0), width - 1);
       const x0 = Math.floor(cx);
       const x1 = x0 + 1 < width ? x0 + 1 : x0;
@@ -224,14 +235,14 @@ const drawCamera = (src: Uint8Array, width: number, height: number, camera: Scen
   }
 };
 
-/** A magnifier: the frame region scaled into its circle (the preview's round canvas), soft at the rim. */
-const drawLens = (src: Uint8Array, width: number, height: number, lens: Lens, out: Uint8Array): void => {
+/** A magnifier: the frame region scaled into its circle (the preview's round canvas), soft at the rim; the circle is in output pixels. */
+const drawLens = (src: Uint8Array, width: number, height: number, lens: Lens, out: Uint8Array, outWidth = width, outHeight = height): void => {
   const { cx, cy, r } = lens.circle;
   if (r <= 0 || lens.opacity <= 0) return;
   const left = Math.max(0, Math.floor(cx - r));
-  const right = Math.min(width - 1, Math.ceil(cx + r));
+  const right = Math.min(outWidth - 1, Math.ceil(cx + r));
   const top = Math.max(0, Math.floor(cy - r));
-  const bottom = Math.min(height - 1, Math.ceil(cy + r));
+  const bottom = Math.min(outHeight - 1, Math.ceil(cy + r));
   for (let py = top; py <= bottom; py += 1) {
     for (let px = left; px <= right; px += 1) {
       const dx = px + 0.5 - cx;
@@ -242,7 +253,7 @@ const drawLens = (src: Uint8Array, width: number, height: number, lens: Lens, ou
       const v = (py + 0.5 - (cy - r)) / (2 * r);
       const sx = (lens.source.x + u * lens.source.w) * width - 0.5;
       const sy = (lens.source.y + v * lens.source.h) * height - 0.5;
-      sample(src, width, height, sx, sy, out, (py * width + px) * 4, coverage * lens.opacity);
+      sample(src, width, height, sx, sy, out, (py * outWidth + px) * 4, coverage * lens.opacity);
     }
   }
 };
@@ -265,7 +276,7 @@ const blendOverlay = (overlay: Uint8Array, out: Uint8Array): void => {
   }
 };
 
-/** One output frame: camera, lenses, overlay - the preview's compositing order. */
+/** One output frame: camera, lenses, overlay - the preview's compositing order. The output is the source's size unless given (a cropped format). */
 export const composeFrame = (
   src: Uint8Array,
   width: number,
@@ -273,9 +284,10 @@ export const composeFrame = (
   scene: Scene,
   overlay: Uint8Array | null,
   out: Uint8Array,
+  output: { width: number; height: number } = { width, height },
 ): void => {
-  drawCamera(src, width, height, scene.camera, out);
-  for (const lens of scene.lenses) drawLens(src, width, height, lens, out);
+  drawCamera(src, width, height, scene.camera, out, output.width, output.height);
+  for (const lens of scene.lenses) drawLens(src, width, height, lens, out, output.width, output.height);
   if (overlay !== null) blendOverlay(overlay, out);
 };
 
@@ -387,6 +399,49 @@ const momentTrackings = async (library: RenderLibrary, id: string, timeline: Tim
   return tracking === null ? [] : pieces.map((piece) => sliceTracking(tracking, piece.from, piece.to));
 };
 
+/**
+ * The edited video's frame (ticket scl-7rb.21, shared/clip-format.ts): its
+ * pixel size, and the crop frame at each source second - the clip edit's
+ * zoom alone for the original format; for a cropped one, the crop frame
+ * following the ball (the ball pass, the 3D moments' tracking and the
+ * person's ball corrections) or the person's manual keys.
+ */
+type Framing = {
+  width: number;
+  height: number;
+  follow: FollowPath | null;
+  /** The crop frame at a source second (frame units), or undefined for the clip edit's own camera. */
+  crop: (source: number) => CameraRect | undefined;
+  /** A 3D moment's crop frame at its ends, as windows of the footage's picture. */
+  momentFrame: (piece: { from: number; to: number }) => ReturnType<typeof momentFrame>;
+};
+
+const readBallPass = async (library: RenderLibrary, id: string): Promise<BallPass | null> => {
+  const text = await readFile(library.ballPassPath(id), "utf8").catch(() => null);
+  if (text === null) return null;
+  try {
+    const value = JSON.parse(text) as unknown;
+    return ballPassProblem(value, id) === null ? (value as BallPass) : null;
+  } catch {
+    return null;
+  }
+};
+
+const framingFor = async (library: RenderLibrary, id: string, edit: ClipEdit, scene: Scene3d | null, info: VideoInfo, tracking: readonly ClipTracking[]): Promise<Framing> => {
+  const format = activeFormat(edit);
+  if (format === null) return { width: info.width, height: info.height, follow: null, crop: () => undefined, momentFrame: () => null };
+  const aspect = info.width / info.height;
+  const size = outputSize(format.ratio, info);
+  const follow = format.frame === "follow" ? followPath({ aspect, edit, ballPass: await readBallPass(library, id), scene, tracking }, format.ratio) : null;
+  return {
+    width: size.width,
+    height: size.height,
+    follow,
+    crop: (source) => cropAt(edit, follow, aspect, source) ?? undefined,
+    momentFrame: (piece) => momentFrame(edit, follow, aspect, piece),
+  };
+};
+
 /** Decodes a stretch of the clip, scaled to the inset's size, into memory (one RGBA buffer per frame at the clip's rate). */
 const decodeInset = async (ffmpeg: string, input: string, info: VideoInfo, from: number, to: number, rect: { w: number; h: number }): Promise<Buffer[]> => {
   const result = await runProcess(
@@ -416,6 +471,7 @@ const setupThree = async (
   scene: Scene3d | null,
   timeline: Timeline,
   info: VideoInfo,
+  framing: Framing,
 ): Promise<ThreeSetup | null> => {
   const pieces = threePieces(timeline);
   if (pieces.length === 0) return null;
@@ -429,16 +485,17 @@ const setupThree = async (
   for (const piece of pieces) {
     const slice = tracking === null ? null : sliceTracking(tracking, piece.from, piece.to);
     const grass = await measureMomentGrass({ ffmpeg: config.ffmpeg, video: library.videoPath(id), info, edit, tracking: async () => slice, trackingStamp: stamp }, piece);
-    slices.push({ from: piece.from, to: piece.to, tracking: slice, grass });
+    slices.push({ from: piece.from, to: piece.to, tracking: slice, grass, frame: framing.momentFrame(piece) });
   }
   const page = await openScenePage(config.scenePageUrl, config.chromium, {
     look: { width: info.width, height: info.height, fps: info.fps, insetLabel: `Original · ${description?.channel.label ?? "clip"}` },
+    ...(framing.width === info.width && framing.height === info.height ? {} : { output: { width: framing.width, height: framing.height } }),
     edit,
     scene,
     slices,
   });
   try {
-    const rect = insetRect(info.width, info.height);
+    const rect = insetRect(framing.width, framing.height, info.width / info.height);
     const insets = new Map<number, { frames: Buffer[]; rect: typeof rect }>();
     for (const piece of pieces) insets.set(piece.index, { frames: await decodeInset(config.ffmpeg, library.videoPath(id), info, piece.from, piece.to, rect), rect });
     return { page, insets };
@@ -545,11 +602,14 @@ export const renderEditedVideo = async (
     const info = await probeVideo(config.ffprobe, input);
     const { width, height, fps } = info;
     const timeline = buildTimeline(edit, scene);
-    three = await setupThree(config, library, id, edit, scene, timeline, info);
     const tracking = await momentTrackings(library, id, timeline);
+    const framing = await framingFor(library, id, edit, scene, info, tracking);
+    const output = { width: framing.width, height: framing.height };
+    three = await setupThree(config, library, id, edit, scene, timeline, info, framing);
     if (control.cancelled) throw new Error("cancelled");
     const totalFrames = Math.max(1, Math.round(timeline.duration * fps));
     const frameBytes = width * height * 4;
+    const outBytes = output.width * output.height * 4;
 
     const decoder = spawn(
       config.ffmpeg,
@@ -573,7 +633,7 @@ export const renderEditedVideo = async (
       config.ffmpeg,
       [
         "-hide_banner", "-loglevel", "error", "-y",
-        "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${width}x${height}`, "-framerate", info.rate, "-i", "pipe:0",
+        "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${output.width}x${output.height}`, "-framerate", info.rate, "-i", "pipe:0",
         ...audioArgs,
         "-filter_complex", `[0:v]scale=out_color_matrix=${info.matrix}:out_range=tv,format=yuv420p[v];${audioGraph(timeline, info.hasAudio)}`,
         "-map", "[v]", "-map", "[a]",
@@ -594,14 +654,14 @@ export const renderEditedVideo = async (
 
     const next = frameReader(decoder, frameBytes);
     const overlay = rasterise();
-    const out = Buffer.allocUnsafe(frameBytes);
+    const out = Buffer.allocUnsafe(outBytes);
     let current: Buffer | null = await next();
     if (current === null) throw new Error(`ffmpeg decoded no frames: ${decoderErr.trim().slice(-300) || "empty clip"}`);
     let currentIndex = 0;
     for (let index = 0; index < totalFrames; index += 1) {
       if (control.cancelled) throw new Error("cancelled");
-      const output = index / fps;
-      const moment = momentAtOutput(timeline, output);
+      const at = index / fps;
+      const moment = momentAtOutput(timeline, at);
       // Inside a 3D moment the footage is only seen during its cross-fades (held at its first or last frame).
       const footage = moment.three === undefined || moment.three.at.alpha < 1;
       if (footage) {
@@ -612,11 +672,12 @@ export const renderEditedVideo = async (
           current = frame;
           currentIndex += 1;
         }
-        const drawn = renderScene(edit, timeline, moment, { width, height }, { tracking });
-        composeFrame(current, width, height, drawn, overlay(drawn, width, height), out);
+        const crop = framing.crop(moment.source);
+        const drawn = renderScene(edit, timeline, moment, output, crop === undefined ? { tracking } : { tracking, frame: crop });
+        composeFrame(current, width, height, drawn, overlay(drawn, output.width, output.height), out, output);
       }
       if (moment.three !== undefined) {
-        if (three === null || !(await composeThree(three, moment, output, width, height, fps, out))) throw new Error("A 3D moment's frame could not be drawn.");
+        if (three === null || !(await composeThree(three, moment, at, output.width, output.height, fps, out))) throw new Error("A 3D moment's frame could not be drawn.");
       }
       // The encoder copies the bytes before the callback; wait for the pipe when it is full.
       if (!encoder.stdin.write(Buffer.from(out))) await once(encoder.stdin, "drain");
@@ -639,10 +700,12 @@ export const renderEditedVideo = async (
       if (clip === null) throw new Error("No such clip.");
       const notes = buildEditedNotes({
         clip,
-        video: { file: `${id}.edited.mp4`, sizeBytes: (await stat(part)).size, width, height, fps, renderedAt: new Date().toISOString() },
+        video: { file: `${id}.edited.mp4`, sizeBytes: (await stat(part)).size, width: output.width, height: output.height, fps, renderedAt: new Date().toISOString() },
         edit,
         scene,
         tracking: notesTracking,
+        source: { width, height },
+        follow: framing.follow,
       });
       await writeFile(notesPart, `${JSON.stringify(notes, null, 2)}\n`, "utf8");
       wroteNotes = true;
@@ -689,6 +752,9 @@ export const createRenderer = (config: RendererConfig, library: RenderLibrary) =
     if (file !== null && file.isFile()) {
       const edit = await stat(library.editPath(id)).catch(() => null);
       const scene = await stat(library.scene3dPath(id)).catch(() => null);
+      // A ball pass run after the render moves a crop frame that follows the ball.
+      const ballPass = await stat(library.ballPassPath(id)).catch(() => null);
+      const followMoved = ballPass !== null && ballPass.mtimeMs > file.mtimeMs && activeFormat((await library.readEdit(id))?.edit ?? {})?.frame === "follow";
       const last = finished.get(id);
       return {
         state: "done",
@@ -697,7 +763,7 @@ export const createRenderer = (config: RendererConfig, library: RenderLibrary) =
         durationSeconds: last?.durationSeconds ?? null,
         renderSeconds: last?.renderSeconds ?? null,
         // The clip edit or its 3D scene changed after this render: the video no longer shows it.
-        stale: (edit !== null && edit.mtimeMs > file.mtimeMs) || (scene !== null && scene.mtimeMs > file.mtimeMs),
+        stale: (edit !== null && edit.mtimeMs > file.mtimeMs) || (scene !== null && scene.mtimeMs > file.mtimeMs) || followMoved,
       };
     }
     return { state: "idle" };
@@ -777,19 +843,24 @@ export const createRenderer = (config: RendererConfig, library: RenderLibrary) =
     if (decoded.code !== 0 || decoded.stdout.byteLength < width * height * 4) {
       throw new Error(`ffmpeg could not read the frame: ${decoded.stderr.trim().slice(-300) || `exit ${decoded.code}`}`);
     }
-    const drawn = renderScene(found.edit, timeline, moment, { width, height }, { tracking: await momentTrackings(library, id, timeline) });
-    const out = Buffer.allocUnsafe(width * height * 4);
-    composeFrame(decoded.stdout, width, height, drawn, rasterise()(drawn, width, height), out);
+    const tracking = await momentTrackings(library, id, timeline);
+    const framing = await framingFor(library, id, found.edit, scene, info, tracking);
+    const output = { width: framing.width, height: framing.height };
+    const crop = framing.crop(moment.source);
+    const drawn = renderScene(found.edit, timeline, moment, output, crop === undefined ? { tracking } : { tracking, frame: crop });
+    const out = Buffer.allocUnsafe(output.width * output.height * 4);
+    composeFrame(decoded.stdout, width, height, drawn, rasterise()(drawn, output.width, output.height), out, output);
     if (moment.three !== undefined) {
       // A still inside a 3D moment: one short browser session draws it.
-      const three = await setupThree(config, library, id, found.edit, scene, { ...timeline, pieces: timeline.pieces.filter((piece) => piece.kind === "3d" && piece.index === moment.three!.index) }, info);
+      const only = { ...timeline, pieces: timeline.pieces.filter((piece) => piece.kind === "3d" && piece.index === moment.three!.index) };
+      const three = await setupThree(config, library, id, found.edit, scene, only, info, framing);
       try {
-        if (three !== null) await composeThree(three, moment, moment.output, width, height, fps, out);
+        if (three !== null) await composeThree(three, moment, moment.output, output.width, output.height, fps, out);
       } finally {
         await three?.page.close();
       }
     }
-    const args = ["-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${width}x${height}`, "-i", "pipe:0"];
+    const args = ["-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${output.width}x${output.height}`, "-i", "pipe:0"];
     if (outWidth !== null) args.push("-vf", `scale=${Math.round(Math.min(1920, Math.max(64, outWidth)) / 2) * 2}:-2`);
     args.push("-frames:v", "1", "-pix_fmt", "rgb24", "-f", "image2pipe", "-c:v", "png", "pipe:1");
     const png = await runProcess(config.ffmpeg, args, FRAME_TIMEOUT_MS, out);

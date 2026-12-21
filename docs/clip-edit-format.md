@@ -80,6 +80,7 @@ A 422 answer names every problem at once, with a path into the document:
 | `notes` | list of notes | The analyst's intent, for the analysis agent. Not drawn on the video. |
 | `pitch` | optional calibration | Where the pitch lies in the picture, so drawings can lie flat on the grass. Leave it out when nothing is drawn on the pitch. See "The pitch". |
 | `pitches` | optional list of calibrations | More calibrations, each set at its own moment, for a camera that pans, zooms or cuts. Needs `pitch`. See "Several calibrations". |
+| `format` | optional format | The ratio the edited video is cut to (16:9, 9:16, 1:1, 4:5) and how its crop frame moves. Left out (or `"ratio": "original"`): the clip's own frame. See "Format". |
 
 No other top-level field is allowed.
 
@@ -136,7 +137,42 @@ Its tracking runs per moment: the editor's Track button (or `POST /api/clips/<id
 | `text` | Free text, up to 4000 characters. |
 | `tags` | Up to 20 short labels (each 1 to 60 characters), for example `"pressing trigger"`, `"overload left"`. |
 
-## The pitch
+## Format
+
+```json
+{ "ratio": "9:16", "frame": "follow", "pins": [{ "t": 31.2, "x": 0.62, "y": 0.5 }], "keys": [] }
+```
+
+The edited video can be cut to a social ratio (ticket scl-7rb.21).
+The crop frame lies inside the camera's view (the zoom of "Camera keyframes" still applies inside it), takes the view's full height (or its full width for a ratio wider than the clip), and moves along the clip.
+
+| Field | Meaning |
+|---|---|
+| `ratio` | `"original"` (the clip's own frame), `"16:9"` (YouTube), `"9:16"` (Stories, Reels, TikTok, Shorts), `"1:1"` (square posts) or `"4:5"` (Instagram feed). |
+| `frame` | `"follow"`: the frame follows the ball by itself, held by the person's `pins`. `"manual"`: the frame moves only between the person's `keys`. |
+| `pins` | Follow ball's pins, in increasing time order: at `t` (source seconds) the frame is centred at `x`, `y` (frame units), and it eases back onto the ball's path over one second each side; two pins under two seconds apart glide straight from one to the other. At most 200. |
+| `keys` | Manual's keys, in increasing time order: `t`, `x`, `y` as for pins, plus `move`, how the frame goes to the next key: `"ease"`, `"linear"` or `"cut"` (holds, then jumps to the next key at its time). Before the first key the frame holds it, after the last it holds the last. At most 200. |
+
+Both lists are kept whichever `frame` is picked, so switching back finds them again.
+Switching Follow ball to Manual in the editor starts the keys from the automatic path when there are none yet: a key at each end, then one where the keys' glide strays furthest from the path, at least 0.5 s from every other key, until the glide stays within 5% of the frame's width or there are 8 keys.
+A centre that would put the frame past the view's edge is held at the edge.
+
+The edited video's size: the short side is the clip's own height, so a 1080p clip gives 1920x1080 (16:9), 1080x1920 (9:16), 1080x1080 (1:1) and 1080x1350 (4:5).
+The crop of a portrait ratio is narrower than that (a 9:16 crop of a 1080p clip is 608 pixels wide), so the render enlarges it 1.78x; the editor's Format picker says so whenever a ratio is enlarged.
+Drawings and notes keep their picture positions, so they sit on the same players; their line widths and text sizes are the ones a 720-high landscape video would have on its short side, and notes shown on screen are placed inside the cropped frame.
+A 3D moment is drawn natively at the crop's ratio: at its fades the 3D camera shows exactly the crop frame of the broadcast camera, so the cut lines up; during its own shots it shows the same-sized window from the middle of the 3D camera's picture, so each shot keeps its subject in the middle; between the two it glides with the camera's move in and out.
+
+### Follow ball
+
+The automatic path is computed from, in order of trust: the person's ball corrections in the 3D scene (a ball key's clicked point, a ball at a player's feet), then the 3D moments' tracking of the ball, then the ball pass over the whole clip (`docs/clip-ballpass-format.md`), then where those only filled the ball in.
+A 3D moment's ball keys own the ball from its first key to its last, glided between in the picture, as they do for the 3D ball.
+A short run of ball-pass sightings (under 0.5 s) that jumps away from the ball seen around it is dropped as a stray detection, and so is one wild sample between two that agree.
+Gaps under a second are bridged; a longer gap (the ball out of the picture) holds the frame still, and over its last 0.8 s the frame glides to where the ball is seen again, so it never snaps there.
+The frame then follows like a camera operator: it stays put while the ball (0.3 s ahead) is inside the middle third of the frame, then closes on it with limited speed and acceleration, and keeps the ball at least 7% of its size from its edge.
+The editor and the render compute the same path from the same documents, on a 25 Hz grid.
+A crop that spans the whole picture along one axis (the full height of a 9:16 crop) cannot move along it: a ball near the top or bottom of the picture stays there.
+The ball pass finds any ball, so a spare ball resting by the touchline can hold the frame for as long as it is the only one seen; pin the frame there (or switch to Manual).
+
 
 A drawing with `"plane": "pitch"` lies on the grass: a spotlight ring is a circle on the ground seen in perspective, a rectangle follows the pitch's own lines, a curved arrow bends along the ground.
 For that the document needs a calibration: four points whose position is known both in the picture and on the pitch.
@@ -359,7 +395,7 @@ An agent writing the document directly gets the same result by setting `from` an
 | `done` | `renderedAt`, `sizeBytes`, `durationSeconds` (the edited video's length), `renderSeconds` (how long the render took; `durationSeconds` and `renderSeconds` are `null` when the render ran before the server last started), `stale` (`true` when the edit was saved after this render: render again to include the change). |
 | `failed` | `message` (ffmpeg's own words, for example a missing encoder), `finishedAt`. The previous edited video, if any, stays in place and is still served; the status goes back to `done` once a render succeeds. |
 
-The edited video is H.264 (yuv420p, BT.709 tags for HD clips) at the clip's own size and frame rate, with AAC sound, and its length is exactly the output timeline's.
+The edited video is H.264 (yuv420p, BT.709 tags for HD clips) at the clip's own size (or its format's size, see "Format") and frame rate, with AAC sound, and its length is exactly the output timeline's.
 Frames are drawn by the same scene code as the editor (`shared/clip-scene.ts`) and rasterised on the server; the font is the same Barlow SemiBold.
 A 42-second 720p60 clip with every kind of drawing renders in about 30 seconds on an Apple M4.
 
@@ -382,7 +418,7 @@ The sound follows the picture:
 
 ## How the picture is put together
 
-For every frame of the edited video: the clip's picture cropped to the camera rectangle and scaled to the output size, then each magnifier's enlarged spot, then every drawing in document order.
+For every frame of the edited video: the clip's picture cropped to the camera rectangle (with a cropped format, to its crop frame inside it) and scaled to the output size, then each magnifier's enlarged spot, then every drawing in document order.
 The editor and the render use the same drawing code (`shared/clip-scene.ts`), so what the editor shows is what the edited video shows.
 All text uses one font shipped with the app (Barlow SemiBold, `public/font/clip-edit/`).
 

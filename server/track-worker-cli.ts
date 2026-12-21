@@ -103,7 +103,8 @@ const main = async (): Promise<number> => {
 
   const runJob = async (job: RemoteTrackJob): Promise<void> => {
     const range = job.range === null ? "the whole clip" : `${job.range.from.toFixed(2)}-${job.range.to.toFixed(2)} s`;
-    log(`job ${job.id}: Track clip ${job.clipId}, ${range}`);
+    const what = job.kind === "ballpass" ? "the ball pass" : "the tracking";
+    log(job.kind === "ballpass" ? `job ${job.id}: ball pass of clip ${job.clipId}` : `job ${job.id}: Track clip ${job.clipId}, ${range}`);
     const started = Date.now();
     const jobApi = (action: string): string => api(`/api/track-worker/jobs/${job.id}/${action}`);
     await mkdir(WORK_ROOT, { recursive: true });
@@ -154,31 +155,26 @@ const main = async (): Promise<number> => {
       await pipeline(Readable.fromWeb(response.body as WebReadableStream<Uint8Array>), createWriteStream(video));
       if (cancelled) return;
       latest = { progress: 0, stage: "starting" };
-      const output = join(dir, "tracking.json");
+      const output = join(dir, job.kind === "ballpass" ? "ballpass.json" : "tracking.json");
+      const config = { ffmpeg: recorder.ffmpeg, ffprobe: recorder.ffprobe, modelsDir, libraryDir: dir };
       child = startJobProcess<unknown>(
-        {
-          kind: "measure",
-          config: { ffmpeg: recorder.ffmpeg, ffprobe: recorder.ffprobe, modelsDir, libraryDir: dir },
-          clipId: job.clipId,
-          video,
-          edit: job.edit,
-          range: job.range,
-          output,
-        },
+        job.kind === "ballpass"
+          ? { kind: "ballpass-measure", config, clipId: job.clipId, video, output }
+          : { kind: "measure", config, clipId: job.clipId, video, edit: job.edit, range: job.range, output },
         (message) => {
           if (message.type === "progress") latest = { progress: message.progress, stage: message.stage };
         },
       );
       await child.result;
       if (cancelled) return;
-      latest = { progress: 1, stage: "uploading the tracking" };
+      latest = { progress: 1, stage: `uploading ${what}` };
       const upload = await fetch(jobApi("result"), { method: "PUT", headers: { "content-type": "application/json" }, body: await readFile(output) });
       const answer = (await upload.json().catch(() => ({}))) as { message?: string };
       if (upload.status === 410) {
         log(`job ${job.id}: cancelled on the server before the upload landed`);
         return;
       }
-      if (!upload.ok) throw new Error(`the server refused the tracking: ${answer.message ?? upload.status}`);
+      if (!upload.ok) throw new Error(`the server refused ${what}: ${answer.message ?? upload.status}`);
       log(`job ${job.id}: done in ${Math.round((Date.now() - started) / 100) / 10} s`);
     } catch (error) {
       if (cancelled) return;

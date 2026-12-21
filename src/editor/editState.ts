@@ -1,3 +1,4 @@
+import { activeFormat } from "../../shared/clip-format";
 import { useCallback, useReducer } from "react";
 import {
   attachedAt,
@@ -46,6 +47,11 @@ export type Selection =
   | { kind: "ball"; moment: number; part: "key" | "with" | "air"; index: number }
   /** A stretch of a 3D moment's ball picked on the Ball lane (not saved), to put the ball at a player's feet or in the air. */
   | { kind: "ball-span"; moment: number; from: number; to: number }
+  /**
+   * The edited video's crop frame (ticket scl-7rb.21): `index` a crop key (Manual) or follow pin (Follow ball) in the
+   * clip edit's format, in time order; null: the frame itself, dragged on the stage to key it at the playhead.
+   */
+  | { kind: "crop"; index: number | null }
   | null;
 
 type State = {
@@ -130,6 +136,12 @@ const keepSelection = (selection: Selection, doc: ClipEdit): Selection => {
     case "ball":
     case "ball-span":
       return doc.time[selection.moment]?.kind === "3d" ? selection : null;
+    case "crop": {
+      const format = activeFormat(doc);
+      if (format === null) return null;
+      const list = format.frame === "manual" ? format.keys : format.pins;
+      return selection.index === null || selection.index < list.length ? selection : null;
+    }
   }
 };
 

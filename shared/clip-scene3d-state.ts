@@ -39,7 +39,9 @@ import {
   plausibleBroadcast,
   poseFromHomography,
   poseFromOrbit,
+  windowPose,
   type CameraPose,
+  type PictureWindow,
   type Quat,
   type Vec3,
 } from "./clip-camera3d.js";
@@ -121,6 +123,16 @@ export type MomentInput = {
   insetLabel: string;
   /** The grass measured from the moment's footage (server/clip-grass.ts); null or absent: the default grass. */
   grass?: GrassLook | null;
+  /**
+   * A cropped format (ticket scl-7rb.21): the edited video's crop frame as a
+   * window of the footage's picture (fractions of the clip edit's zoom) at
+   * the moment's first and last instant. The 3D is then drawn natively at
+   * that frame's ratio: through exactly that window of the broadcast camera
+   * at the fades, so the 3D lines up with the cropped footage, and through a
+   * window of the same size in the middle of every shot, so each shot keeps
+   * its subject centred. Absent: the clip's own frame.
+   */
+  frame?: { in: PictureWindow; out: PictureWindow } | null;
 };
 
 type Person = {
@@ -260,7 +272,8 @@ export type SceneState = {
   timeline: { from: number; to: number; now: number; ticks: { t: number; tone: Tone }[]; speed: string };
   log: { rows: { label: string; who: string; t: number; tone: Tone }[]; current: number; total: number };
   header: { stats: string[]; title: string };
-  inset: { show: boolean; label: string };
+  /** `aspect`: the footage's own width / height (the inset keeps it in any output ratio). */
+  inset: { show: boolean; label: string; aspect: number };
   /** The info card (clock and timeline, headline metric, event log): only when the scene entry asks for it (`panel: true`). */
   panel: boolean;
   /** The 3D world's look: the dark-grey analysis pitch, the real-grass pitch in the clip's colours, or the dark studio. */
@@ -980,12 +993,36 @@ const separate = (figures: Figure[]): void => {
 
 const toneColour = (tone: Tone | RingTone | undefined): string => (tone === "mistake" ? STYLE.red : tone === "focus" ? STYLE.focus : STYLE.green);
 
+/**
+ * The camera through a cropped format's frame (MomentInput.frame): the crop
+ * window of the broadcast camera at the fades, the same-sized window in the
+ * middle of the picture during the moment's own shots, and a glide between
+ * them through the moves in and out, timed like the moves themselves.
+ */
+const framedCamera = (prepared: Prepared, at: BeatMoment, camera: { pose: CameraPose; effect: CameraEffect | null }): { pose: CameraPose; effect: CameraEffect | null } => {
+  const frame = prepared.input.frame;
+  if (frame === undefined || frame === null) return camera;
+  const { phase, p } = at.flight;
+  const edge = phase === "broadcast-in" || phase === "in" ? frame.in : frame.out;
+  const weight = phase === "broadcast-in" || phase === "broadcast-out" ? 1 : phase === "in" ? 1 - applyEase("ease", p) : phase === "out" ? applyEase("ease", p) : 0;
+  const centred: PictureWindow = { x: (1 - edge.w) / 2, y: (1 - edge.h) / 2, w: edge.w, h: edge.h };
+  const window: PictureWindow = {
+    x: centred.x + (edge.x - centred.x) * weight,
+    y: centred.y + (edge.y - centred.y) * weight,
+    w: edge.w,
+    h: edge.h,
+  };
+  const aspect = prepared.input.aspect;
+  const effect = camera.effect?.kind === "dissolve" ? { ...camera.effect, from: windowPose(camera.effect.from, aspect, window) } : camera.effect;
+  return { pose: windowPose(camera.pose, aspect, window), effect };
+};
+
 export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => {
   const { input } = prepared;
   const { entry, range } = input;
   const t = at.scene;
 
-  const { pose, effect } = momentCameraAt(prepared, at);
+  const { pose, effect } = framedCamera(prepared, at, momentCameraAt(prepared, at));
 
   const up: Vec3 = [0, 1, 0];
   // The figures face the camera drawing them (a dissolve's: the camera it ends on).
@@ -1159,7 +1196,7 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
     timeline: { from: range.from, to: range.to, now: t, ticks, speed: at.speed },
     log: { rows, current, total: rows.length },
     header: { stats: prepared.header, title: "3D REPLAY · SAME MOMENT" },
-    inset: { show: entry?.inset !== false, label: input.insetLabel },
+    inset: { show: entry?.inset !== false, label: input.insetLabel, aspect: input.aspect },
     panel: entry?.panel === true,
     look: prepared.look,
     players: prepared.players,
@@ -1247,9 +1284,10 @@ const markAt = (prepared: Prepared, mark: Mark, t: number): DrawnMark | null => 
 };
 
 /** Where the footage inset sits in a 3D frame `width` x `height` (pixels): bottom-left, 300 px of a 720-high frame wide. */
-export const insetRect = (width: number, height: number): { x: number; y: number; w: number; h: number } => {
-  const k = height / 720;
+export const insetRect = (width: number, height: number, aspect = width / height): { x: number; y: number; w: number; h: number } => {
+  // Sized by the output's short side, shaped like the footage (a portrait output keeps a landscape inset).
+  const k = Math.min(width, height) / 720;
   const w = Math.round(300 * k);
-  const h = Math.round(w / (width / height));
+  const h = Math.round(w / aspect);
   return { x: Math.round(36 * k), y: Math.round(height - 36 * k - h), w, h };
 };

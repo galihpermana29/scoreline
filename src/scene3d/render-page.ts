@@ -3,7 +3,7 @@ import type { Scene3d } from "../../shared/clip-scene3d";
 import { buildTimeline, momentAtOutput, type Timeline } from "../../shared/clip-timeline";
 import type { GrassLook } from "../../shared/clip-grass";
 import type { ClipTracking } from "../../shared/clip-tracking";
-import { Moments3d, type ClipLook } from "./runtime";
+import { Moments3d, type ClipLook, type MomentFrame } from "./runtime";
 import { ensurePlayerModel } from "./players";
 import { ensureSceneFont, Scene3dView } from "./view";
 
@@ -18,10 +18,14 @@ import { ensureSceneFont, Scene3dView } from "./view";
  */
 
 type OpenArgs = {
+  /** The footage: its size, rate and inset label. */
   look: ClipLook;
+  /** The edited video's frame size (a cropped format's differs from the footage's); the footage's size when absent. */
+  output?: { width: number; height: number };
   edit: ClipEdit;
   scene: Scene3d | null;
-  slices: { from: number; to: number; tracking: ClipTracking | null; grass: GrassLook | null }[];
+  /** `frame`: a cropped format's crop frame at the moment's ends (ticket scl-7rb.21), drawn natively at the output's ratio. */
+  slices: { from: number; to: number; tracking: ClipTracking | null; grass: GrassLook | null; frame?: MomentFrame | null }[];
 };
 
 type FrameAnswer = { pixels: string; alpha: number; hud: number; inset: boolean; source: number } | null;
@@ -42,13 +46,15 @@ const api = {
     // The font and the solid players' rig, before the first frame (a missing rig fails the render instead of drawing stick figures).
     await Promise.all([ensureSceneFont(), ensurePlayerModel()]);
     view?.dispose();
-    view = new Scene3dView(args.look.width, args.look.height);
+    const output = args.output ?? { width: args.look.width, height: args.look.height };
+    view = new Scene3dView(output.width, output.height);
     document.body.replaceChildren(view.canvas);
     moments = new Moments3d(args.look);
     moments.setDocs(args.edit, args.scene);
     for (const slice of args.slices) {
       moments.setTracking(slice.from, slice.to, slice.tracking);
       moments.setGrass(slice.from, slice.to, slice.grass);
+      moments.setFrame(slice.from, slice.to, slice.frame ?? null);
     }
     timeline = buildTimeline(args.edit, args.scene);
     return { ok: true, duration: timeline.duration };

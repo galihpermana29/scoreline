@@ -143,7 +143,7 @@ export const runTracking = async (
   return storeTracking(config, library, id, measured, hooks.range);
 };
 
-export const createTrackingJobs = (config: TrackerConfig, library: TrackLibrary, macWorkers: TrackWorkerHub<TrackResult> | null = null) => {
+export const createTrackingJobs = (config: TrackerConfig, library: TrackLibrary, macWorkers: TrackWorkerHub | null = null) => {
   const jobs = new Map<string, Job>();
   const finished = new Map<string, { seconds: number; framesPerSecond: number }>();
 
@@ -198,7 +198,7 @@ export const createTrackingJobs = (config: TrackerConfig, library: TrackLibrary,
     };
     const child =
       where === "mac" && macWorkers !== null
-        ? macWorkers.dispatch({ clipId: id, range: range ?? null, edit: found.saved ? found.edit : null }, progress, (measured) =>
+        ? macWorkers.dispatch<TrackResult>({ kind: "track", clipId: id, range: range ?? null, edit: found.saved ? found.edit : null }, progress, (measured) =>
             storeTracking(config, library, id, measured, range),
           )
         : startJobProcess<TrackResult>({ kind: "track", config, id, range: range ?? null }, (message) => {

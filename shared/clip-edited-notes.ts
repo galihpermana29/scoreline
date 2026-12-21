@@ -37,6 +37,7 @@ import { groundDrawingOpacity, groundDrawings, toPitchFor, type GroundDrawing } 
 import { prepareMoment, type Prepared } from "./clip-scene3d-state.js";
 import { buildTimeline, momentAtOutput, outputAtSource, type Timeline, type TimelinePiece } from "./clip-timeline.js";
 import { sliceTracking, type ClipTracking } from "./clip-tracking.js";
+import { activeFormat, cropAt, outputSize, RATIO_USE, type FollowPath } from "./clip-format.js";
 
 export const EDITED_NOTES_VERSION = 1;
 
@@ -119,9 +120,9 @@ const beatsOut = (piece: Extract<TimelinePiece, { kind: "3d" }>, beats: Beats) =
     ...(beat.kind === "play" ? { source: { from: t3(beat.srcFrom), to: t3(beat.srcTo) }, rate: beat.rate, replay: beat.replay } : { source: t3(beat.at) }),
   }));
 
-/** A drawing's picture points mapped into the edited video's frame (the edit's zoom applied). */
-const framePoints = (edit: ClipEdit, item: EditItem, source: number): Point[] => {
-  const camera = cameraAt(edit, source);
+/** A drawing's picture points mapped into the edited video's frame (the edit's zoom applied, and a cropped format's crop frame). */
+const framePoints = (edit: ClipEdit, item: EditItem, source: number, crop: (source: number) => ReturnType<typeof cameraAt> | null): Point[] => {
+  const camera = crop(source) ?? cameraAt(edit, source);
   return pointsAt(item, source).map(([x, y]) => p4([(x - camera.x) / camera.w, (y - camera.y) / camera.h]));
 };
 
@@ -145,8 +146,21 @@ const directed = (entry: MomentScene | undefined): boolean =>
  * render drew, `tracking` the clip's tracking as it read it (null when the
  * clip was never tracked).
  */
-export const buildEditedNotes = (args: { clip: NotesClip; video: NotesVideo; edit: ClipEdit; scene: Scene3d | null; tracking: ClipTracking | null }) => {
+export const buildEditedNotes = (args: {
+  clip: NotesClip;
+  video: NotesVideo;
+  edit: ClipEdit;
+  scene: Scene3d | null;
+  tracking: ClipTracking | null;
+  /** The footage's own size (a cropped format's video differs) and the crop frame's follow path the render used (ticket scl-7rb.21). */
+  source?: { width: number; height: number };
+  follow?: FollowPath | null;
+}) => {
   const { clip, video, edit, scene, tracking } = args;
+  const source = args.source ?? { width: video.width, height: video.height };
+  const sourceAspect = source.width / source.height;
+  const format = activeFormat(edit);
+  const crop = (at: number) => cropAt(edit, args.follow ?? null, sourceAspect, at);
   const timeline: Timeline = buildTimeline(edit, scene);
   const fps = video.fps;
   const totalFrames = Math.max(1, Math.round(timeline.duration * fps));
@@ -164,7 +178,7 @@ export const buildEditedNotes = (args: { clip: NotesClip; video: NotesVideo; edi
       piece,
       entry,
       slice,
-      prepared: prepareMoment({ range, entry, tracking: slice, edit, aspect: video.width / video.height, fps, insetLabel: "", grass: null }),
+      prepared: prepareMoment({ range, entry, tracking: slice, edit, aspect: sourceAspect, fps, insetLabel: "", grass: null }),
     });
   }
   // The footage overlay is drawn wherever the 3D picture is not fully opaque; the 3D wherever it shows at all.
@@ -187,7 +201,7 @@ export const buildEditedNotes = (args: { clip: NotesClip; video: NotesVideo; edi
         if (output < span.from - EPSILON || output > span.to + EPSILON) continue;
         const source = sources[k]!;
         if (points.some((entry) => Math.abs(entry.t - t3(output)) < 0.0005 && Math.abs(entry.source - t3(source)) < 0.0005)) continue;
-        points.push({ t: t3(output), source: t3(source), points: framePoints(edit, item, source) });
+        points.push({ t: t3(output), source: t3(source), points: framePoints(edit, item, source, crop) });
       }
       points.sort((a, b) => a.t - b.t);
       return { ...span, points };
@@ -388,6 +402,11 @@ export const buildEditedNotes = (args: { clip: NotesClip; video: NotesVideo; edi
       height: video.height,
       fps: video.fps,
       renderedAt: video.renderedAt,
+      // The frame the video was cut to: the clip's own, or a social ratio whose crop frame followed the ball or the person's keys.
+      format:
+        format === null
+          ? { ratio: "original" as const, use: RATIO_USE.original, frame: null, upscale: 1 }
+          : { ratio: format.ratio, use: RATIO_USE[format.ratio], frame: format.frame, upscale: outputSize(format.ratio, source).upscale },
     },
     clip: {
       id: clip.id,

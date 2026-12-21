@@ -660,7 +660,7 @@ const placeCalibration = (
   return { frame: best, at: r2((best + first) / fps), located: true };
 };
 
-const clipDuration = async (ffprobe: string, file: string): Promise<number> => {
+export const clipDuration = async (ffprobe: string, file: string): Promise<number> => {
   const result = await runProcess(ffprobe, ["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", file], 15_000);
   const value = Number.parseFloat(result.stdout.toString());
   return Number.isFinite(value) && value > 0 ? value : 0;

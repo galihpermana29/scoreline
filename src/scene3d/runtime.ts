@@ -1,7 +1,7 @@
 import type { ClipEdit } from "../../shared/clip-edit";
 import { beatAt, localAtScene, orbitSeconds, sceneFor, type CameraShot, type MomentBall, type Scene3d } from "../../shared/clip-scene3d";
 import { prepareMoment, sceneStateAt, shotArrival, shotCamera, type Prepared, type SceneState } from "../../shared/clip-scene3d-state";
-import { pictureRay, pitchToWorld, projectPoint, worldToPitch, type CameraPose } from "../../shared/clip-camera3d";
+import { pictureRay, pitchToWorld, projectPoint, worldToPitch, type CameraPose, type PictureWindow } from "../../shared/clip-camera3d";
 import { project, type Mat3, type Vec2 } from "../../shared/clip-pitch";
 import { groundMappingAt } from "../../shared/clip-ground";
 import { BALL_LEAD, clampToSurround, framePose, type Arc, type FlightRefusal, type KeyState } from "../../shared/clip-ball";
@@ -19,6 +19,9 @@ import type { Moment } from "../../shared/clip-timeline";
  */
 
 export type ClipLook = { width: number; height: number; fps: number; insetLabel: string };
+
+/** A 3D moment's crop frame at its first and last instant (shared/clip-scene3d-state.ts MomentInput.frame). */
+export type MomentFrame = { in: PictureWindow; out: PictureWindow };
 
 /** The key a moment's tracking slice is stored under. */
 export const sliceKey = (from: number, to: number): string => `${from.toFixed(3)}-${to.toFixed(3)}`;
@@ -76,6 +79,8 @@ export class Moments3d {
   private trackingList: (ClipTracking | null)[] | null = null;
   private trackingListTime: ClipEdit["time"] | null = null;
   private readonly grass = new Map<string, GrassLook | null>();
+  /** A cropped format's frame per moment (MomentInput.frame); none: the clip's own frame. */
+  private readonly frames = new Map<string, MomentFrame>();
   private readonly prepared = new Map<string, { key: string; items: ClipEdit["items"]; time: ClipEdit["time"]; prepared: Prepared }>();
   private look: ClipLook;
 
@@ -110,10 +115,29 @@ export class Moments3d {
   }
 
   /**
+   * The edited video's crop frame at a moment's first and last instant, as
+   * windows of the footage's picture (ticket scl-7rb.21); null: the clip's
+   * own frame. The 3D is then drawn at the crop's ratio (`stateAt`'s pose is
+   * that camera), so the view drawing it must be sized at that ratio.
+   */
+  setFrame(from: number, to: number, frame: MomentFrame | null): void {
+    const key = sliceKey(from, to);
+    if (JSON.stringify(this.frames.get(key) ?? null) === JSON.stringify(frame)) return;
+    if (frame === null) this.frames.delete(key);
+    else this.frames.set(key, frame);
+    this.prepared.delete(key);
+  }
+
+  /**
    * The loaded tracking slices of the clip edit's current 3D moments (the
    * render holds the same ones): the 2D overlay builds pitch-plane shapes
    * through their measured cameras (shared/clip-scene.ts).
    */
+  /** The tracking slice loaded for a moment's range (null: none yet). */
+  sliceOf(from: number, to: number): ClipTracking | null {
+    return this.slices.get(sliceKey(from, to)) ?? null;
+  }
+
   trackings(): (ClipTracking | null)[] {
     const time = this.edit?.time ?? [];
     if (this.trackingList === null || this.trackingListTime !== time) {
@@ -145,6 +169,7 @@ export class Moments3d {
       fps: this.look.fps,
       insetLabel: this.look.insetLabel,
       grass: this.grass.get(key) ?? null,
+      frame: this.frames.get(key) ?? null,
     });
     this.prepared.set(key, { key: version, items: this.edit.items, time: this.edit.time, prepared });
     return prepared;
@@ -199,6 +224,7 @@ export class Moments3d {
       fps: this.look.fps,
       insetLabel: this.look.insetLabel,
       grass: this.grass.get(key) ?? null,
+      frame: this.frames.get(key) ?? null,
     };
   }
 

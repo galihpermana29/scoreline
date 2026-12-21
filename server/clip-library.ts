@@ -48,8 +48,18 @@ const PACKAGE_ID = /^\d{8}-\d{6}-[A-Za-z0-9]{1,24}-[0-9a-f]{4}$/;
 
 export const isPackageId = (value: string): boolean => PACKAGE_ID.test(value);
 
-/** A clip's edited video, when one was rendered. `stale`: the clip edit changed after the render; `notes`: its notes JSON is there. */
-export type EditedVideo = { sizeBytes: number; renderedAt: string; stale: boolean; notes: boolean };
+/**
+ * A clip's edited video, when one was rendered. `stale`: the clip edit changed after the render; `notes`: its notes JSON
+ * is there; `format`: the frame it was cut to and its pixel size, read from the notes (null for a render made before
+ * them, ticket scl-7rb.21).
+ */
+export type EditedVideo = {
+  sizeBytes: number;
+  renderedAt: string;
+  stale: boolean;
+  notes: boolean;
+  format: { ratio: string; width: number; height: number } | null;
+};
 
 export type LibraryEntry = ClipDescription & { edited: EditedVideo | null };
 
@@ -75,6 +85,8 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
   const editedNotesPath = (id: string): string => join(libraryDir, `${id}.edited.json`);
   const trackingPath = (id: string): string => join(libraryDir, `${id}.tracking.json`);
   const scene3dPath = (id: string): string => join(libraryDir, `${id}.scene3d.json`);
+  /** The ball pass over the whole clip (ticket scl-7rb.21): what the crop frame's Follow ball follows. */
+  const ballPassPath = (id: string): string => join(libraryDir, `${id}.ballpass.json`);
 
   /** A package's description, or null when it is not a package of this library. */
   const describe = async (id: string): Promise<ClipDescription | null> => {
@@ -232,6 +244,7 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
         if (typeof description !== "object" || description === null || description.id !== id) continue;
         const editedName = `${id}.edited.mp4`;
         const editedAt = modified.get(editedName);
+        const notes = editedAt !== undefined && sizes.has(`${id}.edited.json`) ? await readNotes(id) : null;
         const edited: EditedVideo | null =
           editedAt === undefined
             ? null
@@ -239,7 +252,8 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
                 sizeBytes: sizes.get(editedName) ?? 0,
                 renderedAt: new Date(editedAt).toISOString(),
                 stale: Math.max(modified.get(`${id}.edit.json`) ?? 0, modified.get(`${id}.scene3d.json`) ?? 0) > editedAt,
-                notes: sizes.has(`${id}.edited.json`) && (await readNotes(id)) !== null,
+                notes: notes !== null,
+                format: notes === null ? null : notesFormat(notes.text),
               };
         clips.push({ ...description, sizeBytes: sizes.get(`${id}.mp4`) ?? description.sizeBytes, edited });
       } catch {
@@ -248,6 +262,17 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     }
     clips.sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : a.id < b.id ? 1 : -1));
     return { clips, totalBytes };
+  };
+
+  /** The format the notes report for their video (`video.format.ratio`, `video.width`, `video.height`). */
+  const notesFormat = (text: string): EditedVideo["format"] => {
+    try {
+      const video = (JSON.parse(text) as { video?: { width?: unknown; height?: unknown; format?: { ratio?: unknown } } }).video;
+      const ratio = video?.format?.ratio;
+      return typeof video?.width === "number" && typeof video.height === "number" ? { ratio: typeof ratio === "string" ? ratio : "original", width: video.width, height: video.height } : null;
+    } catch {
+      return null;
+    }
   };
 
   /**
@@ -266,10 +291,10 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     }
   };
 
-  /** Removes every file of a package (video, description, edit, edited video and its notes, tracking, 3D scene); false when none existed. */
+  /** Removes every file of a package (video, description, edit, edited video and its notes, tracking, 3D scene, ball pass); false when none existed. */
   const remove = async (id: string): Promise<boolean> => {
     const gone = await Promise.all(
-      [videoPath(id), descriptionPath(id), editPath(id), editedPath(id), editedNotesPath(id), trackingPath(id), scene3dPath(id)].map((file) =>
+      [videoPath(id), descriptionPath(id), editPath(id), editedPath(id), editedNotesPath(id), trackingPath(id), scene3dPath(id), ballPassPath(id)].map((file) =>
         unlink(file).then(
           () => true,
           (error: NodeJS.ErrnoException) => {
@@ -427,6 +452,7 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     editedNotesPath,
     trackingPath,
     scene3dPath,
+    ballPassPath,
   };
 };
 

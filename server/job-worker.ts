@@ -11,6 +11,8 @@ import { writeFile } from "node:fs/promises";
 import { createClipLibrary } from "./clip-library.js";
 import { renderEditedVideo, type RenderControl } from "./clip-render.js";
 import { runTracking } from "./clip-track.js";
+import { runBallPass } from "./clip-ballpass.js";
+import { measureBallPass } from "./tracking/ballpass.js";
 import type { JobMessage, JobRequest } from "./job-process.js";
 import { trackClip } from "./tracking/pipeline.js";
 
@@ -58,6 +60,27 @@ const run = async (request: JobRequest, control: RenderControl): Promise<unknown
     });
     await writeFile(request.output, JSON.stringify(measured));
     return { seconds: measured.analysis.seconds, framesPerSecond: measured.analysis.framesPerSecond, frames: measured.analysis.frames, tracks: measured.tracks.length };
+  }
+  if (request.kind === "ballpass") {
+    return runBallPass(request.config, library, request.id, {
+      onProgress: progress,
+      isCancelled: () => control.cancelled,
+      log: (line) => console.log(`${new Date().toISOString()} ball pass ${request.id}: ${line}`),
+    });
+  }
+  if (request.kind === "ballpass-measure") {
+    const measured = await measureBallPass({
+      ffmpeg: request.config.ffmpeg,
+      ffprobe: request.config.ffprobe,
+      modelsDir: request.config.modelsDir,
+      clipId: request.clipId,
+      video: request.video,
+      onProgress: progress,
+      isCancelled: () => control.cancelled,
+      log: (line) => console.log(`${new Date().toISOString()} ball pass ${request.clipId}: ${line}`),
+    });
+    await writeFile(request.output, JSON.stringify(measured));
+    return { seconds: measured.analysis.seconds, frames: measured.analysis.frames };
   }
   return renderEditedVideo(request.config, library, request.id, control, (value) => progress(value, "rendering"));
 };

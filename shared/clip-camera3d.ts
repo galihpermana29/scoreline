@@ -451,6 +451,25 @@ export const blendPose = (from: CameraPose, to: CameraPose, p: number): CameraPo
   };
 };
 
+/** A window of a picture: top-left and size as fractions of the picture (a cropped format's frame). */
+export type PictureWindow = { x: number; y: number; w: number; h: number };
+
+/**
+ * The camera that shows exactly `window` of what `pose` shows in a picture
+ * `aspect` wide (ticket scl-7rb.21): the same position and turn, a narrower
+ * field of view and its optical centre moved, so a picture drawn at the
+ * window's own ratio through it is that window of the wider one, at native
+ * resolution. A whole-picture window answers the pose unchanged.
+ */
+export const windowPose = (pose: CameraPose, aspect: number, window: PictureWindow): CameraPose => {
+  if (window.x === 0 && window.y === 0 && window.w === 1 && window.h === 1) return pose;
+  const f = 0.5 / Math.tan(((pose.fov / 2) * Math.PI) / 180) / window.h;
+  const [ox, oy] = pose.offset ?? [0, 0];
+  const cx = window.x + window.w / 2;
+  const cy = window.y + window.h / 2;
+  return { ...pose, fov: (2 * Math.atan(0.5 / f) * 180) / Math.PI, offset: [(ox - (cx - 0.5) * aspect) / window.h, (oy + 0.5 - cy) / window.h] };
+};
+
 /** Projects a world point through a pose into picture units of a picture `aspect` wide ([0,0] top-left, [1,1] bottom-right); null behind the camera. */
 export const projectPoint = (pose: CameraPose, aspect: number, point: Vec3): Vec2 | null => {
   const [x, y, z, w] = pose.quaternion;

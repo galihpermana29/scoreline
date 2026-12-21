@@ -360,7 +360,8 @@ class Overlay {
     /** Solid players are drawn by the 3D pass: the overlay draws only their shadows and labels. */
     private readonly solid = false,
   ) {
-    this.k = height / 720;
+    // A landscape output's height, a portrait one's width (a cropped format).
+    this.k = Math.min(width, height) / 720;
     this.aspect = width / height;
     this.daylight = look !== "studio";
     this.tone = DAYLIGHT_TONES[look === "grass" ? "grass" : "grey"];
@@ -812,7 +813,7 @@ class Overlay {
   private chrome(state: SceneState): Box[] {
     const k = this.k;
     const boxes: Box[] = [{ x: 0, y: 0, w: this.width, h: 48 * k }];
-    const rect = insetRect(this.width, this.height);
+    const rect = insetRect(this.width, this.height, state.inset.aspect);
     if (state.panel) boxes.push({ x: 0, y: rect.y - 24 * k, w: this.width, h: this.height - rect.y + 24 * k });
     else if (state.inset.show) boxes.push({ x: rect.x, y: rect.y - 24 * k, w: rect.w, h: rect.h + 24 * k });
     return boxes;
@@ -1110,7 +1111,7 @@ class Overlay {
     this.spaced(state.header.title, W - 40 * k, 24 * k, 11, 2, "right");
 
     const margin = 36 * k;
-    const rect = insetRect(W, H);
+    const rect = insetRect(W, H, state.inset.aspect);
     const showInset = state.inset.show;
     const hasMetric = state.metric !== null;
     const hasLog = state.log.total > 0;
@@ -1290,7 +1291,7 @@ class Overlay {
 
     // The inset: its frame and caption; the footage itself is the caller's (or the render's) to fill.
     if (state.inset.show) {
-      const rect = insetRect(this.width, this.height);
+      const rect = insetRect(this.width, this.height, state.inset.aspect);
       ctx.fillStyle = STYLE.text;
       this.spaced(state.inset.label.toUpperCase(), rect.x, rect.y - 13 * k, 11, 1.6);
       ctx.fillStyle = "#000000";

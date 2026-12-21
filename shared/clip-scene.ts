@@ -87,6 +87,19 @@ export type SceneOptions = {
    * screen, pitch-plane shapes are built through it.
    */
   tracking?: readonly GroundTracking[];
+  /**
+   * The part of the frame on screen, replacing the clip edit's camera (frame
+   * units; width and height may differ): the render passes the crop frame of
+   * a cropped format (shared/clip-format.ts), which the output then fills.
+   */
+  frame?: CameraRect;
+  /**
+   * Where the edited video's picture lies in the output (output pixels):
+   * the editor passes the crop frame on its stage. Text and line sizes scale
+   * with its short side, and notes stay inside it. The whole output when
+   * left out.
+   */
+  window?: { x: number; y: number; w: number; h: number };
 };
 
 const EPSILON = 1e-6;
@@ -135,6 +148,8 @@ export const itemOpacity = (item: EditItem, timeline: Timeline, moment: Moment):
 type Ctx = {
   width: number;
   height: number;
+  /** Where the edited video's picture lies in the output: notes stay inside it. */
+  window: { x: number; y: number; w: number; h: number };
   camera: CameraRect;
   /** One "pixel of a 720-high output" in output pixels. */
   u: number;
@@ -246,8 +261,17 @@ const noteChip = (note: string, color: string, spot: NoteSpot, others: readonly 
   const accent = size * 0.22;
   const w = Math.max(...lines.map((line) => measureText(line, size))) + padX * 2 + accent;
   const h = lines.length * lineH + padY * 2;
-  const box = placeNote(spot.anchor, { w, h }, { width: ctx.width, height: ctx.height }, { gap: 26 * ctx.u, margin: 8 * ctx.u, ends: spot.ends, avoid: [...spot.avoid, ...others] });
-  if (box === null) return { svg: "", box: null };
+  // Placed inside the window, in the window's own coordinates.
+  const { x: ox, y: oy } = ctx.window;
+  const shift = ([x, y]: Point): Point => [x - ox, y - oy];
+  const local = placeNote(shift(spot.anchor), { w, h }, { width: ctx.window.w, height: ctx.window.h }, {
+    gap: 26 * ctx.u,
+    margin: 8 * ctx.u,
+    ends: spot.ends.map(shift),
+    avoid: [...spot.avoid, ...others].map((other) => ({ ...other, x: other.x - ox, y: other.y - oy })),
+  });
+  if (local === null) return { svg: "", box: null };
+  const box: NoteBox = { ...local, x: local.x + ox, y: local.y + oy };
   const start = leaderStart(box, spot.anchor);
   const end = leaderEnd(start, spot.anchor, 5 * ctx.u);
   const leader = `M${f(start[0])} ${f(start[1])} L${f(end[0])} ${f(end[1])}`;
@@ -596,7 +620,8 @@ const drawItem = (item: EditItem, points: Point[], ctx: Ctx): Drawn => {
       const zoom = item.zoom ?? 2;
       const r = frameLength(ctx, radius);
       const sourceR = radius / zoom;
-      const aspect = ctx.width / ctx.height;
+      // The picture's own width / height (the output's may differ: a cropped format).
+      const aspect = ctx.width / ctx.camera.w / (ctx.height / ctx.camera.h);
       const regionR = r / zoom;
       const dx = lensCenter[0] - region[0];
       const dy = lensCenter[1] - region[1];
@@ -629,10 +654,13 @@ const drawItem = (item: EditItem, points: Point[], ctx: Ctx): Drawn => {
  * on top).
  */
 export const renderScene = (edit: ClipEdit, timeline: Timeline, moment: Moment, size: Size, options: SceneOptions = {}): Scene => {
-  const camera = options.fullFrame === true ? FULL_FRAME : cameraAt(edit, moment.source);
+  const camera = options.frame ?? (options.fullFrame === true ? FULL_FRAME : cameraAt(edit, moment.source));
   // The camera of the frame on screen: its own calibration, the tracking's measured camera, else the calibration then.
   const ground = groundMappingAt(edit, options.tracking ?? [], moment.source);
-  const ctx: Ctx = { width: size.width, height: size.height, camera, u: size.height / 720, defs: [], hitAreas: options.hitAreas === true, ground };
+  const window = options.window ?? { x: 0, y: 0, w: size.width, h: size.height };
+  // One "pixel of a 720-high output": a landscape output's height, a portrait one's width.
+  const u = Math.min(window.w, window.h) / 720;
+  const ctx: Ctx = { width: size.width, height: size.height, window, camera, u, defs: [], hitAreas: options.hitAreas === true, ground };
   const groups: string[] = [];
   const lenses: Lens[] = [];
   const shown: { item: EditItem; drawn: Drawn; alpha: number }[] = [];

@@ -143,6 +143,8 @@ const suppress = (raw: Detection[]): Detection[] => {
 
 export type Detector = {
   detect: (rgb: Buffer, width: number, height: number) => Promise<{ people: Detection[]; balls: BallCandidate[] }>;
+  /** The ball candidates alone (the crop frame's ball pass, ticket scl-7rb.21): no pose model runs. */
+  detectBalls: (rgb: Buffer, width: number, height: number) => Promise<BallCandidate[]>;
   /**
    * People inside one square of the frame (`x`, `y`, `size` in frame pixels), enlarged to the pose
    * model's 640 input: a close second look where the whole-frame pass lost someone (ticket scl-7rb.20).
@@ -195,7 +197,8 @@ export const onnxThreadsFrom = (env: Record<string, string | undefined>): number
   return Math.max(1, Math.min(physicalCores() ?? threads, threads - 1));
 };
 
-export const createDetector = async (posePath: string, ballPath: string): Promise<Detector> => {
+/** `posePath` null: a ball-only detector (`detect` then finds no people). */
+export const createDetector = async (posePath: string | null, ballPath: string): Promise<Detector> => {
   // CoreML is 2-3x faster on Apple silicon; elsewhere (the home server's Linux) the CPU provider runs.
   const providers = process.platform === "darwin" ? ["coreml", "cpu"] : ["cpu"];
   const before = await compiledModels();
@@ -206,13 +209,14 @@ export const createDetector = async (posePath: string, ballPath: string): Promis
     // The sessions run their graphs sequentially (the default), so one inter-op thread is all they use.
     interOpNumThreads: 1,
   };
-  const pose = await ort.InferenceSession.create(posePath, options);
+  const pose = posePath === null ? null : await ort.InferenceSession.create(posePath, options);
   const ball = await ort.InferenceSession.create(ballPath, options);
-  const poseInput = pose.inputNames[0]!;
+  const poseInput = pose?.inputNames[0] ?? "";
   const ballInput = ball.inputNames[0]!;
   const buffer = new Float32Array(3 * INPUT * INPUT);
 
   const runPose = async (rgb: Buffer, width: number, height: number, tile: Tile, into: Detection[]): Promise<void> => {
+    if (pose === null) return;
     fillTile(rgb, width, height, tile, 1, buffer);
     const result = await pose.run({ [poseInput]: new ort.Tensor("float32", buffer, [1, 3, INPUT, INPUT]) });
     const dets = result["dets"];
@@ -260,21 +264,25 @@ export const createDetector = async (posePath: string, ballPath: string): Promis
     }
   };
 
-  const detect = async (rgb: Buffer, width: number, height: number) => {
-    const { native, far } = tileLayout(width, height);
-    const raw: Detection[] = [];
-    for (const tile of native) await runPose(rgb, width, height, tile, raw);
-    for (const tile of far) await runPose(rgb, width, height, tile, raw);
-    const people = suppress(raw);
+  const detectBalls = async (rgb: Buffer, width: number, height: number): Promise<BallCandidate[]> => {
     const rawBalls: BallCandidate[] = [];
-    for (const tile of native) await runBall(rgb, width, height, tile, rawBalls);
+    for (const tile of tileLayout(width, height).native) await runBall(rgb, width, height, tile, rawBalls);
     rawBalls.sort((a, b) => b.score - a.score);
     const balls: BallCandidate[] = [];
     for (const candidate of rawBalls) {
       if (balls.some((kept) => Math.hypot(kept.x - candidate.x, kept.y - candidate.y) < Math.max(6, kept.size))) continue;
       balls.push(candidate);
     }
-    return { people, balls };
+    return balls;
+  };
+
+  const detect = async (rgb: Buffer, width: number, height: number) => {
+    const { native, far } = tileLayout(width, height);
+    const raw: Detection[] = [];
+    for (const tile of native) await runPose(rgb, width, height, tile, raw);
+    for (const tile of far) await runPose(rgb, width, height, tile, raw);
+    const people = suppress(raw);
+    return { people, balls: await detectBalls(rgb, width, height) };
   };
 
   const detectIn = async (rgb: Buffer, width: number, height: number, square: Tile): Promise<Detection[]> => {
@@ -284,7 +292,7 @@ export const createDetector = async (posePath: string, ballPath: string): Promis
   };
 
   const release = async () => {
-    await pose.release().catch(() => undefined);
+    await pose?.release().catch(() => undefined);
     await ball.release().catch(() => undefined);
     for (const name of await compiledModels()) {
       if (!before.has(name)) await rm(join(tmpdir(), name), { recursive: true, force: true }).catch(() => undefined);
@@ -293,6 +301,7 @@ export const createDetector = async (posePath: string, ballPath: string): Promis
 
   return {
     detect,
+    detectBalls,
     detectIn,
     release,
     tilesPerFrame: (width, height) => {

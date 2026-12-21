@@ -8,6 +8,8 @@ import { freeTime } from "./povs";
 import { SHOT_LABELS } from "./PovPanel";
 import { Icon } from "../components/icons";
 import { KIND_LABEL } from "./tools";
+import { activeFormat } from "../../shared/clip-format";
+import { cropEntries, withCropTime } from "./crop";
 
 /**
  * The editor's timeline (ticket scl-45d.1). Its axis is SOURCE seconds -
@@ -70,6 +72,8 @@ type Props = {
   onBallOpen: (moment: number, part: BallPart, index: number) => void;
   /** A stretch of a moment's ball picked on the lane. */
   onBallSpan: (moment: number, from: number, to: number) => void;
+  /** Adds a crop key (Manual) or follow pin (Follow ball) at the playhead, where the frame is now. */
+  onCropAdd: () => void;
 };
 
 type Drag =
@@ -78,6 +82,7 @@ type Drag =
   | { type: "bar"; id: string; edge: "from" | "to" | "body"; startA: number; base: ClipEdit; key: string; moved: boolean }
   | { type: "key"; id: string; index: number; key: string; moved: boolean; t: number }
   | { type: "camera"; index: number; key: string; moved: boolean; t: number }
+  | { type: "crop"; index: number; key: string; moved: boolean; t: number }
   | { type: "freeze"; index: number; edge: "to" | "body"; grab: number; blockStart: number; base: ClipEdit; key: string; moved: boolean; startA: number }
   | { type: "effect"; index: number; edge: "from" | "to" | "body"; startT: number; base: TimeEffect; key: string; moved: boolean; t: number }
   | { type: "note"; index: number; key: string; moved: boolean; t: number }
@@ -173,6 +178,7 @@ export const Timeline = ({
   ballOf,
   onBallOpen,
   onBallSpan,
+  onCropAdd,
 }: Props) => {
   const scrollRef = useRef<HTMLDivElement>(null);
   const trackRef = useRef<HTMLDivElement>(null);
@@ -354,6 +360,7 @@ export const Timeline = ({
     const bar = data("bar");
     const keyframe = data("kf");
     const camera = data("cam");
+    const crop = data("crop");
     const effect = data("effect");
     const note = data("note");
     const pov = data("pov");
@@ -378,6 +385,9 @@ export const Timeline = ({
     } else if (camera !== null) {
       drag.current = { type: "camera", index: Number(camera), key, moved: false, t };
       select({ kind: "camera", index: Number(camera) });
+    } else if (crop !== null) {
+      drag.current = { type: "crop", index: Number(crop), key, moved: false, t };
+      select({ kind: "crop", index: Number(crop) });
     } else if (effect !== null) {
       const index = Number(effect);
       const base = doc.time[index];
@@ -479,6 +489,17 @@ export const Timeline = ({
         const nextT = round3(Math.max(0, Math.min(duration, Math.max(lower, Math.min(upper, t)))));
         change({ ...doc, camera: doc.camera.map((key, index) => (index === current.index ? { ...key, t: nextT } : key)) }, { coalesce: current.key });
         seek(nextT);
+        return;
+      }
+      case "crop": {
+        const t = timeAt(event.clientX);
+        if (Math.abs(t - current.t) < 0.01 && !current.moved) return;
+        current.moved = true;
+        const next = withCropTime(doc, current.index, t, duration);
+        change(next, { coalesce: current.key });
+        const format = activeFormat(next);
+        const moved = format === null ? undefined : cropEntries(format)[current.index]?.t;
+        if (moved !== undefined) seek(moved);
         return;
       }
       case "freeze": {
@@ -584,6 +605,10 @@ export const Timeline = ({
         if (t !== undefined) seek(t);
       } else if (current.type === "camera") {
         const t = doc.camera[current.index]?.t;
+        if (t !== undefined) seek(t);
+      } else if (current.type === "crop") {
+        const format = activeFormat(doc);
+        const t = format === null ? undefined : cropEntries(format)[current.index]?.t;
         if (t !== undefined) seek(t);
       } else if (current.type === "note") {
         const t = doc.notes[current.index]?.t;
@@ -697,6 +722,47 @@ export const Timeline = ({
                 ))}
               </div>
             </div>
+
+            {(() => {
+              // The crop frame's lane (ticket scl-7rb.21): Manual's keys (a cut holds then jumps: a square), or Follow ball's pins.
+              const format = activeFormat(doc);
+              if (format === null) return null;
+              const manual = format.frame === "manual";
+              const entries = cropEntries(format);
+              return (
+                <div className="ce-tl-row is-crop">
+                  <div className="ce-tl-label">
+                    {manual ? "Frame keys" : "Frame pins"}
+                    <button
+                      type="button"
+                      className="ce-tl-add"
+                      onClick={onCropAdd}
+                      title={manual ? "Add a frame key at the playhead, where the frame is now" : "Pin the frame at the playhead (it eases back onto the ball around the pin)"}
+                      aria-label={manual ? "Add a frame key at the playhead" : "Pin the frame at the playhead"}
+                    >
+                      +
+                    </button>
+                  </div>
+                  <div className="ce-tl-track" data-lane-bg style={trackStyle}>
+                    {manual && entries.length >= 2 ? (
+                      <span className="ce-tl-span is-crop" style={{ left: xf(entries[0]!.t), width: xf(entries[entries.length - 1]!.t) - xf(entries[0]!.t) }} />
+                    ) : null}
+                    {entries.map((entry, index) => {
+                      const cut = "move" in entry && entry.move === "cut";
+                      return (
+                        <span
+                          key={index}
+                          data-crop={index}
+                          className={`ce-tl-diamond is-crop${manual ? "" : " is-pin"}${cut ? " is-cut" : ""}${isSelected("crop", (value) => value.kind === "crop" && value.index === index) ? " is-selected" : ""}`}
+                          style={{ left: xf(entry.t) }}
+                          title={manual ? `Frame key at ${formatTime(entry.t)}${"move" in entry ? ` · ${entry.move === "cut" ? "holds, then cuts to the next" : entry.move === "linear" ? "glides evenly to the next" : "eases to the next"}` : ""}` : `Frame pin at ${formatTime(entry.t)}`}
+                        />
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
 
             <div className="ce-tl-row">
               <div className="ce-tl-label">Freeze · slow</div>

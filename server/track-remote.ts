@@ -11,16 +11,19 @@
  * - `POST poll` `{worker, name}`: the worker waits for a job (held up to
  *   POLL_HOLD_MS, then 204). A held poll, or any contact in the last
  *   WORKER_ALIVE_MS, is what makes "Mac" available in the editor.
- * - The job it gets: `{job: {id, clipId, range, edit}}`. The worker reads
- *   the clip video through the ordinary `GET /api/clips/<id>/video` route.
+ * - The job it gets: `{job: {id, kind, clipId, range, edit}}`. The worker
+ *   reads the clip video through the ordinary `GET /api/clips/<id>/video`
+ *   route. `kind` "track" measures a tracking; "ballpass" (ticket
+ *   scl-7rb.21) runs the ball detector alone over the whole clip for the
+ *   crop frame's Follow ball.
  * - `POST jobs/<job>/progress` `{progress, stage}`: progress for the
  *   editor's bar and the heartbeat (the worker sends one every few
  *   seconds). Answers `{cancelled}`: a cancel from the editor reaches the
  *   worker here. An unknown job answers 410.
  * - `PUT jobs/<job>/result`: the measured tracking (the stretch alone, as
- *   server/tracking/pipeline.ts returns it). The server checks it belongs to
- *   the job's clip and stores it exactly as its own Track would
- *   (`storeTracking`: merged, part file, rename).
+ *   server/tracking/pipeline.ts returns it) or ball pass. The server checks
+ *   it belongs to the job's clip and stores it exactly as its own job would
+ *   (`storeTracking`: merged, part file, rename; `storeBallPass`).
  * - `POST jobs/<job>/failed` `{message}`.
  * - `POST bye` `{worker}`: the worker is stopping (Ctrl-C); the editor stops
  *   offering the Mac at once instead of after WORKER_ALIVE_MS.
@@ -33,6 +36,7 @@
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { ClipEdit } from "../shared/clip-edit.js";
+import { ballPassProblem } from "../shared/clip-format.js";
 import { TRACKING_VERSION, type ClipTracking } from "../shared/clip-tracking.js";
 
 /** How long a worker's poll is held open before it answers "no job" (the worker polls again at once). */
@@ -49,23 +53,23 @@ const JOB_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const WORKER_ID = /^[A-Za-z0-9_-]{8,64}$/;
 const ROUTE = /^\/api\/track-worker\/(poll|bye|jobs\/([^/]+)\/(progress|result|failed))$/;
 
-/** The job a worker receives. */
-export type RemoteTrackJob = { id: string; clipId: string; range: { from: number; to: number } | null; edit: ClipEdit | null };
+/** The job a worker receives: a Track (of a stretch, or the whole clip), or a ball pass over the whole clip. */
+export type RemoteTrackJob = { id: string; kind: "track" | "ballpass"; clipId: string; range: { from: number; to: number } | null; edit: ClipEdit | null };
 
 /** What the editor sees of the Mac worker. */
 export type WorkerPresence = { connected: boolean; name: string | null };
 
 type Worker = { id: string; name: string; lastSeen: number; waiting: ServerResponse | null; waitTimer: NodeJS.Timeout | null };
 
-type Active<T> = {
+type Active = {
   job: RemoteTrackJob;
   workerId: string | null;
   workerName: string | null;
   /** When it was handed out (or queued), then the last word from its worker. */
   lastContact: number;
   onProgress: (progress: number, stage: string) => void;
-  store: (measured: ClipTracking) => Promise<T>;
-  resolve: (value: T) => void;
+  store: (measured: unknown) => Promise<unknown>;
+  resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   settled: boolean;
 };
@@ -103,6 +107,9 @@ const readBody = async (req: IncomingMessage, max: number): Promise<{ ok: true; 
   }
 };
 
+/** Why an uploaded document cannot be this job's result, or null when it can. */
+const resultProblem = (value: unknown, job: RemoteTrackJob): string | null => (job.kind === "ballpass" ? ballPassProblem(value, job.clipId) : trackingProblem(value, job));
+
 /** Why an uploaded document cannot be this job's tracking, or null when it can. */
 const trackingProblem = (value: unknown, job: RemoteTrackJob): string | null => {
   if (typeof value !== "object" || value === null) return "not a tracking document";
@@ -116,11 +123,11 @@ const trackingProblem = (value: unknown, job: RemoteTrackJob): string | null => 
   return null;
 };
 
-export const createTrackWorkerHub = <T>() => {
+export const createTrackWorkerHub = () => {
   const workers = new Map<string, Worker>();
   /** The job waiting for a worker to poll (one tracking runs at a time). */
-  let queued: Active<T> | null = null;
-  const active = new Map<string, Active<T>>();
+  let queued: Active | null = null;
+  const active = new Map<string, Active>();
   /** Jobs cancelled here whose worker may still be running them: its next heartbeat learns it. */
   const cancelled = new Map<string, number>();
 
@@ -139,7 +146,7 @@ export const createTrackWorkerHub = <T>() => {
     return { connected: best !== null, name: best?.name ?? null };
   };
 
-  const settle = (entry: Active<T>, outcome: { ok: true; value: T } | { ok: false; error: Error }): void => {
+  const settle = (entry: Active, outcome: { ok: true; value: unknown } | { ok: false; error: Error }): void => {
     if (entry.settled) return;
     entry.settled = true;
     active.delete(entry.job.id);
@@ -148,7 +155,7 @@ export const createTrackWorkerHub = <T>() => {
     else entry.reject(outcome.error);
   };
 
-  const deliver = (worker: Worker, entry: Active<T>): void => {
+  const deliver = (worker: Worker, entry: Active): void => {
     const res = worker.waiting;
     if (res === null) return;
     if (worker.waitTimer !== null) clearTimeout(worker.waitTimer);
@@ -188,16 +195,26 @@ export const createTrackWorkerHub = <T>() => {
   }, WATCH_EVERY_MS);
   watch.unref();
 
-  /** Hands a Track job to the Mac worker; `store` writes the uploaded tracking into the library. */
-  const dispatch = (
+  /** Hands a job to the Mac worker; `store` writes the uploaded tracking (or ball pass) into the library. */
+  const dispatch = <T, D = ClipTracking>(
     job: Omit<RemoteTrackJob, "id">,
     onProgress: (progress: number, stage: string) => void,
-    store: (measured: ClipTracking) => Promise<T>,
+    store: (measured: D) => Promise<T>,
   ): RemoteJob<T> => {
     let killed = false;
-    let entry!: Active<T>;
+    let entry!: Active;
     const result = new Promise<T>((resolve, reject) => {
-      entry = { job: { ...job, id: randomUUID() }, workerId: null, workerName: null, lastContact: Date.now(), onProgress, store, resolve, reject, settled: false };
+      entry = {
+        job: { ...job, id: randomUUID() },
+        workerId: null,
+        workerName: null,
+        lastContact: Date.now(),
+        onProgress,
+        store: (measured) => store(measured as D),
+        resolve: (value) => resolve(value as T),
+        reject,
+        settled: false,
+      };
     });
     queued = entry;
     onProgress(0, "waiting for the Mac");
@@ -328,7 +345,7 @@ export const createTrackWorkerHub = <T>() => {
       settle(entry, { ok: false, error: new Error(`The Mac's tracking could not be read: ${body.message}`) });
       return true;
     }
-    const problem = trackingProblem(body.value, entry.job);
+    const problem = resultProblem(body.value, entry.job);
     if (problem !== null) {
       json(res, 422, { message: `Not this job's tracking: ${problem}.` });
       settle(entry, { ok: false, error: new Error(`The Mac's tracking was refused: ${problem}.`) });
@@ -340,7 +357,7 @@ export const createTrackWorkerHub = <T>() => {
       return true;
     }
     try {
-      const stored = await entry.store(body.value as ClipTracking);
+      const stored = await entry.store(body.value);
       json(res, 200, { ok: true });
       settle(entry, { ok: true, value: stored });
     } catch (error) {
@@ -354,4 +371,4 @@ export const createTrackWorkerHub = <T>() => {
   return { presence, dispatch, route };
 };
 
-export type TrackWorkerHub<T> = ReturnType<typeof createTrackWorkerHub<T>>;
+export type TrackWorkerHub = ReturnType<typeof createTrackWorkerHub>;
