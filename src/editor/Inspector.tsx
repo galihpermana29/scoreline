@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ShotList } from "./ShotList";
+import type { FreeCamera } from "./freeCamera";
 import type { Moments3d } from "../scene3d/runtime";
 import { sceneFor, type MomentStyle, type PlayerStyle, type Scene3d, type SceneLook } from "../../shared/clip-scene3d";
 import {
@@ -94,6 +95,10 @@ type Props = {
   /** The calibration tool's pin mode and pins. */
   calibrationUi: CalibrationUi;
   setCalibrationUi: (ui: CalibrationUi) => void;
+  /** The 3D preview's orbit mode (a custom shot re-opens and re-captures its angle there). */
+  freeCamera: FreeCamera;
+  /** Bumped by the preview's "Use this angle": the Shot list opens the shot it wrote. */
+  shotFocus: { t: number; serial: number } | null;
 };
 
 const FILLABLE = new Set(["ellipse", "rect", "zone", "chain", "spotlight"]);
@@ -752,7 +757,7 @@ const LOOK_HELP: Record<SceneLook, string> = {
   studio: "The earlier dark-navy dashboard world.",
 };
 
-const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, scene, onTracked, onDirected, styleMoment, moments3d, now, seek, aspect }: Props & { index: number }) => {
+const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, scene, onTracked, onDirected, styleMoment, moments3d, now, seek, aspect, freeCamera, shotFocus }: Props & { index: number }) => {
   const effect = doc.time[index]!;
   const [status, setStatus] = useState<TrackStatus | null>(null);
   const [mac, setMac] = useState<MacWorker>({ connected: false, name: null });
@@ -843,6 +848,8 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
         aspect={aspect}
         save={(shots) => styleMoment({ from: effect.from, to: effect.to }, { shots })}
         seek={seek}
+        freeCamera={freeCamera}
+        focus={shotFocus}
       />
       <h3 className="ce-subhead">Tracking</h3>
       {running ? (

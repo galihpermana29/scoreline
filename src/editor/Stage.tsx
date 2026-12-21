@@ -4,10 +4,12 @@ import { pitchGuides, pitchMapping, project, type PitchCalibration, type PitchCa
 import { cameraProject, cameraRay, nudge, PIN_POINTS, solvePins, turnTowards, zoomAt, zoomKeeping, type Pin, type Vec3 } from "../../shared/clip-pitch-camera";
 import { renderScene, type Lens } from "../../shared/clip-scene";
 import type { Timeline } from "../../shared/clip-timeline";
+import { poseFromOrbit } from "../../shared/clip-camera3d";
 import { Moments3d } from "../scene3d/runtime";
 import { ensureSceneFont, Scene3dView } from "../scene3d/view";
 import type { EditorClock } from "./clock";
 import { calibrationCamera, withCamera, type CalibrationUi } from "./calibrate";
+import { dolly, pan, turn, type FreeCamera } from "./freeCamera";
 import { calibrationOf, createItem, setPointsAt, updateItem, type Selection } from "./editState";
 import type { Tool } from "./tools";
 
@@ -55,6 +57,7 @@ type Drag =
   | { type: "cal-pan"; camera: PitchCamera; direction: Vec3; key: string }
   | { type: "cal-pin"; camera: PitchCamera; pin: number; held: Pin[]; key: string }
   | { type: "cal-pinch"; camera: PitchCamera; direction: Vec3; distance: number; key: string }
+  | { type: "orbit"; mode: "turn" | "pan"; last: [number, number] }
   | { type: "draw"; points: Point[] }
   | { type: "pen"; points: Point[] };
 
@@ -88,6 +91,8 @@ type Props = {
   /** The calibration tool's pin mode and pins. */
   calibrationUi: CalibrationUi;
   setCalibrationUi: (ui: CalibrationUi) => void;
+  /** The 3D preview's orbit mode: while on, the 3D is drawn through this hand-moved camera and the stage's gestures move it. */
+  freeCamera: FreeCamera;
 };
 
 const HANDLE_R = 6;
@@ -118,6 +123,7 @@ export const Stage = ({
   clipSize,
   calibrationUi,
   setCalibrationUi,
+  freeCamera,
 }: Props) => {
   const threeRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -172,7 +178,12 @@ export const Stage = ({
       }
       drawLenses(scene.lenses, canvases, lensesRef.current, video.current);
       // The 3D picture, inside a 3D moment (unless the person is editing on its footage).
-      const state = live.current.footageIn3d ? null : live.current.moments3d.stateAt(moment);
+      let state = live.current.footageIn3d ? null : live.current.moments3d.stateAt(moment);
+      // Orbit mode: the same instant through the person's hand-moved camera (no shot-change blur).
+      if (state !== null && moment.three !== undefined) {
+        const free = freeCamera.frame(`${moment.three.from}|${moment.three.to}`, state.pose);
+        if (free !== null) state = { ...state, pose: poseFromOrbit(free, free.fov), effect: null };
+      }
       const holder = threeRef.current;
       if (state !== null && holder !== null) {
         const { width, height } = live.current.clipSize;
@@ -197,7 +208,7 @@ export const Stage = ({
       cancelAnimationFrame(frame);
       three?.dispose();
     };
-  }, [clock]);
+  }, [clock, freeCamera]);
 
   // The 3D picture covers the stage: nothing on it is editable in 2D.
   const threeShown = inThree && !footageIn3d;
@@ -236,7 +247,14 @@ export const Stage = ({
     onPlaced();
   };
 
+  const orbiting = freeCamera.on && threeShown;
   const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (orbiting && event.button === 0) {
+      // Orbit mode: drag turns round what the camera looks at, Shift-drag pans across the grass.
+      drag.current = { type: "orbit", mode: event.shiftKey ? "pan" : "turn", last: [event.clientX, event.clientY] };
+      stageRef.current?.setPointerCapture(event.pointerId);
+      return;
+    }
     if (!editing || event.button !== 0) return;
     clock.pause();
     // The paused frame's own time (the throttled prop may lag a frame behind a pause).
@@ -341,6 +359,18 @@ export const Stage = ({
   };
 
   const onPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (drag.current?.type === "orbit") {
+      const current = drag.current;
+      const view = freeCamera.view;
+      const dx = event.clientX - current.last[0];
+      const dy = event.clientY - current.last[1];
+      current.last = [event.clientX, event.clientY];
+      if (view === null || size.height === 0) return;
+      // A drag across the whole stage's width turns the camera half way round; down the stage's height raises it 90 degrees.
+      if (current.mode === "pan") freeCamera.set(pan(view, dx / size.height, dy / size.height));
+      else freeCamera.set(turn(view, (-dx / size.width) * 180, (dy / size.height) * 90));
+      return;
+    }
     if (!editing) return;
     const now = clock.moment().source;
     const point = toFrame(event);
@@ -444,7 +474,7 @@ export const Stage = ({
     }
     if (pointers.current.size > 0 && current?.type.startsWith("cal-")) return;
     drag.current = null;
-    if (current === null) return;
+    if (current === null || current.type === "orbit") return;
     const now = clock.moment().source;
     if (current.type === "draw" || current.type === "pen") {
       setDraft(null);
@@ -552,6 +582,43 @@ export const Stage = ({
     };
   }, [calibratingRef, clock]);
 
+  // Orbit mode: scroll or pinch zooms (moves the camera along its line of sight); Alt + arrows turn round what it looks at,
+  // Alt + Shift + arrows pan, Alt + - / = zoom - the calibration's keys, so plain arrows still step the playhead.
+  useEffect(() => {
+    const element = stageRef.current;
+    if (!orbiting || element === null) return;
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      const view = freeCamera.view;
+      if (view === null) return;
+      const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1);
+      // A trackpad pinch arrives as a wheel with Ctrl held, in small steps.
+      freeCamera.set(dolly(view, Math.exp(delta * (event.ctrlKey ? 0.01 : 0.0015))));
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (!event.altKey || event.metaKey || event.ctrlKey) return;
+      const target = event.target as HTMLElement | null;
+      if (target !== null && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) return;
+      const view = freeCamera.view;
+      const arrows: Record<string, [number, number]> = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+      const arrow = arrows[event.code];
+      const zoom = event.code === "Equal" || event.code === "NumpadAdd" ? -1 : event.code === "Minus" || event.code === "NumpadSubtract" ? 1 : 0;
+      if (arrow === undefined && zoom === 0) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (view === null) return;
+      // An arrow moves the picture the way a short drag that way would (5 degrees round, 3 up or down; a twentieth of the picture panned).
+      if (arrow !== undefined) freeCamera.set(event.shiftKey ? pan(view, arrow[0] * 0.05, arrow[1] * 0.05) : turn(view, -arrow[0] * 5, arrow[1] * 3));
+      else freeCamera.set(dolly(view, 1.1 ** zoom));
+    };
+    element.addEventListener("wheel", onWheel, { passive: false });
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      element.removeEventListener("wheel", onWheel);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [orbiting, freeCamera]);
+
   // A tool change abandons a half-drawn shape.
   useEffect(() => {
     setMulti(null);
@@ -590,7 +657,7 @@ export const Stage = ({
   return (
     <div
       ref={stageRef}
-      className={`ce-stage${calibrating !== null ? " is-calibrating" : tool.gesture !== "none" && editing ? " is-drawing" : ""}`}
+      className={`ce-stage${orbiting ? " is-orbiting" : calibrating !== null ? " is-calibrating" : tool.gesture !== "none" && editing ? " is-drawing" : ""}`}
       style={{ width: size.width, height: size.height }}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}

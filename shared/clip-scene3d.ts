@@ -147,6 +147,8 @@ export const SHOT_NAMES = [
   "side-on",
   "top-down",
   "reverse",
+  // Ticket scl-7rb.12: an angle a person set by hand in the editor's 3D preview ("Use this angle").
+  "custom",
 ] as const;
 export type ShotName = (typeof SHOT_NAMES)[number];
 
@@ -161,6 +163,25 @@ export const DEFAULT_ORBIT_DEGREES = 90;
  * grass). A person or the ball without `at` is followed.
  */
 export type ShotTarget = Ref | { ball: true } | { drawing: string };
+
+/**
+ * A `custom` shot's camera, exactly as a person left it in the editor's
+ * orbit mode: looking at `target` (pitch metres, on the grass) from
+ * `distance` metres away along the ground, `height` metres up, from `angle`
+ * degrees (0 = from the near touchline, positive turning towards the right
+ * goal), with a vertical field of view of `fov` degrees. The same orbit
+ * shape as a raw camera key; the camera holds it still.
+ */
+export type ShotView = { target: Vec2; distance: number; height: number; angle: number; fov: number };
+
+/** The bounds a `custom` shot's view is validated against (and the editor's orbit mode keeps inside). */
+export const SHOT_VIEW_LIMITS = {
+  target: { x: [-60, 165], y: [-60, 128] },
+  distance: [0.5, 400],
+  height: [0.3, 300],
+  angle: [-360, 360],
+  fov: [5, 110],
+} as const;
 
 /**
  * How the camera gets to a shot: `fly` moves there in orbit space, `whip`
@@ -192,6 +213,8 @@ export type CameraShot = {
   duration?: number;
   /** `orbit` only: degrees round the target (positive towards the right goal from the near side), default 90. */
   degrees?: number;
+  /** `custom` only (and required there): the hand-set camera. */
+  view?: ShotView;
 };
 
 export const SCENE_SLOW_RATES = [0.5, 0.25] as const;
@@ -772,6 +795,23 @@ const shotTarget = (ctx: Ctx, value: unknown, path: string, range: { from: numbe
   else ctx.problems.push({ path, message: SHOT_TARGET_SHAPE });
 };
 
+/** A custom shot's hand-set camera (ShotView). */
+const shotView = (ctx: Ctx, value: unknown, path: string): void => {
+  if (!isObject(value)) return void ctx.problems.push({ path, message: "must be an object {target, distance, height, angle, fov}" });
+  only(ctx, value, path, ["target", "distance", "height", "angle", "fov"], "a shot view");
+  const limits = SHOT_VIEW_LIMITS;
+  const target = value["target"];
+  if (!Array.isArray(target) || target.length !== 2) ctx.problems.push({ path: `${path}.target`, message: "must be a pitch point [x, y] in metres" });
+  else {
+    num(ctx, target[0], `${path}.target[0]`, limits.target.x[0], limits.target.x[1]);
+    num(ctx, target[1], `${path}.target[1]`, limits.target.y[0], limits.target.y[1]);
+  }
+  num(ctx, value["distance"], `${path}.distance`, limits.distance[0], limits.distance[1]);
+  num(ctx, value["height"], `${path}.height`, limits.height[0], limits.height[1]);
+  num(ctx, value["angle"], `${path}.angle`, limits.angle[0], limits.angle[1]);
+  num(ctx, value["fov"], `${path}.fov`, limits.fov[0], limits.fov[1]);
+};
+
 /** How many points each mark kind takes: [min, max]; circle and label take `at` instead. */
 const MARK_POINTS: Record<"arrow" | "line" | "zone", [number, number]> = { arrow: [2, 3], line: [2, 64], zone: [3, 64] };
 
@@ -980,15 +1020,20 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
   list(ctx, value["shots"] ?? [], `${path}.shots`, 30)?.forEach((shot, index) => {
     const itemPath = `${path}.shots[${index}]`;
     if (!isObject(shot)) return void ctx.problems.push({ path: itemPath, message: "must be an object" });
-    only(ctx, shot, itemPath, ["t", "shot", "target", "goal", "transition", "duration", "degrees"], "a shot");
+    only(ctx, shot, itemPath, ["t", "shot", "target", "goal", "transition", "duration", "degrees", "view"], "a shot");
     const t = time(ctx, shot["t"], `${itemPath}.t`, range);
     if (t !== null) {
       if (t <= lastShotT + 0.05) ctx.problems.push({ path: `${itemPath}.t`, message: "shots must be in increasing time order, at least 0.05s apart" });
       lastShotT = t;
     }
     const name = oneOf(ctx, shot["shot"], `${itemPath}.shot`, SHOT_NAMES);
+    if (name === "custom") {
+      if (shot["view"] === undefined) ctx.problems.push({ path: `${itemPath}.view`, message: "is required for a custom shot (the camera a person set by hand)" });
+      else shotView(ctx, shot["view"], `${itemPath}.view`);
+    } else if (shot["view"] !== undefined) ctx.problems.push({ path: `${itemPath}.view`, message: "is only for a custom shot" });
     if (shot["target"] !== undefined) {
-      if (name === "broadcast-hold") ctx.problems.push({ path: `${itemPath}.target`, message: "is not used by a broadcast-hold shot (it shows what the broadcast camera showed)" });
+      if (name === "custom") ctx.problems.push({ path: `${itemPath}.target`, message: "is not used by a custom shot (its view holds where it looks)" });
+      else if (name === "broadcast-hold") ctx.problems.push({ path: `${itemPath}.target`, message: "is not used by a broadcast-hold shot (it shows what the broadcast camera showed)" });
       else shotTarget(ctx, shot["target"], `${itemPath}.target`, range);
     }
     if (shot["goal"] !== undefined) {

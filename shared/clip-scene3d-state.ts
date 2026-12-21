@@ -583,6 +583,12 @@ export const shotCamera = (prepared: Prepared, shot: CameraShot, start?: ShotSta
     const pose = broadcastAt(prepared.input, shot.t) ?? prepared.broadcastIn;
     return pose === null ? { ...shotCamera(prepared, { t: shot.t, shot: "pull-back" }, start), name: "broadcast-hold" } : { name: "broadcast-hold", at: () => pose };
   }
+  if (shot.shot === "custom") {
+    // Exactly the camera the person left in the editor's orbit mode, held still (no stand clearance: they chose it).
+    const view = shot.view;
+    const pose = view === undefined ? null : poseFromOrbit(view, view.fov);
+    return pose === null ? { ...shotCamera(prepared, { t: shot.t, shot: "pull-back" }, start), name: "custom" } : { name: "custom", at: () => pose };
+  }
   const first = shotTargetAt(prepared, shot.target, shot.t) ?? playersCentre(prepared, shot.t);
   // A followed target the tracker loses for a while holds where it was last seen at the shot's start.
   const targetAt = (t: number): Vec2 => (followed(shot.target) ? (shotTargetAt(prepared, shot.target, t) ?? first) : first);

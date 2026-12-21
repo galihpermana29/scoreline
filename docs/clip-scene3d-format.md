@@ -264,6 +264,7 @@ It never drifts on its own.
 { "t": 21.6, "shot": "pull-back", "transition": "fly", "duration": 0.7 }
 { "t": 22.1, "shot": "behind-player", "target": { "track": 14 }, "transition": "cut" }
 { "t": 23.0, "shot": "orbit", "target": { "ball": true }, "degrees": 120, "duration": 2 }
+{ "t": 24.2, "shot": "custom", "view": { "target": [61.4, 30.2], "distance": 11.8, "height": 4.1, "angle": -128.5, "fov": 30 } }
 ```
 
 A moment changes shot at each beat of its play: usually 3 to 5 shots in a 3 to 5 s moment.
@@ -277,6 +278,7 @@ A moment changes shot at each beat of its play: usually 3 to 5 shots in a 3 to 5
 | `transition` | How the camera gets there: `fly` (moves in orbit space, keeping what it looks at in the middle), `whip` (spins there behind a sideways motion blur), `zoom-blur` (punches there behind a radial blur), `cut` (jumps), `dissolve` (cross-fades the two views). Default `whip` to or from `behind-goal` or `reverse` (the far angles), else `fly`. |
 | `duration` | Output seconds of the move (0.2 to 5). Default: a fly 0.8 (0.7 to `pull-back` or `broadcast-hold`), a whip, zoom blur or dissolve 0.6, a cut none. For an `orbit`: the seconds of its whole circle (0.5 to 20, default 3); the move onto it takes the circle's first part (a fly 0.8 or an effect 0.6, at most 40% of the circle). |
 | `degrees` | `orbit` only: how far it circles the target, in degrees (-720 to 720, not 0; positive turns towards the right goal seen from the near touchline). Default 90. |
+| `view` | `custom` only, and required there: the camera a person set by hand (below). |
 
 | Shot | The camera |
 |---|---|
@@ -292,6 +294,9 @@ A moment changes shot at each beat of its play: usually 3 to 5 shots in a 3 to 5
 | `side-on` | Level with the target across the pitch, square to the touchline: 18 m towards the broadcast camera's touchline (at most 7 m past it), 7 m up, its lens fixed at the start to show about 30 m across at the target. It follows the target along the pitch, so a line across the pitch through the target stays upright: offside lines and back-line shape. |
 | `top-down` | Straight above the target, 36 m up, a 40 degree lens, the far touchline at the top of the picture (as on the broadcast); follows it. A tactics-board view. |
 | `reverse` | The mirror of the broadcast angle: from the far touchline, opposite the broadcast camera, at the broadcast camera's distance (24 to 40 m) and height (9 to 20 m), a 30 degree lens; follows the target. Reached with a whip by default. |
+| `custom` | Exactly the camera in its `view`, held still: an angle a person set by hand in the editor's 3D preview ("Use this angle"). No `target`; it follows nothing and is not raised above the stands (the person chose it). Reached with a fly by default, like the other near angles, so the camera moves smoothly between custom and named shots. |
+
+A `custom` shot's `view` is an orbit, the same shape as a raw key: it looks at `target` (pitch metres, on the grass; -60 to 165 along, -60 to 128 across) from `distance` metres away along the ground (0.5 to 400), `height` metres up (0.3 to 300), from `angle` degrees (0 = from the near touchline side, positive turning towards the right goal; -360 to 360), with a vertical field of view of `fov` degrees (5 to 110).
 
 Every camera that stands beyond the pitch is kept above the stands' tiers, so no shot looks out from inside a stand.
 
@@ -299,6 +304,12 @@ Every camera that stands beyond the pitch is kept above the stands' tiers, so no
 
 Each 3D moment's Inspector panel has a Shot list: a person adds a shot at the playhead, picks its framing from live thumbnails of the moment, its target (a player by their scene label or track id, the ball, or a drawn shape), its move and seconds, and reorders (each shot keeps its time and swaps its framing) or deletes shots.
 Every change is written into the moment's latest saved entry at once (created when the moment has none, holding only `from`, `to`, `shots` and `shotsBy`), with `"shotsBy": "person"`, raw `camera` keys dropped, and the entry's `from`/`to` widened when a shot lies outside them; the preview, `/clips/<id>/3d` and the render follow it.
+
+The editor's 3D preview has an Orbit mode for the angle that is hard to name: inside a 3D moment, Orbit hands the 3D camera to the person, starting from what the 3D shows at the playhead.
+Drag turns round what the camera looks at, Shift-drag pans across the grass, scroll (or a trackpad pinch) moves closer or further; Alt + arrows turn, Alt + Shift + arrows pan and Alt + - / = zoom from the keyboard; Reset returns to the 3D's own camera at the playhead.
+"Use this angle" writes that camera as a `custom` shot at the playhead (a shot already within 0.06 s of the playhead becomes the custom angle, keeping its time, move and seconds; the button reads "Update angle" when that shot is already custom), saved like every other Shot list change.
+A custom shot's row in the Shot list offers "Adjust in preview" (the preview goes to the shot's time in Orbit mode, starting from its stored angle) and "Update angle" (stores the preview's current camera into it).
+Orbit mode only changes the preview; leaving it returns to the scene's camera.
 
 When the moment's range no longer matches its directed entry (the moment was moved or widened after the agent ran), the editor says so on the moment and offers asking the agent again; meanwhile the shots apply where they lie, and the camera holds the broadcast view before the first one.
 

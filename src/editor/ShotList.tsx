@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { round3 } from "../../shared/clip-edit";
 import {
   DEFAULT_ORBIT_DEGREES,
@@ -11,7 +11,9 @@ import {
   type ShotName,
   type ShotTarget,
   type ShotTransition,
+  type ShotView,
 } from "../../shared/clip-scene3d";
+import type { FreeCamera } from "./freeCamera";
 import type { Moments3d } from "../scene3d/runtime";
 import { Scene3dView } from "../scene3d/view";
 
@@ -22,7 +24,9 @@ import { Scene3dView } from "../scene3d/view";
  * shape), how the camera gets there and how long it takes; reorder and
  * delete. Every change is written into the moment's scene entry (marked as
  * the person's, so the director agent keeps it) and the preview follows at
- * once.
+ * once. A `custom` shot (ticket scl-7rb.12) is an angle the person set by
+ * hand in the 3D preview's orbit mode ("Use this angle"); its row re-opens
+ * that angle in the preview and re-captures it ("Update angle").
  */
 
 export const SHOT_LABELS: Record<ShotName, string> = {
@@ -38,6 +42,7 @@ export const SHOT_LABELS: Record<ShotName, string> = {
   "side-on": "Side-on",
   "top-down": "Top-down",
   reverse: "Reverse",
+  custom: "Custom angle",
 };
 
 const SHOT_HELP: Record<ShotName, string> = {
@@ -53,7 +58,11 @@ const SHOT_HELP: Record<ShotName, string> = {
   "side-on": "Level with the target, square to the touchline: offside lines and back-line shape.",
   "top-down": "Straight above the target: a tactics-board view.",
   reverse: "The mirror of the broadcast angle, from the far touchline.",
+  custom: "An angle you set by hand in the 3D preview: the camera holds exactly that view.",
 };
+
+/** The shots a person picks from the grid: a custom angle is made in the 3D preview instead ("Use this angle"). */
+const PICKABLE = SHOT_NAMES.filter((name) => name !== "custom");
 
 const TRANSITION_LABELS: Record<ShotTransition, string> = { fly: "Fly", whip: "Whip", "zoom-blur": "Zoom blur", cut: "Cut", dissolve: "Dissolve" };
 
@@ -79,13 +88,31 @@ const targetOf = (key: string): ShotTarget | undefined => {
 };
 
 /** Shots in time order, each at least this far after the one before (the scene format's rule). */
-const MIN_GAP = 0.06;
+export const MIN_GAP = 0.06;
+
+/**
+ * The shot list with a hand-set angle at scene time `t` ("Use this angle"):
+ * a shot already at that time (within MIN_GAP) becomes the custom angle,
+ * keeping its time, move and seconds; otherwise a new custom shot is added.
+ * Answers the sorted list and the new shot's time.
+ */
+export const withCustomAngle = (shots: CameraShot[], t: number, view: ShotView): { shots: CameraShot[]; t: number } => {
+  const sorted = [...shots].sort((a, b) => a.t - b.t);
+  const near = sorted.findIndex((shot) => Math.abs(shot.t - t) < MIN_GAP);
+  if (near >= 0) {
+    const old = sorted[near]!;
+    const next = withField({ t: old.t, shot: "custom", view, ...(old.transition !== undefined ? { transition: old.transition } : {}), ...(old.duration !== undefined ? { duration: old.duration } : {}) }, {});
+    return { shots: sorted.map((shot, index) => (index === near ? next : shot)), t: old.t };
+  }
+  return { shots: [...sorted, { t, shot: "custom" as const, view }].sort((a, b) => a.t - b.t), t };
+};
 
 /** A shot with one field set or cleared, keeping only the fields its kind uses. */
 const withField = (shot: CameraShot, field: Partial<CameraShot>): CameraShot => {
   const next: CameraShot = { ...shot, ...field };
   for (const key of Object.keys(next) as (keyof CameraShot)[]) if (next[key] === undefined) delete next[key];
-  if (next.shot === "broadcast-hold") delete next.target;
+  if (next.shot === "broadcast-hold" || next.shot === "custom") delete next.target;
+  if (next.shot !== "custom") delete next.view;
   if (next.shot !== "behind-goal") delete next.goal;
   if (next.shot !== "orbit") delete next.degrees;
   if (next.duration !== undefined) next.duration = Math.min(next.shot === "orbit" ? 20 : 5, Math.max(next.shot === "orbit" ? 0.5 : 0.2, next.duration));
@@ -99,7 +126,7 @@ let thumbView: Scene3dView | null = null;
 /** Live thumbnails of every shot framing one target at one time, drawn with the preview's own 3D view code. */
 const useThumbs = (moments3d: Moments3d, from: number, to: number, base: CameraShot | null, aspect: number): Partial<Record<ShotName, string>> => {
   const [thumbs, setThumbs] = useState<Partial<Record<ShotName, string>>>({});
-  const key = base === null ? "" : JSON.stringify([from, to, base.t, base.target ?? null, base.goal ?? null, base.degrees ?? null]);
+  const key = base === null ? "" : JSON.stringify([from, to, base.t, base.target ?? null, base.goal ?? null, base.degrees ?? null, base.view ?? null]);
   useEffect(() => {
     if (base === null) return;
     let cancelled = false;
@@ -109,7 +136,7 @@ const useThumbs = (moments3d: Moments3d, from: number, to: number, base: CameraS
       const next: Partial<Record<ShotName, string>> = {};
       thumbView ??= new Scene3dView(width, height);
       thumbView.resize(width, height);
-      for (const name of SHOT_NAMES) {
+      for (const name of base.shot === "custom" ? [...PICKABLE, "custom" as const] : PICKABLE) {
         if (cancelled) return;
         const state = moments3d.shotStill(from, to, withField(base, { shot: name }));
         if (state === null) continue;
@@ -136,6 +163,8 @@ export const ShotList = ({
   aspect,
   save,
   seek,
+  freeCamera,
+  focus,
 }: {
   from: number;
   to: number;
@@ -147,6 +176,10 @@ export const ShotList = ({
   /** Writes the shot list into the moment's entry; resolves to an error message, or null when saved. */
   save: (shots: CameraShot[]) => Promise<string | null>;
   seek: (source: number) => void;
+  /** The 3D preview's orbit mode: a custom shot re-opens its angle there and re-captures it. */
+  freeCamera: FreeCamera;
+  /** Bumped by "Use this angle" in the preview: opens the shot it wrote (at scene time `t`). */
+  focus: { t: number; serial: number } | null;
 }) => {
   const saved = useMemo(() => [...(entry?.shots ?? [])].sort((a, b) => a.t - b.t), [entry?.shots]);
   const [shots, setShots] = useState<CameraShot[]>(saved);
@@ -161,6 +194,17 @@ export const ShotList = ({
       lastWritten.current = savedKey;
     }
   }, [savedKey, saved]);
+  const orbitVersion = useSyncExternalStore(freeCamera.subscribe, freeCamera.snapshot);
+  const orbitOn = orbitVersion >= 0 && freeCamera.on;
+  // "Use this angle" in the preview wrote a shot: open it once the saved list shows it.
+  const opened = useRef<number | null>(null);
+  useEffect(() => {
+    if (focus === null || opened.current === focus.serial) return;
+    const index = shots.findIndex((shot) => Math.abs(shot.t - focus.t) < 1e-6);
+    if (index < 0) return;
+    opened.current = focus.serial;
+    setOpen(index);
+  }, [focus, shots]);
   const targets = useMemo(() => moments3d.shotTargets(from, to), [moments3d, from, to, entry]);
   const selected = open !== null ? (shots[open] ?? null) : null;
   const thumbs = useThumbs(moments3d, from, to, selected, aspect);
@@ -218,7 +262,7 @@ export const ShotList = ({
       <h3 className="ce-subhead">Shots</h3>
       <p className="ce-help">
         {shots.length === 0
-          ? "The 3D camera holds one analysis view. Add shots to change the angle at each beat: move the playhead to a beat and add a shot there."
+          ? "The 3D camera holds one analysis view. Add shots to change the angle at each beat: move the playhead to a beat and add a shot there, or turn on Orbit in the 3D preview, set the angle by hand and press Use this angle."
           : "Each shot changes the camera at its time. Click a shot to go there and change it."}
         {entry?.shotsBy === "person" ? " The agent keeps your shots unless a note inside the moment asks it to redo the camera." : ""}
       </p>
@@ -239,7 +283,7 @@ export const ShotList = ({
                   <span className="ce-shot-time">{shot.t.toFixed(2)} s</span>
                   <span>
                     {SHOT_LABELS[shot.shot]}
-                    {shot.shot === "broadcast-hold" ? "" : ` · ${targetName(shot.target)}`}
+                    {shot.shot === "broadcast-hold" || shot.shot === "custom" ? "" : ` · ${targetName(shot.target)}`}
                   </span>
                 </button>
                 <button type="button" className="ce-mini" aria-label={`Move shot ${index + 1} earlier`} disabled={index === 0} onClick={() => swap(index, index - 1)}>
@@ -261,7 +305,7 @@ export const ShotList = ({
               {open === index ? (
                 <div className="ce-shot-detail">
                   <div className="ce-shot-grid" role="radiogroup" aria-label="Shot">
-                    {SHOT_NAMES.map((name) => (
+                    {(shot.shot === "custom" ? [...PICKABLE, "custom" as const] : PICKABLE).map((name) => (
                       <button
                         key={name}
                         type="button"
@@ -277,6 +321,32 @@ export const ShotList = ({
                     ))}
                   </div>
                   <p className="ce-help">{SHOT_HELP[shot.shot]}</p>
+                  {shot.shot === "custom" ? (
+                    <div className="ce-shot-angle">
+                      <button
+                        type="button"
+                        className="ce-wide"
+                        onClick={() => {
+                          seek(shot.t);
+                          freeCamera.start(shot.view ?? null);
+                        }}
+                      >
+                        {orbitOn ? "Back to this angle" : "Adjust in preview"}
+                      </button>
+                      <button
+                        type="button"
+                        className="ce-wide"
+                        disabled={!orbitOn}
+                        title={orbitOn ? "Store the preview's camera as this shot's angle" : "Turn on Orbit in the 3D preview (or Adjust in preview) first"}
+                        onClick={() => {
+                          const view = freeCamera.captured();
+                          if (view !== null) change(index, { view });
+                        }}
+                      >
+                        Update angle
+                      </button>
+                    </div>
+                  ) : null}
                   <label className="ce-field">
                     <span className="ce-field-label">At</span>
                     <span className="ce-field-control">
@@ -302,7 +372,7 @@ export const ShotList = ({
                       <span className="ce-help">s</span>
                     </span>
                   </label>
-                  {shot.shot === "broadcast-hold" ? null : (
+                  {shot.shot === "broadcast-hold" || shot.shot === "custom" ? null : (
                     <label className="ce-field">
                       <span className="ce-field-label">Target</span>
                       <span className="ce-field-control">

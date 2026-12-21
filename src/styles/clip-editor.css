@@ -1131,6 +1131,70 @@ kbd {
   stroke-width: 1;
 }
 
+/* Orbit mode: the whole stage turns the 3D camera. */
+.ce-stage.is-orbiting {
+  cursor: grab;
+}
+
+.ce-stage.is-orbiting:active {
+  cursor: grabbing;
+}
+
+/* The 3D preview's camera bar (Orbit, Reset, Use this angle), top-left over the stage. */
+.ce-orbit-bar {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+  font: var(--style-footnote-em);
+}
+
+.ce-orbit-bar button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 7px;
+  color: inherit;
+}
+
+.ce-orbit-bar button:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.ce-orbit-bar button.is-on {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.ce-orbit-bar button.is-primary {
+  background: #fff;
+  color: #000;
+}
+
+.ce-orbit-bar button.is-primary:hover {
+  background: rgba(255, 255, 255, 0.86);
+}
+
+.ce-orbit-hint {
+  padding: 0 8px 0 4px;
+  color: rgba(255, 255, 255, 0.7);
+  font: var(--style-footnote);
+  white-space: nowrap;
+}
+
+.ce-shot-angle {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
 /* Calibrating: the whole stage moves the pitch. */
 .ce-stage.is-calibrating {
   cursor: grab;

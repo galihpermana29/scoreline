@@ -469,7 +469,12 @@ const keptStyle = (entry: MomentScene): string => {
     entry.shotsBy === "person" && (entry.shots?.length ?? 0) > 0
       ? ` The person directed the camera themselves in the editor's Shot list (\`"shotsBy": "person"\`): carry \`"shots"\` exactly as below and \`"shotsBy": "person"\` unchanged, and say in your summary that you kept their shots. Only when a note inside the moment asks you to redo the camera (for example "redo the camera", "change the shots", "new angles") write your own \`"shots"\` instead, leave out \`"shotsBy"\`, and say so.`
       : "";
-  return style + shots;
+  const customs = (entry.shots ?? []).filter((shot) => shot.shot === "custom");
+  const custom =
+    customs.length === 0
+      ? ""
+      : ` Their \`"custom"\` shot${customs.length === 1 ? "" : "s"} at ${customs.map((shot) => `${shot.t} s`).join(", ")} ${customs.length === 1 ? "is an angle" : "are angles"} they set by hand in the 3D preview: keep ${customs.length === 1 ? "it" : "each"} with its \`"view"\` exactly as below even if you redo the other shots, unless a note asks you to change that angle.`;
+  return style + shots + custom;
 };
 
 export const writeBrief = (args: {

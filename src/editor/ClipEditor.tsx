@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { cameraAt, MOMENT3D_SECONDS, round3, round4, SLOW_RATES, type CameraKeyframe, type ClipEdit, type Freeze, type Style, type TimeEffect } from "../../shared/clip-edit";
-import { emptyScene3d, withMomentStyle, type MomentStyle, type Scene3d } from "../../shared/clip-scene3d";
+import { emptyScene3d, sceneFor, withMomentStyle, type MomentStyle, type Scene3d } from "../../shared/clip-scene3d";
 import { buildTimeline, playheadSource } from "../../shared/clip-timeline";
 import { saveClipEdit } from "../api/clipEdit";
 import { fetchGrass, fetchScene3d, fetchTrackingSlice, saveScene3d } from "../api/scene3d";
@@ -12,7 +12,9 @@ import { EditorClock } from "./clock";
 import { NO_CALIBRATION_UI, type CalibrationUi } from "./calibrate";
 import { addKeyframeAt, duplicateItem, removeTimeEffect, updateItem, useEditState, withoutCalibration } from "./editState";
 import { Inspector, Swatches } from "./Inspector";
+import { FreeCamera } from "./freeCamera";
 import { RenderControl } from "./RenderControl";
+import { MIN_GAP, withCustomAngle } from "./ShotList";
 import { Stage } from "./Stage";
 import { formatTime, Timeline } from "./Timeline";
 import { TOOLS, ToolGlyph, toolById, type ToolId } from "./tools";
@@ -128,6 +130,11 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
   const [newStyle, setNewStyle] = useState<Pick<Style, "color" | "dash">>({ color: "#ffd60a", dash: false });
   const [focusText, setFocusText] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
+  // The 3D preview's orbit mode (ticket scl-7rb.12): a hand-moved camera, and the shot "Use this angle" last wrote.
+  const [freeCamera] = useState(() => new FreeCamera());
+  const orbitVersion = useSyncExternalStore(freeCamera.subscribe, freeCamera.snapshot);
+  const orbitOn = orbitVersion >= 0 && freeCamera.on;
+  const [shotFocus, setShotFocus] = useState<{ t: number; serial: number } | null>(null);
   // The calibration tool's pin mode and pins: they belong to one calibration, so selecting another (or anything else) clears them.
   const [calibrationUi, setCalibrationUi] = useState<CalibrationUi>(NO_CALIBRATION_UI);
   const calibrationRef = selection?.kind === "pitch" ? selection.ref : null;
@@ -260,6 +267,28 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
     const timer = window.setTimeout(() => setNotice(null), 3200);
     return () => window.clearTimeout(timer);
   }, [notice]);
+
+  // ---------- the 3D preview's camera ----------
+  /** The 3D moment under the playhead (its index in the clip edit's time effects), or -1. */
+  const moment3dIndex = doc.time.findIndex((effect) => effect.kind === "3d" && now.source >= effect.from - 1e-6 && now.source <= effect.to + 1e-6);
+  const found3d = moment3dIndex >= 0 ? doc.time[moment3dIndex] : undefined;
+  const moment3d = found3d?.kind === "3d" ? found3d : undefined;
+  const angleT = moment3d === undefined ? null : round3(Math.min(moment3d.to, Math.max(moment3d.from, now.source)));
+  const shotHere =
+    moment3d === undefined || angleT === null ? undefined : (sceneFor(scene3d, moment3d)?.shots ?? []).find((shot) => Math.abs(shot.t - angleT) < MIN_GAP);
+  /** "Use this angle": the orbit camera becomes a custom shot at the playhead (replacing a shot already there), saved like the Shot list's. */
+  const useAngle = () => {
+    const view = freeCamera.captured();
+    const effect = moment3d;
+    if (view === null || effect === undefined) return;
+    const t = round3(Math.min(effect.to, Math.max(effect.from, clock.moment().source)));
+    const placed = withCustomAngle(sceneFor(scene3d, effect)?.shots ?? [], t, view);
+    select({ kind: "time", index: moment3dIndex });
+    setShotFocus((current) => ({ t: placed.t, serial: (current?.serial ?? 0) + 1 }));
+    void styleMoment({ from: effect.from, to: effect.to }, { shots: placed.shots }).then((message) => {
+      if (message !== null) flash(message);
+    });
+  };
 
   const addCamera = () => {
     const current = cameraAt(doc, at);
@@ -518,8 +547,44 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
             clipSize={clipSize}
             calibrationUi={calibrationUi}
             setCalibrationUi={setCalibrationUi}
+            freeCamera={freeCamera}
           />
           {stageFlag !== null ? <span className="ce-stage-flag">{stageFlag}</span> : null}
+          {now.inThree && !footageIn3d && moment3d !== undefined ? (
+            <div className="ce-orbit-bar" role="toolbar" aria-label="3D camera">
+              <button
+                type="button"
+                className={orbitOn ? "is-on" : undefined}
+                aria-pressed={orbitOn}
+                onClick={() => (orbitOn ? freeCamera.stop() : freeCamera.start())}
+                title="Set the 3D camera by hand: drag to turn round, Shift-drag to pan, scroll or pinch to zoom (Alt + arrows, Alt + Shift + arrows, Alt + - / =)"
+              >
+                <Icon name="orbit" size={14} /> Orbit
+              </button>
+              {orbitOn ? (
+                <>
+                  <button type="button" onClick={() => freeCamera.reset()} title="Back to the 3D's own camera at the playhead">
+                    Reset
+                  </button>
+                  <button
+                    type="button"
+                    className="is-primary"
+                    onClick={useAngle}
+                    title={
+                      shotHere === undefined
+                        ? "Add a shot at the playhead that holds exactly this view"
+                        : shotHere.shot === "custom"
+                          ? "Store this view as the custom angle at the playhead"
+                          : "Turn the shot at the playhead into exactly this view"
+                    }
+                  >
+                    {shotHere?.shot === "custom" ? "Update angle" : "Use this angle"}
+                  </button>
+                  <span className="ce-orbit-hint">Drag to turn · Shift-drag to pan · scroll to zoom</span>
+                </>
+              ) : null}
+            </div>
+          ) : null}
           {notice !== null ? (
             <span className="ce-notice" role="status">
               {notice}
@@ -581,6 +646,8 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
           aspect={clipSize.width / clipSize.height}
           calibrationUi={calibrationUi}
           setCalibrationUi={setCalibrationUi}
+          freeCamera={freeCamera}
+          shotFocus={shotFocus}
         />
       </aside>
 

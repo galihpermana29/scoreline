@@ -46,7 +46,8 @@ export type IconName =
   | "bell"
   | "person"
   | "check"
-  | "refresh";
+  | "refresh"
+  | "orbit";
 
 const STROKE = {
   fill: "none",
@@ -230,6 +231,13 @@ const PATHS: Record<IconName, React.ReactNode> = {
     <>
       <path {...STROKE} d="M17.1 12.5a7.5 7.5 0 1 1-1.8-7.8l3.9 3.6" />
       <path {...STROKE} d="M19.2 3.2v5.1h-5" />
+    </>
+  ),
+  orbit: (
+    <>
+      <ellipse {...STROKE} cx="10" cy="10" rx="8" ry="3.6" />
+      <circle {...STROKE} cx="10" cy="10" r="2.6" />
+      <path {...STROKE} d="m15.4 5.6 2.4.9-1 2.3" />
     </>
   ),
 };
