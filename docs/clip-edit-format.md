@@ -252,8 +252,24 @@ Every drawing has these fields:
 | `plane` | `"screen"` or `"pitch"` | `"screen"`: drawn flat on the picture. `"pitch"`: lies flat on the grass in perspective (needs the document's `pitch`; see "The pitch"). `tag`, `text` and `magnifier` always face the viewer and must stay `"screen"`. |
 | `keyframes` | list | Where the drawing's points are over time. At least one; see "Keyframes". |
 | `text` | string, optional | The words of a `tag` or `text` (required there), an optional short label on every other kind. Up to 500 characters. |
+| `note` | string, optional | What the person means by this shape, up to 1000 characters: the director agent reads it as an instruction about this shape ("this is the winger's run, show his speed"). Every kind except `magnifier`. See "Notes on a shape". |
+| `noteOnScreen` | boolean, optional | `true` shows `note` on screen as a label beside the shape. Left out or `false`: the note is for the agent only. Not on `magnifier`. |
 
 Some kinds take extra fields, listed with the kind.
+
+### Notes on a shape
+
+A drawing's `note` says what the shape means, right where it is drawn (ticket scl-7rb.13).
+"Ask the agent" lists every drawing inside the 3D moment with its note (`drawings.json` and `brief.md`), and the agent treats each note as an instruction about that shape and answers it in its summary.
+The notes of the clip edit (`notes`) stay as they are.
+
+With `noteOnScreen: true` the note also shows on screen: a dark chip with the shape's colour down its left edge, joined to the shape by a short leader, in the text font at 16 pixels of a 720-high output.
+Its words wrap at 260 pixels a line and four lines at most (an ellipsis ends the last line when they go on); the line breaks typed in the note are kept.
+On the footage it shows on every frame the shape shows, with the shape's own fade and opacity, beside the shape's end (an arrow's tip, a line's or chain's last point), under an area (rectangle, ellipse, zone, spotlight ring), under a tag's pointer, or under a text box.
+It tries below right, below left, above right, above left, then each side (then the same six a longer leader away), and takes the first place inside the frame that keeps clear of the shape's end points, every label and the notes already placed; with no place clear the one covering the least label is pulled inside the frame, still off the end points where any place allows.
+When the point it attaches to is off the picture (the camera zoomed or turned away), the note is not drawn.
+Inside a 3D moment the same chip stands beside the shape on the grass, at the shape's label point (an arrow's tip, a line's end, an area's or a circle's middle, a tag's point), wherever the shape is carried into the 3D (see `docs/clip-scene3d-format.md`); a scene mark that replaces the drawing keeps its note.
+An empty note or a note with `noteOnScreen` left out draws nothing extra.
 
 ### Keyframes
 

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ShotList } from "./ShotList";
 import type { FreeCamera } from "./freeCamera";
 import type { Moments3d } from "../scene3d/runtime";
+import { MAX_NOTE } from "../../shared/clip-note";
 import { sceneFor, type MomentStyle, type PlayerStyle, type Scene3d, type SceneLook } from "../../shared/clip-scene3d";
 import {
   fetchDirectStatus,
@@ -361,6 +362,36 @@ const ItemPanel = ({ doc, item, now, duration, focusText, change, select, seal, 
       <Field label="Fade">
         <Slider value={item.style.fade} min={0} max={2} step={0.1} onChange={(value) => setStyle("fade", value)} onDone={seal} format={(value) => `${value.toFixed(1)}s`} />
       </Field>
+
+      {item.kind !== "magnifier" ? (
+        <>
+          <Field label="Note" hint={'What this shape means. "Ask the agent" reads it as an instruction about this shape.'}>
+            <textarea
+              rows={3}
+              value={item.note ?? ""}
+              placeholder="Optional, e.g. the winger's run: show his speed"
+              maxLength={MAX_NOTE}
+              onChange={(event) => set("note", (current) => ({ ...current, note: event.target.value === "" ? undefined : event.target.value }))}
+              onBlur={seal}
+            />
+          </Field>
+          <Field label="On screen" hint={item.noteOnScreen === true ? "The note shows as a label beside the shape, on the footage and in the 3D." : "The note stays for the agent only."}>
+            <Toggle
+              label="Show note on screen"
+              on={item.noteOnScreen === true}
+              disabled={(item.note ?? "").trim() === "" && item.noteOnScreen !== true}
+              onChange={(on) =>
+                change(
+                  updateItem(doc, item.id, (current) => {
+                    const { noteOnScreen: _drop, ...rest } = current;
+                    return on ? { ...rest, noteOnScreen: true } : rest;
+                  }),
+                )
+              }
+            />
+          </Field>
+        </>
+      ) : null}
 
       {PITCH_KINDS.has(item.kind) ? (
         <Field

@@ -387,7 +387,7 @@ export const describeDrawings = (edit: ClipEdit, scene: Scene3d, range: DirectRa
   };
   return {
     about:
-      "The person's drawings inside this 3D moment, carried onto the pitch exactly as the 3D draws them (pitch metres on 105 x 68, x from the left goal line, y from the far touchline; times in source seconds). shape: arrow (points tail, [bend,] tip), line, area (outline), circle (centre + radius m), label (where it points). Drawings with no pitch place are listed under skipped with the reason.",
+      "The person's drawings inside this 3D moment, carried onto the pitch exactly as the 3D draws them (pitch metres on 105 x 68, x from the left goal line, y from the far touchline; times in source seconds). shape: arrow (points tail, [bend,] tip), line, area (outline), circle (centre + radius m), label (where it points). Drawings with no pitch place are listed under skipped with the reason. note: the person's own note on that shape, an instruction to you about it (who, what, what to prove); noteOnScreen: true when it also shows on screen beside the shape.",
     drawings: drawings.map((drawing) => {
       const single = drawing.to - drawing.from <= 0.0015;
       const appear = clamp(drawing.from, range.from, range.to);
@@ -422,6 +422,10 @@ export const describeDrawings = (edit: ClipEdit, scene: Scene3d, range: DirectRa
 const nearWords = (near: NearTrack[]): string =>
   near.length === 0 ? "nobody tracked near" : near.map((person) => `track ${person.track} (${person.role}) ${person.metres} m away`).join(", ");
 
+/** A drawing's note in the brief: the person's instruction about that shape, quoted. */
+const noteWords = (note: string | null, onScreen: boolean): string =>
+  note === null ? "" : ` The person's note on this shape${onScreen ? " (shown on screen beside it)" : " (for you only, not shown)"}: "${note.replace(/\s*\n\s*/g, " ")}"`;
+
 const drawingLines = (brief: DrawingsBrief): string[] => {
   if (brief.drawings.length === 0 && brief.skipped.length === 0) return [];
   const lines = [
@@ -429,6 +433,12 @@ const drawingLines = (brief: DrawingsBrief): string[] => {
     "",
     "They show what the person meant to point at; the 3D already draws each one on the grass at these places (see `drawings.json` for every point).",
     "Use them with the notes: tie an arrow to the run or pass it marks, label it, and add the callouts and measurements that prove it; or leave one out (hideDrawings) and say why in your summary when the footage disagrees.",
+    ...(brief.drawings.some((drawing) => drawing.note !== null) || brief.skipped.some((drawing) => drawing.note !== null)
+      ? [
+          "A drawing's **note** is the person's instruction about that shape (who, what, what to prove): do what it asks in the entry, and answer each one in your summary (done, or why not).",
+          "A note shown on screen already appears beside its shape, on the footage and in the 3D; do not repeat its words in your own labels.",
+        ]
+      : []),
     "",
   ];
   for (const drawing of brief.drawings) {
@@ -443,12 +453,12 @@ const drawingLines = (brief: DrawingsBrief): string[] => {
             ? `a label at (${key.points[0]!.join(", ")}) m, nearest ${nearWords(drawing.start?.nearest ?? [])}`
             : `from (${drawing.start?.at.join(", ")}) m at ${drawing.start?.t} s, nearest ${nearWords(drawing.start?.nearest ?? [])}, to (${drawing.end?.at.join(", ")}) m, nearest ${nearWords(drawing.end?.nearestWhenItAppears ?? [])} at ${drawing.start?.t} s and ${nearWords(drawing.end?.nearest ?? [])} at ${drawing.end?.t} s`;
     lines.push(
-      `- \`${drawing.id}\`: ${drawing.kind}${drawing.kind !== drawing.shape ? ` (drawn as ${drawing.shape === "area" ? "an area" : `a ${drawing.shape}`})` : ""}${words}, ${drawing.colour}${drawing.dashed ? " dashed" : ""}, ${drawing.plane === "pitch" ? "drawn on the pitch" : "drawn on the screen"}, shows ${drawing.shows}${drawing.keys.length > 1 ? `, moving over ${drawing.keys.length} keyframes` : ""}: ${where}.`,
+      `- \`${drawing.id}\`: ${drawing.kind}${drawing.kind !== drawing.shape ? ` (drawn as ${drawing.shape === "area" ? "an area" : `a ${drawing.shape}`})` : ""}${words}, ${drawing.colour}${drawing.dashed ? " dashed" : ""}, ${drawing.plane === "pitch" ? "drawn on the pitch" : "drawn on the screen"}, shows ${drawing.shows}${drawing.keys.length > 1 ? `, moving over ${drawing.keys.length} keyframes` : ""}: ${where}.${noteWords(drawing.note, drawing.noteOnScreen)}`,
     );
   }
   if (brief.skipped.length > 0) {
     lines.push("", "Drawings inside this moment that the 3D cannot carry:", "");
-    for (const skipped of brief.skipped) lines.push(`- \`${skipped.id}\`: ${skipped.kind} from ${skipped.from} to ${skipped.to} s - ${skipped.reason}.`);
+    for (const skipped of brief.skipped) lines.push(`- \`${skipped.id}\`: ${skipped.kind} from ${skipped.from} to ${skipped.to} s - ${skipped.reason}.${noteWords(skipped.note, skipped.noteOnScreen)}`);
   }
   lines.push("");
   return lines;

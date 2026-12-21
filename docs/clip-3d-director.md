@@ -12,7 +12,7 @@ Everything you need is in that folder or behind the server's API.
 
 ## Your inputs
 
-- `brief.md`: the clip (teams, competition, channel), the moment's source seconds, **the person's notes inside the moment (your brief)**, notes nearby, **the drawings they made inside the moment** (each with its pitch place and the tracks nearest its ends), any existing scene entry, and the exact curl commands of the API.
+- `brief.md`: the clip (teams, competition, channel), the moment's source seconds, **the person's notes inside the moment (your brief)**, notes nearby, **the drawings they made inside the moment** (each with its pitch place, the tracks nearest its ends, and the person's own note on that shape when they wrote one), any existing scene entry, and the exact curl commands of the API.
 - `drawings.json`: those drawings on the pitch, every point in metres and every keyframe, exactly as the 3D draws them.
 - `tracking-summary.json`: every tracked person and the ball every 0.2 s inside the moment (plus a second each side): track id, colour-cluster team, pitch position in metres, speed, picture position; and who is nearest the ball.
 - `clip-scene3d-format.md`: the format you write, field by field. Read it before writing anything.
@@ -39,12 +39,16 @@ Everything you need is in that folder or behind the server's API.
    When the footage disagrees with a drawing, leave it out with `hideDrawings` and say why in your summary; never silently drop one.
    A drawing of a single moment shows only while the 3D play holds that moment (a `pacing` freeze, or the person's own freeze inside the moment, which the brief lists as a 3D freeze): put a freeze there when it matters. A drawing attached to the person's freeze at the moment's start shows through the fade in and fly in and leaves as the play starts; the brief's `shows` line says which rule applies to each drawing.
    Where the person's own freeze sits inside the moment, do not add a `pacing` freeze at the same instant: theirs wins.
+   A drawing may carry the person's **note on that shape** (`note` in `drawings.json`, quoted in `brief.md`): treat it as an instruction about that shape - who it is about, what it shows, what to prove ("this is the winger's run, show his speed" asks for a callout on the runner and a `speed` measurement on his track while the arrow shows).
+   Do what each shape note asks with the tools of the format, the same as a note inside the moment.
+   A note marked "shown on screen" already appears as a label beside the shape, on the footage and in the 3D: do not repeat its words in a callout or mark label of your own.
 7. Write the entry to `entry.json` with the Write tool (change it later with Edit) and save it with the PUT command from `brief.md`.
    A 422 answer names every problem by path; fix them all and save again.
 8. Check your work: fetch at least three rendered stills (`edit=1`) at the key times (the main event, a freeze, the end) and Read them.
    Look at them as a viewer would: are the callouts on the right players, readable, not covering each other; are the person's drawings and your marks on the right places and in shot; does the camera show the action; when the info card is on, is the headline metric right?
    Adjust and save again until the stills read as a real analysis of the play.
 9. Finish with a short summary in plain words (four to eight sentences): the story you told, how you used each of the person's drawings (or why one was left out), the corrections you made, what you could not determine (unreadable numbers, a lost ball), and any doubt the person should check.
+   Answer every shape note by its drawing: what you did for it, or why you could not (the footage disagrees, the player is not tracked).
    That summary is shown to them in the editor as plain text: write it without Markdown (no `**`, headings or bullets), in short paragraphs.
 
 ## The house style

@@ -69,10 +69,14 @@ export type GroundDrawing = {
   fade: number;
   /** The drawing's words: a tag's or a text's text, or the optional label of any other kind. */
   text: string | null;
+  /** The person's note on this shape (ticket scl-7rb.13): an instruction to the director agent about it. */
+  note: string | null;
+  /** Whether the note also shows on screen, as a chip beside the shape on the grass. */
+  noteOnScreen: boolean;
 };
 
-/** A drawing inside the moment that could not be carried into the 3D, and why. */
-export type SkippedDrawing = { id: string; kind: ItemKind; from: number; to: number; reason: string };
+/** A drawing inside the moment that could not be carried into the 3D, and why (with its note, which still speaks to the agent). */
+export type SkippedDrawing = { id: string; kind: ItemKind; from: number; to: number; reason: string; note: string | null; noteOnScreen: boolean };
 
 /** How far off the pitch (metres) a converted point may lie before the drawing is judged to be off the grass (the stands, the sky). */
 const OFF_PITCH = 15;
@@ -218,7 +222,8 @@ export const groundDrawings = (
   for (const item of edit.items) {
     if (!overlaps(item, range)) continue;
     const shape = shapeOf(item);
-    const skip = (reason: string) => skipped.push({ id: item.id, kind: item.kind, from: item.from, to: item.to, reason });
+    const note = (item.note ?? "").trim();
+    const skip = (reason: string) => skipped.push({ id: item.id, kind: item.kind, from: item.from, to: item.to, reason, note: note === "" ? null : note, noteOnScreen: note !== "" && item.noteOnScreen === true });
     if (shape === null) {
       skip("a magnifier enlarges the footage, which the 3D replaces");
       continue;
@@ -266,6 +271,8 @@ export const groundDrawings = (
       opacity: item.style.opacity,
       fade: item.style.fade,
       text: label === "" ? null : label,
+      note: note === "" ? null : note,
+      noteOnScreen: note !== "" && item.noteOnScreen === true,
     });
   }
   return { drawings, skipped };

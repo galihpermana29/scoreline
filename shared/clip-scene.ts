@@ -34,6 +34,7 @@
 import { cameraAt, clamp, FULL_FRAME, pointsAt, type CameraRect, type ClipEdit, type EditItem, type Point } from "./clip-edit.js";
 import { groundMappingAt, type GroundTracking } from "./clip-ground.js";
 import { groundCircle, groundEllipse, groundScaleAt, project, type PitchMapping } from "./clip-pitch.js";
+import { leaderEnd, leaderStart, NOTE_MAX_WIDTH, NOTE_SIZE, placeNote, shownNote, wrapNote, type NoteBox } from "./clip-note.js";
 import { outputAtSource, type Moment, type Timeline } from "./clip-timeline.js";
 
 export const CLIP_FONT_FAMILY = "Barlow";
@@ -210,7 +211,61 @@ const arrowHead = (tip: Point, from: Point, item: EditItem, ctx: Ctx): { head: s
 const labelBelow = (text: string | undefined, x: number, y: number, item: EditItem, ctx: Ctx): string =>
   text !== undefined && text.trim() !== "" ? pill(text.trim(), x, y, item.style.color, 18 * ctx.u, ctx, false) : "";
 
-type Drawn = { body: string; lens: Lens | null };
+/** The box `pill` draws for `text` at (x, y) (its tail included), for keeping a note clear of it. */
+const pillBox = (text: string, x: number, y: number, size: number, pointer: boolean): NoteBox => {
+  const boxH = size * 1.3;
+  const width = measureText(text, size) + size * 0.9;
+  const tip = pointer ? size * 0.45 : 0;
+  return { x: x - width / 2, y: y - tip - boxH, w: width, h: boxH + tip };
+};
+
+/** The box of a shape's optional label (`labelBelow`), or none. */
+const labelBoxes = (text: string | undefined, x: number, y: number, ctx: Ctx): NoteBox[] =>
+  text !== undefined && text.trim() !== "" ? [pillBox(text.trim(), x, y, 18 * ctx.u, false)] : [];
+
+/** Where a shape's note may attach (output pixels): its anchor, the end points it must not cover, and its own label. */
+type NoteSpot = { anchor: Point; ends: Point[]; avoid: NoteBox[] };
+
+type Drawn = { body: string; lens: Lens | null; spot?: NoteSpot };
+
+/** The lowest point of an outline (where an area's note hangs, away from its label on top). */
+const lowest = (points: readonly Point[]): Point => points.reduce((best, point) => (point[1] > best[1] ? point : best), points[0] ?? [0, 0]);
+
+/**
+ * A drawing's note on screen (ticket scl-7rb.13): a dark chip with the
+ * shape's colour down its left edge, beside the shape and joined to it by a
+ * leader (placement in shared/clip-note.ts, the 3D's own rule).
+ */
+const noteChip = (note: string, color: string, spot: NoteSpot, others: readonly NoteBox[], ctx: Ctx): { svg: string; box: NoteBox | null } => {
+  const size = NOTE_SIZE * ctx.u;
+  const lines = wrapNote(note, NOTE_MAX_WIDTH * ctx.u, (text) => measureText(text, size));
+  if (lines.length === 0) return { svg: "", box: null };
+  const padX = size * 0.55;
+  const padY = size * 0.4;
+  const lineH = size * 1.2;
+  const accent = size * 0.22;
+  const w = Math.max(...lines.map((line) => measureText(line, size))) + padX * 2 + accent;
+  const h = lines.length * lineH + padY * 2;
+  const box = placeNote(spot.anchor, { w, h }, { width: ctx.width, height: ctx.height }, { gap: 26 * ctx.u, margin: 8 * ctx.u, ends: spot.ends, avoid: [...spot.avoid, ...others] });
+  if (box === null) return { svg: "", box: null };
+  const start = leaderStart(box, spot.anchor);
+  const end = leaderEnd(start, spot.anchor, 5 * ctx.u);
+  const leader = `M${f(start[0])} ${f(start[1])} L${f(end[0])} ${f(end[1])}`;
+  const svg =
+    `<g data-note="1">` +
+    `<path d="${leader}" fill="none" stroke="#000000" stroke-opacity="0.35" stroke-width="${f(5 * ctx.u)}" stroke-linecap="round"/>` +
+    `<path d="${leader}" fill="none" stroke="${color}" stroke-width="${f(2 * ctx.u)}" stroke-linecap="round"/>` +
+    `<rect x="${f(box.x)}" y="${f(box.y)}" width="${f(box.w)}" height="${f(box.h)}" rx="${f(size * 0.25)}" fill="#0c0c0e" fill-opacity="0.86" stroke="#000000" stroke-opacity="0.3" stroke-width="${f(ctx.u)}"/>` +
+    `<rect x="${f(box.x)}" y="${f(box.y)}" width="${f(accent)}" height="${f(box.h)}" fill="${color}"/>` +
+    lines
+      .map(
+        (line, index) =>
+          `<text x="${f(box.x + accent + padX)}" y="${f(box.y + padY + index * lineH + size * 0.92)}" font-family="${CLIP_FONT_FAMILY}" font-weight="${CLIP_FONT_WEIGHT}" font-size="${f(size)}" fill="#ffffff">${escapeXml(line)}</text>`,
+      )
+      .join("") +
+    `</g>`;
+  return { svg, box };
+};
 
 /** Image point (frame units) -> pitch metres; null past the horizon. */
 const onGround = (ctx: Ctx, point: Point): Point | null => (ctx.ground === null ? null : project(ctx.ground.toPitch, point));
@@ -288,6 +343,7 @@ const drawOnPitch = (item: EditItem, points: Point[], ctx: Ctx): Drawn | null =>
       return {
         body: halo(d, item, ctx) + `<path d="${d}" fill="none" ${strokeAttrs(item, ctx)}/>` + headPath + hit(d, ctx) + labelBelow(label, end[0], end[1] - sw * 3, item, ctx),
         lens: null,
+        spot: { anchor: tip, ends: [screenPath[0]!, tip], avoid: labelBoxes(label, end[0], end[1] - sw * 3, ctx) },
       };
     }
     case "chain": {
@@ -309,6 +365,7 @@ const drawOnPitch = (item: EditItem, points: Point[], ctx: Ctx): Drawn | null =>
       return {
         body: fill + halo(d, item, ctx) + `<path d="${d}" fill="none" ${strokeAttrs(item, ctx)}/>` + markers + hit(d, ctx) + labelBelow(label, lastPoint[0], lastPoint[1] - sw * 3, item, ctx),
         lens: null,
+        spot: { anchor: lastPoint, ends: [screen[0] ?? lastPoint, lastPoint], avoid: labelBoxes(label, lastPoint[0], lastPoint[1] - sw * 3, ctx) },
       };
     }
     case "ellipse":
@@ -328,6 +385,7 @@ const drawOnPitch = (item: EditItem, points: Point[], ctx: Ctx): Drawn | null =>
       return {
         body: halo(d, item, ctx) + `<path d="${d}" ${fillOf(item)} ${strokeAttrs(item, ctx)}/>` + hit(d, ctx) + labelBelow(label, top[0], top[1] - sw, item, ctx),
         lens: null,
+        spot: { anchor: lowest(outline), ends: [], avoid: labelBoxes(label, top[0], top[1] - sw, ctx) },
       };
     }
     case "spotlight": {
@@ -367,7 +425,7 @@ const drawOnPitch = (item: EditItem, points: Point[], ctx: Ctx): Drawn | null =>
         `<path d="${ring}" fill="${item.style.fill ?? item.style.color}" fill-opacity="${f(item.style.fill === null ? 0.22 : item.style.fillOpacity)}" ${strokeAttrs(item, ctx)}/>` +
         hit(ring, ctx) +
         labelBelow(label, cx, cy - (item.beam === true ? rx * 5 : rx * 3.4), item, ctx);
-      return { body, lens: null };
+      return { body, lens: null, spot: { anchor: lowest(ringScreen), ends: [], avoid: labelBoxes(label, cx, cy - (item.beam === true ? rx * 5 : rx * 3.4), ctx) } };
     }
     default:
       // line, pen, zone: straight strokes between ground points are already ground-true.
@@ -394,6 +452,7 @@ const drawItem = (item: EditItem, points: Point[], ctx: Ctx): Drawn => {
         return {
           body: halo(d, item, ctx) + `<path d="${d}" fill="none" ${strokeAttrs(item, ctx)}/>` + head + hit(polyline([a, b]), ctx) + labelBelow(label, b[0], b[1] - sw * 3, item, ctx),
           lens: null,
+          spot: { anchor: b, ends: [a, b], avoid: labelBoxes(label, b[0], b[1] - sw * 3, ctx) },
         };
       }
       // Curved: the bend handle is a point the curve passes through.
@@ -403,6 +462,7 @@ const drawItem = (item: EditItem, points: Point[], ctx: Ctx): Drawn => {
       return {
         body: halo(d, item, ctx) + `<path d="${d}" fill="none" ${strokeAttrs(item, ctx)}/>` + head + hit(d, ctx) + labelBelow(label, c[0], c[1] - sw * 3, item, ctx),
         lens: null,
+        spot: { anchor: c, ends: [a, c], avoid: labelBoxes(label, c[0], c[1] - sw * 3, ctx) },
       };
     }
     case "line":
@@ -411,6 +471,7 @@ const drawItem = (item: EditItem, points: Point[], ctx: Ctx): Drawn => {
       return {
         body: halo(d, item, ctx) + `<path d="${d}" fill="none" ${strokeAttrs(item, ctx)}/>` + hit(d, ctx) + labelBelow(label, lastPoint[0], lastPoint[1] - sw * 2, item, ctx),
         lens: null,
+        spot: { anchor: lastPoint, ends: [screen[0] ?? lastPoint, lastPoint], avoid: labelBoxes(label, lastPoint[0], lastPoint[1] - sw * 2, ctx) },
       };
     }
     case "chain": {
@@ -423,6 +484,7 @@ const drawItem = (item: EditItem, points: Point[], ctx: Ctx): Drawn => {
       return {
         body: fill + halo(d, item, ctx) + `<path d="${d}" fill="none" ${strokeAttrs(item, ctx)}/>` + markers + hit(d, ctx) + labelBelow(label, lastPoint[0], lastPoint[1] - sw * 3, item, ctx),
         lens: null,
+        spot: { anchor: lastPoint, ends: [screen[0] ?? lastPoint, lastPoint], avoid: labelBoxes(label, lastPoint[0], lastPoint[1] - sw * 3, ctx) },
       };
     }
     case "ellipse":
@@ -440,6 +502,7 @@ const drawItem = (item: EditItem, points: Point[], ctx: Ctx): Drawn => {
       return {
         body: halo(d, item, ctx) + `<path d="${d}" ${fillOf(item)} ${strokeAttrs(item, ctx)}/>` + hit(d, ctx) + labelBelow(label, x + w / 2, y - sw, item, ctx),
         lens: null,
+        spot: { anchor: [x + w / 2, y + h], ends: [], avoid: labelBoxes(label, x + w / 2, y - sw, ctx) },
       };
     }
     case "zone": {
@@ -448,6 +511,7 @@ const drawItem = (item: EditItem, points: Point[], ctx: Ctx): Drawn => {
       return {
         body: `<path d="${d}" ${fillOf(item, true)} ${strokeAttrs(item, ctx)}/>` + hit(d, ctx) + labelBelow(label, top[0], top[1] - sw, item, ctx),
         lens: null,
+        spot: { anchor: lowest(screen), ends: [], avoid: labelBoxes(label, top[0], top[1] - sw, ctx) },
       };
     }
     case "spotlight": {
@@ -479,12 +543,17 @@ const drawItem = (item: EditItem, points: Point[], ctx: Ctx): Drawn => {
         `<path d="${ring}" fill="${item.style.fill ?? item.style.color}" fill-opacity="${f(item.style.fill === null ? 0.22 : item.style.fillOpacity)}" ${strokeAttrs(item, ctx)}/>` +
         hit(ring, ctx) +
         labelBelow(label, cx, cy - (item.beam === true ? rx * 5 : rx * 3.4), item, ctx);
-      return { body, lens: null };
+      return { body, lens: null, spot: { anchor: [cx, cy + ry], ends: [], avoid: labelBoxes(label, cx, cy - (item.beam === true ? rx * 5 : rx * 3.4), ctx) } };
     }
     case "tag": {
       const [anchor] = screen;
       if (anchor === undefined) return { body: "", lens: null };
-      return { body: pill((item.text ?? "").trim() || " ", anchor[0], anchor[1], item.style.color, 22 * ctx.u, ctx, true), lens: null };
+      const words = (item.text ?? "").trim() || " ";
+      return {
+        body: pill(words, anchor[0], anchor[1], item.style.color, 22 * ctx.u, ctx, true),
+        lens: null,
+        spot: { anchor, ends: [], avoid: [pillBox(words, anchor[0], anchor[1], 22 * ctx.u, true)] },
+      };
     }
     case "text": {
       const [anchor, target] = screen;
@@ -517,7 +586,7 @@ const drawItem = (item: EditItem, points: Point[], ctx: Ctx): Drawn => {
               `<text x="${f(left + accent + padX)}" y="${f(top + padY + index * lineH + size * 0.92)}" font-family="${CLIP_FONT_FAMILY}" font-weight="${CLIP_FONT_WEIGHT}" font-size="${f(size)}" fill="#ffffff">${escapeXml(line)}</text>`,
           )
           .join("");
-      return { body, lens: null };
+      return { body, lens: null, spot: { anchor: [anchor[0], top + height], ends: target === undefined ? [] : [target], avoid: [{ x: left, y: top, w: width, h: height }] } };
     }
     case "magnifier": {
       const [region, lensCenter] = screen;
@@ -566,16 +635,29 @@ export const renderScene = (edit: ClipEdit, timeline: Timeline, moment: Moment, 
   const ctx: Ctx = { width: size.width, height: size.height, camera, u: size.height / 720, defs: [], hitAreas: options.hitAreas === true, ground };
   const groups: string[] = [];
   const lenses: Lens[] = [];
+  const shown: { item: EditItem; drawn: Drawn; alpha: number }[] = [];
   for (const item of edit.items) {
     let opacity = itemOpacity(item, timeline, moment);
     if (opacity <= 0 && options.ghost?.has(item.id) === true) opacity = 0.35;
     if (opacity <= 0) continue;
     const points = pointsAt(item, moment.source);
-    const { body, lens } = drawItem(item, points, ctx);
-    if (body === "") continue;
-    const alpha = opacity * item.style.opacity;
+    const drawn = drawItem(item, points, ctx);
+    if (drawn.body === "") continue;
+    shown.push({ item, drawn, alpha: opacity * item.style.opacity });
+  }
+  // A note the person chose to show sits beside its shape and fades with it (ticket scl-7rb.13),
+  // clear of every shape's label and of the notes placed before it.
+  const taken: NoteBox[] = shown.flatMap(({ drawn }) => drawn.spot?.avoid ?? []);
+  for (const { item, drawn, alpha } of shown) {
+    const note = item.kind === "magnifier" ? null : shownNote(item);
+    let body = drawn.body;
+    if (note !== null && drawn.spot !== undefined) {
+      const chip = noteChip(note, item.style.color, drawn.spot, taken, ctx);
+      body += chip.svg;
+      if (chip.box !== null) taken.push(chip.box);
+    }
     groups.push(`<g data-item="${escapeXml(item.id)}" opacity="${f(alpha)}">${body}</g>`);
-    if (lens !== null) lenses.push({ ...lens, opacity: alpha });
+    if (drawn.lens !== null) lenses.push({ ...drawn.lens, opacity: alpha });
   }
   const defs = ctx.defs.length > 0 ? `<defs>${ctx.defs.join("")}</defs>` : "";
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${f(size.width)}" height="${f(size.height)}" viewBox="0 0 ${f(size.width)} ${f(size.height)}">${defs}${groups.join("")}</svg>`;

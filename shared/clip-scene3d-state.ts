@@ -215,6 +215,8 @@ export type DrawnMark = {
   markers: Vec3[];
   label: string | null;
   labelAt: Vec3 | null;
+  /** The person's note shown on screen (ticket scl-7rb.13), as a chip beside `labelAt`; null when it has none or keeps it for the agent. */
+  note: string | null;
 };
 
 /**
@@ -1111,6 +1113,7 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
       opacity: drawing.opacity * opacity,
       markers: drawing.markers,
       text: drawing.text,
+      note: drawing.noteOnScreen ? drawing.note : null,
     });
     if (mark !== null) marks.push(mark);
   }
@@ -1160,7 +1163,7 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
 
 // ---------- shapes on the grass ----------
 
-type ShapeLook = { colour: string; width: number; dashed: boolean; fill: string | null; fillOpacity: number; opacity: number; markers: boolean; text: string | null };
+type ShapeLook = { colour: string; width: number; dashed: boolean; fill: string | null; fillOpacity: number; opacity: number; markers: boolean; text: string | null; note?: string | null };
 
 const circleOutline = (centre: Vec2, radius: number, segments = 48): Vec2[] => {
   const out: Vec2[] = [];
@@ -1174,7 +1177,7 @@ const circleOutline = (centre: Vec2, radius: number, segments = 48): Vec2[] => {
 /** A shape's ground points (pitch metres) -> what the view draws; null when it has too few points. */
 const drawnShape = (shape: GroundShape, points: Vec2[], radius: number | null, look: ShapeLook): DrawnMark | null => {
   const world = (list: Vec2[], lift = 0.03) => list.map((point) => pitchToWorld(point, lift));
-  const base = { shape, colour: look.colour, width: look.width, dashed: look.dashed, opacity: look.opacity, label: look.text };
+  const base = { shape, colour: look.colour, width: look.width, dashed: look.dashed, opacity: look.opacity, label: look.text, note: look.note ?? null };
   switch (shape) {
     case "arrow": {
       const path = arrowPath(points);
@@ -1231,6 +1234,8 @@ const markAt = (prepared: Prepared, mark: Mark, t: number): DrawnMark | null => 
     opacity: 1,
     markers: false,
     text: mark.text?.trim() || null,
+    // A mark that replaces a person's drawing keeps the note they chose to show on it (ticket scl-7rb.13).
+    note: mark.drawing === undefined ? null : (prepared.shotDrawings.find((drawing) => drawing.id === mark.drawing && drawing.noteOnScreen)?.note ?? null),
   });
 };
 

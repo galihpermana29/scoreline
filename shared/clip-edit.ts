@@ -18,6 +18,7 @@
  * self-hosted server (NodeNext), so no DOM and no Node APIs here.
  */
 
+import { MAX_NOTE } from "./clip-note.js";
 import { CAMERA_LIMITS, calibrationProblem, PITCH_LENGTH, PITCH_PRESETS, PITCH_WIDTH, type PitchCalibration } from "./clip-pitch.js";
 
 export const CLIP_EDIT_VERSION = 1;
@@ -87,6 +88,14 @@ export type EditItem = {
   dim?: number;
   /** magnifier: how much the lens enlarges, 1.5..4. */
   zoom?: number;
+  /**
+   * What the person means by this shape (ticket scl-7rb.13): an instruction
+   * the director agent reads about it, and - with `noteOnScreen` - a label
+   * stuck to it on the footage and on the 3D grass. Every kind but magnifier.
+   */
+  note?: string;
+  /** Shows `note` on screen beside the shape; off (or left out) keeps it for the agent only. */
+  noteOnScreen?: boolean;
 };
 
 /** The visible rectangle at a time: top-left x/y and width, in frame units; height = width. */
@@ -408,6 +417,16 @@ const validateItem = (ctx: Ctx, value: unknown, path: string, ids: Set<string>):
   }
   if ((kind === "tag" || kind === "text") && (typeof textValue !== "string" || textValue.trim() === "")) {
     ctx.problems.push({ path: `${path}.text`, message: `${article(kind)} needs its words` });
+  }
+  const noteValue = value["note"];
+  if (noteValue !== undefined && (typeof noteValue !== "string" || noteValue.length > MAX_NOTE)) {
+    ctx.problems.push({ path: `${path}.note`, message: `must be a string of at most ${MAX_NOTE} characters` });
+  }
+  optionalBool(ctx, value["noteOnScreen"], `${path}.noteOnScreen`);
+  if (kind === "magnifier") {
+    for (const field of ["note", "noteOnScreen"] as const) {
+      if (value[field] !== undefined) ctx.problems.push({ path: `${path}.${field}`, message: "a magnifier takes no note" });
+    }
   }
   optionalBool(ctx, value["closed"], `${path}.closed`);
   optionalBool(ctx, value["beam"], `${path}.beam`);

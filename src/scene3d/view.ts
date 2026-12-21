@@ -4,6 +4,7 @@ import { LineSegments2 } from "three/examples/jsm/lines/LineSegments2.js";
 import { LineSegmentsGeometry } from "three/examples/jsm/lines/LineSegmentsGeometry.js";
 import { HALF_LENGTH, HALF_WIDTH, pitchToWorld, projectPoint, type CameraPose, type Vec3 } from "../../shared/clip-camera3d";
 import { pitchMarkings, PITCH_LENGTH, PITCH_WIDTH, type Vec2 } from "../../shared/clip-pitch";
+import { leaderEnd, leaderStart, NOTE_MAX_WIDTH, NOTE_SIZE, placeNote, wrapNote } from "../../shared/clip-note";
 import { CLIP_FONT_FAMILY, CLIP_FONT_FILE } from "../../shared/clip-scene";
 import type { SceneLook } from "../../shared/clip-scene3d";
 import { insetRect, STYLE, type DrawnMark, type Figure, type PitchLook, type SceneState } from "../../shared/clip-scene3d-state";
@@ -656,7 +657,16 @@ class Overlay {
     }
 
     for (const measure of state.measures) if (measure.label !== null && measure.labelAt !== null) this.measureLabel(measure.labelAt, measure.label, measure.colour);
-    for (const mark of state.marks) if (mark.label !== null && mark.labelAt !== null) this.markLabel(mark);
+    const labels: Box[] = [...chips, ...this.chrome(state)];
+    for (const mark of state.marks) if (mark.label !== null && mark.labelAt !== null) {
+      const box = this.markLabel(mark);
+      if (box !== null) labels.push(box);
+    }
+    // The person's notes shown on screen (ticket scl-7rb.13) keep clear of the shapes' labels and the callout chips.
+    for (const mark of state.marks) if (mark.note !== null && mark.labelAt !== null) {
+      const box = this.markNote(mark, labels);
+      if (box !== null) labels.push(box);
+    }
     for (const layout of callouts) this.callout(layout);
   }
 
@@ -745,9 +755,9 @@ class Overlay {
   }
 
   /** A shape's words as a chip in its colour: a label's own pointer chip, or a caption above an arrow's tip, a line's end, an area's middle. */
-  private markLabel(mark: DrawnMark): void {
+  private markLabel(mark: DrawnMark): Box | null {
     const at = this.px(mark.labelAt!);
-    if (at === null) return;
+    if (at === null) return null;
     const ctx = this.ctx;
     const k = this.k;
     const size = (mark.shape === "label" ? 19 : 16) * k;
@@ -783,6 +793,89 @@ class Overlay {
     ctx.textAlign = "center";
     ctx.fillText(mark.label!, at[0], y + h / 2 + 0.5);
     ctx.restore();
+    return { x, y, w, h: h + tip };
+  }
+
+  /** Where the flat overlay writes over the picture (the header strip, the footage inset and its caption, the info card): notes keep out. */
+  private chrome(state: SceneState): Box[] {
+    const k = this.k;
+    const boxes: Box[] = [{ x: 0, y: 0, w: this.width, h: 48 * k }];
+    const rect = insetRect(this.width, this.height);
+    if (state.panel) boxes.push({ x: 0, y: rect.y - 24 * k, w: this.width, h: this.height - rect.y + 24 * k });
+    else if (state.inset.show) boxes.push({ x: rect.x, y: rect.y - 24 * k, w: rect.w, h: rect.h + 24 * k });
+    return boxes;
+  }
+
+  /**
+   * A shape's note on screen (ticket scl-7rb.13): the footage overlay's chip
+   * (dark, the shape's colour down its left edge, a leader to the shape),
+   * placed by the same rule (shared/clip-note.ts) beside the shape's label
+   * point, clear of its end points and of the labels already drawn.
+   */
+  private markNote(mark: DrawnMark, avoid: readonly Box[]): Box | null {
+    const anchor = this.px(mark.labelAt!);
+    if (anchor === null) return null;
+    const ctx = this.ctx;
+    const k = this.k;
+    const size = NOTE_SIZE * k;
+    ctx.save();
+    ctx.globalAlpha *= mark.opacity;
+    ctx.font = this.font(NOTE_SIZE);
+    const lines = wrapNote(mark.note!, NOTE_MAX_WIDTH * k, (text) => ctx.measureText(text).width);
+    if (lines.length === 0) {
+      ctx.restore();
+      return null;
+    }
+    const padX = size * 0.55;
+    const padY = size * 0.4;
+    const lineH = size * 1.2;
+    const accent = size * 0.22;
+    const w = Math.max(...lines.map((line) => ctx.measureText(line).width)) + padX * 2 + accent;
+    const h = lines.length * lineH + padY * 2;
+    const ends: Px[] = [];
+    if (mark.shape === "arrow" || mark.shape === "line") {
+      for (const point of [mark.points[0], mark.points[mark.points.length - 1]]) {
+        const p = point === undefined ? null : this.px(point);
+        if (p !== null) ends.push(p);
+      }
+    }
+    const box = placeNote(anchor, { w, h }, { width: this.width, height: this.height }, { gap: 26 * k, margin: 8 * k, ends, avoid });
+    if (box === null) {
+      ctx.restore();
+      return null;
+    }
+    const start = leaderStart(box, anchor);
+    const end = leaderEnd(start, anchor, 5 * k);
+    ctx.lineCap = "round";
+    for (const pass of [
+      { colour: "rgba(0, 0, 0, 0.35)", w: 5 },
+      { colour: mark.colour, w: 2 },
+    ]) {
+      ctx.strokeStyle = pass.colour;
+      ctx.lineWidth = pass.w * k;
+      ctx.beginPath();
+      ctx.moveTo(start[0], start[1]);
+      ctx.lineTo(end[0], end[1]);
+      ctx.stroke();
+    }
+    ctx.fillStyle = "rgba(12, 12, 14, 0.86)";
+    ctx.beginPath();
+    ctx.roundRect(box.x, box.y, box.w, box.h, size * 0.25);
+    ctx.save();
+    this.shadow();
+    ctx.fill();
+    ctx.restore();
+    ctx.strokeStyle = "rgba(0, 0, 0, 0.3)";
+    ctx.lineWidth = k;
+    ctx.stroke();
+    ctx.fillStyle = mark.colour;
+    ctx.fillRect(box.x, box.y, accent, box.h);
+    ctx.fillStyle = "#ffffff";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "alphabetic";
+    lines.forEach((line, index) => ctx.fillText(line, box.x + accent + padX, box.y + padY + index * lineH + size * 0.92));
+    ctx.restore();
+    return box;
   }
 
   private figure(figure: Figure, chips: readonly Box[] = []): void {

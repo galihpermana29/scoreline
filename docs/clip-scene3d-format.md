@@ -239,6 +239,7 @@ Every drawing of the clip edit that is on screen inside the 3D moment's stretch 
 - a drawing attached to a clip-edit freeze exactly at the moment's `from` ("freeze into 3D") stays on the grass at full opacity through the fade in and the fly in (the scene clock is held at that frozen instant), and leaves as the play starts running;
 - each drawing fades in and out over its own `style.fade` (0 = it pops), in the scene's seconds, except where it begins or ends on a 3D freeze or at the moment's edges, where the whole 3D fades;
 - magnifiers are left out (they enlarge the footage, which the 3D replaces), and so is a drawing with a point off the grass (above the touchline, in the stands) or drawn on a picture with no pitch calibration.
+- a drawing whose `note` is shown on screen (`noteOnScreen`, `docs/clip-edit-format.md` "Notes on a shape") carries it as a chip beside its label point, with the drawing's opacity and fade; a mark whose `drawing` replaces it keeps that chip, and `hideDrawings` hides both.
 
 `hideDrawings` lists drawings not to draw inside this moment, by their item `id`: for when the footage disagrees with one, or a mark replaces it (a mark's `drawing` hides its drawing by itself).
 
