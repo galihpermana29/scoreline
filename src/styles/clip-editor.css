@@ -1438,3 +1438,116 @@ kbd {
   flex: none;
   display: block;
 }
+
+/* ---------- the Shot list of a 3D moment (ticket scl-7rb.11) ---------- */
+
+.ce-help.is-warning {
+  color: var(--orange);
+}
+
+.ce-shots {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  min-width: 0;
+}
+
+.ce-shot-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ce-shot {
+  min-width: 0;
+  border-radius: 9px;
+  background: var(--fill);
+}
+
+.ce-shot.is-open {
+  box-shadow: inset 0 0 0 1px var(--hairline);
+}
+
+.ce-shot-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+}
+
+.ce-shot-name {
+  display: flex;
+  flex: 1;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  padding: 4px 6px;
+  overflow: hidden;
+  color: var(--label);
+  font: var(--style-footnote-em);
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ce-shot-time {
+  flex: none;
+  color: var(--label-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.ce-shot-detail {
+  display: grid;
+  gap: 8px;
+  padding: 4px 8px 10px;
+}
+
+.ce-shot-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.ce-shot-pick {
+  display: grid;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 7px;
+  color: var(--label-2);
+  font: var(--style-caption1);
+  text-align: center;
+}
+
+.ce-shot-pick img,
+.ce-shot-thumb-empty {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 5px;
+  background: var(--bg);
+  object-fit: cover;
+}
+
+.ce-shot-pick.is-on {
+  background: var(--label);
+  color: var(--bg);
+}
+
+.ce-shot-pick:focus-visible {
+  outline: 2px solid var(--label);
+  outline-offset: 1px;
+}
+
+.ce-select {
+  width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--label);
+  font: var(--style-subhead);
+}

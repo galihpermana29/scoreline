@@ -574,6 +574,7 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
           actions={{ addCamera, addFreeze, addSlow, add3d, addNote, remove }}
           clipId={clip.id}
           scene={scene3d}
+          moments3d={moments3d}
           onTracked={onTracked}
           onDirected={onDirected}
           styleMoment={styleMoment}

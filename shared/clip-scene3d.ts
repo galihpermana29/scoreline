@@ -133,8 +133,34 @@ export type CameraKey = { t: number; target: Vec2; distance: number; height: num
  * raw camera numbers. The server turns a name plus a target into the
  * camera (shared/clip-scene3d-state.ts `shotCamera`).
  */
-export const SHOT_NAMES = ["broadcast-hold", "push-in", "tactical-high", "behind-goal", "player-level", "pull-back"] as const;
+export const SHOT_NAMES = [
+  "broadcast-hold",
+  "push-in",
+  "tactical-high",
+  "behind-goal",
+  "player-level",
+  "pull-back",
+  // Ticket scl-7rb.11: angles that change at each beat of the play.
+  "behind-player",
+  "follow",
+  "orbit",
+  "side-on",
+  "top-down",
+  "reverse",
+] as const;
 export type ShotName = (typeof SHOT_NAMES)[number];
+
+/** Seconds an orbit circles its target when it does not say (its `duration`). */
+export const DEFAULT_ORBIT_SECONDS = 3;
+/** Degrees an orbit turns round its target when it does not say. */
+export const DEFAULT_ORBIT_DEGREES = 90;
+
+/**
+ * What a shot frames: a place (a tracked person, a pitch point), the ball,
+ * or a clip-edit drawing (its item id; the middle of the shape on the
+ * grass). A person or the ball without `at` is followed.
+ */
+export type ShotTarget = Ref | { ball: true } | { drawing: string };
 
 /**
  * How the camera gets to a shot: `fly` moves there in orbit space, `whip`
@@ -156,7 +182,17 @@ export const GOALS = ["left", "right"] as const;
  * out). `duration`: seconds of the move (output time; a move into a
  * freeze plays during the freeze).
  */
-export type CameraShot = { t: number; shot: ShotName; target?: Ref; goal?: (typeof GOALS)[number]; transition?: ShotTransition; duration?: number };
+export type CameraShot = {
+  t: number;
+  shot: ShotName;
+  target?: ShotTarget;
+  goal?: (typeof GOALS)[number];
+  transition?: ShotTransition;
+  /** Seconds of the move (output time); an `orbit`'s: the seconds of its whole circle. */
+  duration?: number;
+  /** `orbit` only: degrees round the target (positive towards the right goal from the near side), default 90. */
+  degrees?: number;
+};
 
 export const SCENE_SLOW_RATES = [0.5, 0.25] as const;
 export const REPLAY_RATES = [1, 0.5, 0.25] as const;
@@ -205,6 +241,12 @@ export type MomentScene = {
   camera?: CameraKey[];
   /** Named shots; an entry has `shots` or raw `camera` keys, not both. */
   shots?: CameraShot[];
+  /**
+   * `"person"`: a person set the shots in the editor's Shot list, so the
+   * director agent keeps them unless a note inside the moment asks it to
+   * redo the camera.
+   */
+  shotsBy?: "person";
   pacing?: Pace[];
   /** Shapes on the grass: arrows, lines, zones, circles, labels. */
   marks?: Mark[];
@@ -245,7 +287,7 @@ export type GrassOverride = { base?: string; stripe?: string; axis?: StripeAxis;
 export type Scene3d = { version: typeof SCENE3D_VERSION; clipId: string; moments: MomentScene[] };
 
 /** How a person styles one 3D moment from the editor: its world and how its players are drawn. */
-export type MomentStyle = { look?: SceneLook; players?: PlayerStyle };
+export type MomentStyle = { look?: SceneLook; players?: PlayerStyle; shots?: CameraShot[] };
 
 /**
  * The scene with one 3D moment's look and players set (the editor's Look
@@ -255,8 +297,26 @@ export type MomentStyle = { look?: SceneLook; players?: PlayerStyle };
  */
 export const withMomentStyle = (scene: Scene3d, moment: Pick<Moment3d, "from" | "to">, style: MomentStyle): Scene3d => {
   const entry = sceneFor(scene, moment);
-  if (entry !== undefined) return { ...scene, moments: scene.moments.map((candidate) => (candidate === entry ? { ...entry, ...style } : candidate)) };
-  const created: MomentScene = { from: moment.from, to: moment.to, ...style };
+  if (entry !== undefined) {
+    const next: MomentScene = { ...entry, ...style };
+    if (style.shots !== undefined) {
+      // A person's shot list replaces the camera: raw keys go, and the entry grows to hold every shot (an entry directed
+      // before the moment was widened would otherwise refuse a shot in the new part).
+      delete next.camera;
+      next.shotsBy = "person";
+      if (style.shots.length === 0) {
+        delete next.shots;
+        delete next.shotsBy;
+      }
+      for (const shot of style.shots) {
+        next.from = Math.min(next.from, shot.t);
+        next.to = Math.max(next.to, shot.t);
+      }
+    }
+    return { ...scene, moments: scene.moments.map((candidate) => (candidate === entry ? next : candidate)) };
+  }
+  const created: MomentScene = { from: moment.from, to: moment.to, ...style, ...(style.shots !== undefined && style.shots.length > 0 ? { shotsBy: "person" as const } : {}) };
+  if (created.shots?.length === 0) delete created.shots;
   return { ...scene, moments: [...scene.moments, created].sort((a, b) => a.from - b.from) };
 };
 
@@ -451,17 +511,25 @@ export const openingShot = (range: { from: number }, entry: MomentScene | undefi
 /** The shot the camera is in when the moment ends (the broadcast camera's when there are no shots). */
 const closingShot = (entry: MomentScene | undefined): CameraShot | undefined => [...(entry?.shots ?? [])].sort((a, b) => a.t - b.t).at(-1);
 
-/** How a move between two shots goes when the entry does not say: a whip to or from behind a goal (a far angle), else a fly. */
+/** How a move between two shots goes when the entry does not say: a whip to or from a far angle (behind a goal, the reverse angle), else a fly. */
 export const moveKind = (from: ShotName | null, to: ShotName | null, explicit?: ShotTransition): ShotTransition =>
-  explicit ?? (from === "behind-goal" || to === "behind-goal" ? "whip" : "fly");
+  explicit ?? (FAR_ANGLES.has(from) || FAR_ANGLES.has(to) ? "whip" : "fly");
+
+/** Shots whose angle is far from every other (behind a goal, the far touchline): reached with a whip unless they say. */
+const FAR_ANGLES = new Set<ShotName | null>(["behind-goal", "reverse"]);
 
 /** Seconds a move takes when it does not say: a cut none, a whip, zoom blur or dissolve 0.6, a fly 0.8 (0.7 pulling back). */
 export const moveSeconds = (kind: ShotTransition, to: ShotName | null, explicit?: number): number => {
   if (kind === "cut") return 0;
+  // An orbit's duration is its whole circle; the move onto it takes the circle's first part.
+  if (to === "orbit") return Math.min(kind === "fly" ? DEFAULT_FLY : DEFAULT_EFFECT, 0.4 * orbitSeconds(explicit));
   if (explicit !== undefined) return clamp(explicit, 0.2, 5);
   if (kind !== "fly") return DEFAULT_EFFECT;
   return to === "pull-back" || to === "broadcast-hold" ? 0.7 : DEFAULT_FLY;
 };
+
+/** Output seconds an orbit takes to circle its target. */
+export const orbitSeconds = (duration: number | undefined): number => clamp(duration ?? DEFAULT_ORBIT_SECONDS, 0.5, 20);
 
 /** The move in from the broadcast camera to the opening shot: its kind and seconds. */
 export const moveIn = (range: { from: number }, entry: MomentScene | undefined): { kind: ShotTransition; seconds: number; to: ShotName | null } => {
@@ -473,7 +541,7 @@ export const moveIn = (range: { from: number }, entry: MomentScene | undefined):
   }
   const to = opening?.shot ?? null;
   const kind = moveKind("broadcast-hold", to, opening?.transition);
-  const explicit = opening?.duration ?? entry?.transition?.fly;
+  const explicit = to === "orbit" ? opening?.duration : (opening?.duration ?? entry?.transition?.fly);
   return { kind, seconds: moveSeconds(kind, to, explicit), to };
 };
 
@@ -506,7 +574,8 @@ const cubicBezier = (x1: number, y1: number, x2: number, y2: number, p: number):
 export const easeOutStrong = (p: number): number => cubicBezier(0.2, 0, 0, 1, p);
 
 /** How a fly into `to` is eased: a push in closer decelerates hard, everything else eases in and out. */
-export const flyEase = (to: ShotName | null, p: number): number => (to === "push-in" || to === "player-level" ? easeOutStrong(p) : applyEase("ease", p));
+export const flyEase = (to: ShotName | null, p: number): number =>
+  to === "push-in" || to === "player-level" || to === "behind-player" ? easeOutStrong(p) : applyEase("ease", p);
 
 const smooth = (p: number): number => applyEase("ease", p);
 
@@ -689,6 +758,20 @@ const ref = (ctx: Ctx, value: unknown, path: string, range: { from: number; to: 
   } else ctx.problems.push({ path, message: REF_SHAPE });
 };
 
+const SHOT_TARGET_SHAPE = 'must be {"track": id} (optionally with "at"), {"point": [x, y]}, {"ball": true} or {"drawing": "<clip-edit drawing id>"}';
+
+/** A shot's target: a place, the ball or a clip-edit drawing. */
+const shotTarget = (ctx: Ctx, value: unknown, path: string, range: { from: number; to: number }): void => {
+  if (isObject(value) && value["ball"] !== undefined) {
+    only(ctx, value, path, ["ball"], "a shot target");
+    if (value["ball"] !== true) ctx.problems.push({ path: `${path}.ball`, message: "must be true" });
+  } else if (isObject(value) && value["drawing"] !== undefined) {
+    only(ctx, value, path, ["drawing"], "a shot target");
+    if (typeof value["drawing"] !== "string" || value["drawing"].trim() === "") ctx.problems.push({ path: `${path}.drawing`, message: "must be the id of a clip-edit drawing" });
+  } else if (isObject(value) && (value["track"] !== undefined || value["point"] !== undefined)) ref(ctx, value, path, range);
+  else ctx.problems.push({ path, message: SHOT_TARGET_SHAPE });
+};
+
 /** How many points each mark kind takes: [min, max]; circle and label take `at` instead. */
 const MARK_POINTS: Record<"arrow" | "line" | "zone", [number, number]> = { arrow: [2, 3], line: [2, 64], zone: [3, 64] };
 
@@ -701,7 +784,7 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
     ctx,
     value,
     path,
-    ["from", "to", "title", "header", "teams", "identities", "corrections", "events", "callouts", "rings", "measurements", "metrics", "camera", "shots", "pacing", "marks", "hideDrawings", "inset", "panel", "look", "players", "grass", "transition"],
+    ["from", "to", "title", "header", "teams", "identities", "corrections", "events", "callouts", "rings", "measurements", "metrics", "camera", "shots", "shotsBy", "pacing", "marks", "hideDrawings", "inset", "panel", "look", "players", "grass", "transition"],
     "a 3D moment",
   );
   const from = time(ctx, value["from"], `${path}.from`);
@@ -892,11 +975,12 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
   if (value["shots"] !== undefined && value["camera"] !== undefined && Array.isArray(value["camera"]) && value["camera"].length > 0) {
     ctx.problems.push({ path: `${path}.shots`, message: 'cannot be used together with "camera" keys; use one or the other' });
   }
+  if (value["shotsBy"] !== undefined && value["shotsBy"] !== "person") ctx.problems.push({ path: `${path}.shotsBy`, message: 'must be "person" (a person set the shots in the editor) or left out' });
   let lastShotT = -Infinity;
   list(ctx, value["shots"] ?? [], `${path}.shots`, 30)?.forEach((shot, index) => {
     const itemPath = `${path}.shots[${index}]`;
     if (!isObject(shot)) return void ctx.problems.push({ path: itemPath, message: "must be an object" });
-    only(ctx, shot, itemPath, ["t", "shot", "target", "goal", "transition", "duration"], "a shot");
+    only(ctx, shot, itemPath, ["t", "shot", "target", "goal", "transition", "duration", "degrees"], "a shot");
     const t = time(ctx, shot["t"], `${itemPath}.t`, range);
     if (t !== null) {
       if (t <= lastShotT + 0.05) ctx.problems.push({ path: `${itemPath}.t`, message: "shots must be in increasing time order, at least 0.05s apart" });
@@ -905,14 +989,21 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
     const name = oneOf(ctx, shot["shot"], `${itemPath}.shot`, SHOT_NAMES);
     if (shot["target"] !== undefined) {
       if (name === "broadcast-hold") ctx.problems.push({ path: `${itemPath}.target`, message: "is not used by a broadcast-hold shot (it shows what the broadcast camera showed)" });
-      else ref(ctx, shot["target"], `${itemPath}.target`, range);
+      else shotTarget(ctx, shot["target"], `${itemPath}.target`, range);
     }
     if (shot["goal"] !== undefined) {
       if (name !== "behind-goal") ctx.problems.push({ path: `${itemPath}.goal`, message: "is only for a behind-goal shot" });
       else oneOf(ctx, shot["goal"], `${itemPath}.goal`, GOALS);
     }
     if (shot["transition"] !== undefined) oneOf(ctx, shot["transition"], `${itemPath}.transition`, SHOT_TRANSITIONS);
-    if (shot["duration"] !== undefined) num(ctx, shot["duration"], `${itemPath}.duration`, 0.2, 5);
+    if (shot["duration"] !== undefined) {
+      if (name === "orbit") num(ctx, shot["duration"], `${itemPath}.duration`, 0.5, 20);
+      else num(ctx, shot["duration"], `${itemPath}.duration`, 0.2, 5);
+    }
+    if (shot["degrees"] !== undefined) {
+      if (name !== "orbit") ctx.problems.push({ path: `${itemPath}.degrees`, message: "is only for an orbit shot" });
+      else if (num(ctx, shot["degrees"], `${itemPath}.degrees`, -720, 720) === 0) ctx.problems.push({ path: `${itemPath}.degrees`, message: "must not be 0" });
+    }
   });
 
   const slows: { from: number; to: number; index: number }[] = [];

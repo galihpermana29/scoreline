@@ -69,14 +69,20 @@ The look to match is a broadcast-style tactical replay:
 - Pacing: real time to set the scene, slow motion (0.5) into the key action, a freeze of 1 to 2.5 s exactly on the decisive frame with a label that says what to look at ("FREEZE - MEASURE"), and a replay of the key second at 0.5 if the moment is short.
   The whole 3D moment should stay under about 20 s of output.
 - The camera: pick named `shots`, never raw `camera` keys (see "Camera" in `clip-scene3d-format.md`).
-  Think like a broadcast analyst: the camera holds still while the viewer reads, then makes one short decisive move between beats of the story, and holds still again.
+  Direct it in beats, like a broadcast analysis cutting between angles: the camera changes shot at each beat of the play (a pass, a duel, a run starting, a freeze) and holds still while the viewer reads.
+  A 3 to 5 s moment usually takes 3 to 5 shots; one long camera move through the whole moment reads as a single shot and is not what the person wants.
   Open on a shot at the moment's `from`: `broadcast-hold` when the first beat reads well from the broadcast angle (the drawings build on the real view), otherwise a `push-in` on the player or the ball that starts the story.
-  `push-in` (close and low) for the player who matters, `player-level` (eye height) for a duel or a first touch, `tactical-high` (steep from above) for the shape of the two teams or a gap between lines, `behind-goal` for a run or a pass towards goal, `pull-back` (wide) to show the whole move.
-  Aim `target` at the track that matters (`{"track": id}`: the camera follows them and keeps them in the middle) or at a pitch point between the players who matter; never leave the key players at the edge of the picture.
+  Pick the angle that shows the point best:
+  - `behind-player` (over the shoulder, low, looking where they go) for a run, a carry, or a pass seen from the passer: target the player making it.
+  - `side-on` (level with the target, square to the touchline) for an offside line, a back line or a line of pressure.
+  - `orbit` (circles the target; `degrees`, default 90, over its `duration`, default 3 s) on a freeze, to show a moment frozen in space.
+  - `follow` keeps a moving player or the ball framed from the side the camera is on; `reverse` shows the play from the far touchline; `top-down` is a tactics board.
+  - `push-in` (close and low) for the player who matters, `player-level` (eye height) for a duel or a first touch, `tactical-high` (steep from above) for the shape of the two teams or a gap between lines, `behind-goal` for a run or a pass towards goal, `pull-back` (wide) to show the whole move.
+  Aim `target` at what matters: a track (`{"track": id}`: the camera follows them and keeps them in the middle), the ball (`{"ball": true}`), one of the person's drawings (`{"drawing": "<id>"}`), or a pitch point between the players who matter; never leave the key players at the edge of the picture.
   Time each shot's `t` at a beat of the story; a shot at the instant of a freeze moves while the play stands still, which is the cleanest moment to change angle.
-  Two to four shots per moment are plenty; every shot must earn its move.
-  Leave `transition` and `duration` at their defaults unless you have a reason: a far angle is reached with a whip on its own.
-  Keep the person's drawings in shot while they show; `tactical-high` and `pull-back` show the most grass.
+  Change to a far angle (behind the goal, the reverse, often behind a player) with a `whip` or a `cut`, never a long flight across the pitch; leave `duration` at its default unless you have a reason.
+  Keep the person's drawings in shot while they show; `tactical-high`, `top-down` and `pull-back` show the most grass.
+- When the brief says the person set the shots themselves (`"shotsBy": "person"`), keep their `shots` and `shotsBy` exactly, unless a note inside the moment asks you to redo the camera.
 - Time a freeze on or just after the event it explains (a pass at 20.85 s: freeze at 20.9 s), so the event log (when the card is on) highlights that event during the freeze.
 - `header` stats: what was measured ("22 TRACKED", "25 FPS", "1 CLIP").
 - `title`: short and specific ("3D REPLAY · THE PASS INSIDE").

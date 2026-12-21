@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { ShotList } from "./ShotList";
+import type { Moments3d } from "../scene3d/runtime";
 import { sceneFor, type MomentStyle, type PlayerStyle, type Scene3d, type SceneLook } from "../../shared/clip-scene3d";
 import {
   fetchDirectStatus,
@@ -79,6 +81,8 @@ type Props = {
   clipId: string;
   /** The clip's 3D scene (null while loading). */
   scene: Scene3d | null;
+  /** The 3D moments as the preview draws them (the Shot list's thumbnails and targets). */
+  moments3d: Moments3d;
   /** A tracking run finished: the 3D moments reload their tracking. */
   onTracked: () => void;
   /** The director agent saved a moment's scene entry: the scene (and tracking) reload. */
@@ -740,7 +744,7 @@ const PLAYER_OPTIONS: readonly { value: PlayerStyle; label: string }[] = [
 ];
 
 /** The fields of an entry that only style the moment (the Look and Players pickers write an entry holding nothing else). */
-const STYLE_ONLY = new Set(["from", "to", "look", "players", "grass"]);
+const STYLE_ONLY = new Set(["from", "to", "look", "players", "grass", "shots", "shotsBy"]);
 
 const LOOK_HELP: Record<SceneLook, string> = {
   grey: "A dark-grey analysis pitch, so the cut from the footage clearly reads as entering the 3D analysis.",
@@ -748,7 +752,7 @@ const LOOK_HELP: Record<SceneLook, string> = {
   studio: "The earlier dark-navy dashboard world.",
 };
 
-const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, scene, onTracked, onDirected, styleMoment }: Props & { index: number }) => {
+const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, scene, onTracked, onDirected, styleMoment, moments3d, now, seek, aspect }: Props & { index: number }) => {
   const effect = doc.time[index]!;
   const [status, setStatus] = useState<TrackStatus | null>(null);
   const [mac, setMac] = useState<MacWorker>({ connected: false, name: null });
@@ -796,6 +800,9 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
     await stopTrack(clipId).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : String(reason)));
   };
   const percent = running ? Math.round(status.progress * 100) : 0;
+  // The agent's entry no longer spans the moment (the moment was moved or widened after it ran).
+  const mismatch =
+    entry !== undefined && !Object.keys(entry).every((key) => STYLE_ONLY.has(key)) && (Math.abs(entry.from - effect.from) > 0.05 || Math.abs(entry.to - effect.to) > 0.05);
   const look = entry?.look ?? "grey";
   const players = entry?.players ?? "solid";
   const style = (next: MomentStyle) => {
@@ -827,6 +834,16 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
           {styleError}
         </p>
       ) : null}
+      <ShotList
+        from={effect.from}
+        to={effect.to}
+        now={now}
+        entry={entry}
+        moments3d={moments3d}
+        aspect={aspect}
+        save={(shots) => styleMoment({ from: effect.from, to: effect.to }, { shots })}
+        seek={seek}
+      />
       <h3 className="ce-subhead">Tracking</h3>
       {running ? (
         <p className="ce-stat" role="status" aria-live="polite">
@@ -894,6 +911,12 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
           ? "No scene story yet: drawn with defaults (every tracked player, the ball and a default camera). Callouts, events and measurements come from the clip's 3D scene (docs/clip-scene3d-format.md)."
           : `Scene entry${entry.title !== undefined ? ` "${entry.title}"` : ""}: ${entry.callouts?.length ?? 0} callouts, ${entry.events?.length ?? 0} events, ${entry.measurements?.length ?? 0} measurements.`}
       </p>
+      {mismatch ? (
+        <p className="ce-help is-warning" role="status">
+          The scene was directed for {round3(entry.from)}-{round3(entry.to)} s, but this moment now runs {round3(effect.from)}-{round3(effect.to)} s: outside the directed part
+          the camera holds the broadcast view and nothing is explained. Ask the agent again to direct the whole moment.
+        </p>
+      ) : null}
       <DirectorSection
         clipId={clipId}
         from={effect.from}

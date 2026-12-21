@@ -80,6 +80,7 @@ Entries must not overlap each other.
 | `metrics` | list | The big headline number on the info card (below). |
 | `shots` | list | The camera as named shots: push-in, tactical-high, behind-goal and so on (below). Preferred. |
 | `camera` | list | The camera as raw keys (below); an entry has `shots` or `camera`, not both. |
+| `shotsBy` | `"person"` | A person set the `shots` in the editor's Shot list: the director agent keeps them unless a note inside the moment asks it to redo the camera. Written by the editor; left out otherwise. |
 | `pacing` | list | Slow motion, freezes and replays inside the 3D play (below). |
 | `marks` | list | Arrows, lines, zones, circles and labels on the grass (below). |
 | `hideDrawings` | list of ids | Clip-edit drawings (their item `id`) not to draw inside this moment (below). |
@@ -261,16 +262,21 @@ It never drifts on its own.
 { "t": 19, "shot": "push-in", "target": { "track": 12 } }
 { "t": 20.4, "shot": "behind-goal", "target": { "track": 12 }, "goal": "right" }
 { "t": 21.6, "shot": "pull-back", "transition": "fly", "duration": 0.7 }
+{ "t": 22.1, "shot": "behind-player", "target": { "track": 14 }, "transition": "cut" }
+{ "t": 23.0, "shot": "orbit", "target": { "ball": true }, "degrees": 120, "duration": 2 }
 ```
+
+A moment changes shot at each beat of its play: usually 3 to 5 shots in a 3 to 5 s moment.
 
 | Field | Meaning |
 |---|---|
 | `t` | Source seconds inside the moment: when the move to this shot starts. Shots in time order, at least 0.05 s apart. A shot at the moment's `from` is the opening shot: the move in from the broadcast camera goes to it. |
 | `shot` | The framing, by name (table below). |
-| `target` | What the shot frames: a place (see Places). A tracked person without `at` is followed, so they stay in the middle of the picture; a pitch point or a person `at` a time holds still. Left out: the players' middle at `t`, held still. Not used by `broadcast-hold`. |
+| `target` | What the shot frames: a place (see Places), the ball (`{"ball": true}`), or one of the clip edit's drawings (`{"drawing": "<item id>"}`: the middle of the shape on the grass at that time, held still; the drawing may be hidden in this moment). A tracked person without `at` and the ball are followed (smoothed over 0.8 s), so they stay in the middle of the picture; a pitch point, a person `at` a time and a drawing hold still. A followed target the tracker loses holds where it was when the shot started. Left out: the players' middle at `t`, held still. Not used by `broadcast-hold`. |
 | `goal` | `behind-goal` only: `"left"` or `"right"`, the goal the camera stands behind. Default: the goal nearer the target. |
-| `transition` | How the camera gets there: `fly` (moves in orbit space, keeping what it looks at in the middle), `whip` (spins there behind a sideways motion blur), `zoom-blur` (punches there behind a radial blur), `cut` (jumps), `dissolve` (cross-fades the two views). Default `whip` to or from `behind-goal`, else `fly`. |
-| `duration` | Output seconds of the move (0.2 to 5). Default: a fly 0.8 (0.7 to `pull-back` or `broadcast-hold`), a whip, zoom blur or dissolve 0.6, a cut none. |
+| `transition` | How the camera gets there: `fly` (moves in orbit space, keeping what it looks at in the middle), `whip` (spins there behind a sideways motion blur), `zoom-blur` (punches there behind a radial blur), `cut` (jumps), `dissolve` (cross-fades the two views). Default `whip` to or from `behind-goal` or `reverse` (the far angles), else `fly`. |
+| `duration` | Output seconds of the move (0.2 to 5). Default: a fly 0.8 (0.7 to `pull-back` or `broadcast-hold`), a whip, zoom blur or dissolve 0.6, a cut none. For an `orbit`: the seconds of its whole circle (0.5 to 20, default 3); the move onto it takes the circle's first part (a fly 0.8 or an effect 0.6, at most 40% of the circle). |
+| `degrees` | `orbit` only: how far it circles the target, in degrees (-720 to 720, not 0; positive turns towards the right goal seen from the near touchline). Default 90. |
 
 | Shot | The camera |
 |---|---|
@@ -280,6 +286,21 @@ It never drifts on its own.
 | `behind-goal` | Behind the goal, 14 m past its line and 13 m up, looking at the target with a lens that shows about 32 m across there. Reached with a whip by default. |
 | `player-level` | At eye height beside the target: 9 m away, 1.7 m up, 25 degrees round from the broadcast side. |
 | `pull-back` | Wide again: 34 m away, 17 m up, 20 degrees round from the broadcast side. |
+| `behind-player` | Over the target's shoulder: 7.5 m behind them along the way they face (their running, held when they stop; a ball's travel), 3.2 m up, looking at a point 5 m ahead of them (they sit a little below the middle), a 46 degree lens. Follows them and turns as they turn. Without a heading (a place, a drawing, a still ball) it looks the way the camera before it looked. A strong ease-out like a push-in. |
+| `follow` | Keeps the target framed from the side the camera before it was on: 20 m away, 9 m up, a 32 degree lens; it stops when the target stops (no drift). |
+| `orbit` | Circles the target by `degrees` over `duration`, starting from the side, distance (14 to 30 m) and height (5 to 16 m) of the camera before it; ease in and out. Meant for a freeze (`pacing` or a clip-edit freeze): the circle runs in output time, so it turns while the play stands still. Later shots wait for the circle to finish. |
+| `side-on` | Level with the target across the pitch, square to the touchline: 18 m towards the broadcast camera's touchline (at most 7 m past it), 7 m up, its lens fixed at the start to show about 30 m across at the target. It follows the target along the pitch, so a line across the pitch through the target stays upright: offside lines and back-line shape. |
+| `top-down` | Straight above the target, 36 m up, a 40 degree lens, the far touchline at the top of the picture (as on the broadcast); follows it. A tactics-board view. |
+| `reverse` | The mirror of the broadcast angle: from the far touchline, opposite the broadcast camera, at the broadcast camera's distance (24 to 40 m) and height (9 to 20 m), a 30 degree lens; follows the target. Reached with a whip by default. |
+
+Every camera that stands beyond the pitch is kept above the stands' tiers, so no shot looks out from inside a stand.
+
+#### The Shot list (the editor)
+
+Each 3D moment's Inspector panel has a Shot list: a person adds a shot at the playhead, picks its framing from live thumbnails of the moment, its target (a player by their scene label or track id, the ball, or a drawn shape), its move and seconds, and reorders (each shot keeps its time and swaps its framing) or deletes shots.
+Every change is written into the moment's latest saved entry at once (created when the moment has none, holding only `from`, `to`, `shots` and `shotsBy`), with `"shotsBy": "person"`, raw `camera` keys dropped, and the entry's `from`/`to` widened when a shot lies outside them; the preview, `/clips/<id>/3d` and the render follow it.
+
+When the moment's range no longer matches its directed entry (the moment was moved or widened after the agent ran), the editor says so on the moment and offers asking the agent again; meanwhile the shots apply where they lie, and the camera holds the broadcast view before the first one.
 
 A move's timing is in output time, from the first instant the play reaches `t`: a shot at the instant of a freeze moves during the freeze, which is how an analysis moves between beats while the picture stands still.
 A shot whose move would start before the previous move ends waits for it; one pushed past the end of the play that way is not taken.

@@ -457,14 +457,19 @@ const drawingLines = (brief: DrawingsBrief): string[] => {
 const describeNote = (note: ClipEdit["notes"][number]): string => `- at ${note.t} s: "${note.text}"${note.tags.length > 0 ? ` (tags: ${note.tags.join(", ")})` : ""}`;
 
 /** The brief the agent starts from: the clip, the moment, the person's notes, the API. */
-/** The brief's reminder of the look and players the person picked in the editor, which the new entry must carry unchanged. */
+/** The brief's reminder of what the person set in the editor (look, players, their shot list), which the new entry must carry unchanged. */
 const keptStyle = (entry: MomentScene): string => {
   const picked = [
     ...(entry.look !== undefined ? [`\`"look": "${entry.look}"\``] : []),
     ...(entry.players !== undefined ? [`\`"players": "${entry.players}"\``] : []),
     ...(entry.grass !== undefined ? [`\`"grass"\` exactly as below`] : []),
   ];
-  return picked.length === 0 ? "" : ` The person picked ${picked.join(" and ")}: your entry must carry ${picked.length === 1 ? "it" : "them"} unchanged.`;
+  const style = picked.length === 0 ? "" : ` The person picked ${picked.join(" and ")}: your entry must carry ${picked.length === 1 ? "it" : "them"} unchanged.`;
+  const shots =
+    entry.shotsBy === "person" && (entry.shots?.length ?? 0) > 0
+      ? ` The person directed the camera themselves in the editor's Shot list (\`"shotsBy": "person"\`): carry \`"shots"\` exactly as below and \`"shotsBy": "person"\` unchanged, and say in your summary that you kept their shots. Only when a note inside the moment asks you to redo the camera (for example "redo the camera", "change the shots", "new angles") write your own \`"shots"\` instead, leave out \`"shotsBy"\`, and say so.`
+      : "";
+  return style + shots;
 };
 
 export const writeBrief = (args: {

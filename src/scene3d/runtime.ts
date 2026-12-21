@@ -1,6 +1,6 @@
 import type { ClipEdit } from "../../shared/clip-edit";
-import { sceneFor, type Scene3d } from "../../shared/clip-scene3d";
-import { prepareMoment, sceneStateAt, type Prepared, type SceneState } from "../../shared/clip-scene3d-state";
+import { beatAt, localAtScene, orbitSeconds, sceneFor, type CameraShot, type Scene3d } from "../../shared/clip-scene3d";
+import { prepareMoment, sceneStateAt, shotCamera, type Prepared, type SceneState } from "../../shared/clip-scene3d-state";
 import type { GrassLook } from "../../shared/clip-grass";
 import type { ClipTracking } from "../../shared/clip-tracking";
 import type { Moment } from "../../shared/clip-timeline";
@@ -98,6 +98,32 @@ export class Moments3d {
     });
     this.prepared.set(key, { key: version, items: this.edit.items, time: this.edit.time, prepared });
     return prepared;
+  }
+
+  /**
+   * A still of one shot (the editor's Shot list thumbnails): the moment at
+   * the shot's time seen through that shot's camera, the overlay hidden. An
+   * orbit is shown half way round. Null before the clip edit is loaded.
+   */
+  shotStill(from: number, to: number, shot: CameraShot): SceneState | null {
+    const prepared = this.preparedFor(from, to);
+    if (prepared === null) return null;
+    const local = localAtScene(prepared.beats, Math.min(to, Math.max(from, shot.t)));
+    const state = sceneStateAt(prepared, beatAt(prepared.beats, local));
+    const camera = shotCamera(prepared, shot, { previous: state.pose, local });
+    const at = shot.shot === "orbit" ? local + orbitSeconds(shot.duration) / 2 : local;
+    return { ...state, pose: camera.at(state.scene, at), effect: null, hud: 0, alpha: 1 };
+  }
+
+  /** Who and what a shot can frame inside a moment: its tracked people (their scene label, else the track id) and its drawings on the pitch. */
+  shotTargets(from: number, to: number): { people: { track: number; label: string }[]; drawings: { id: string; kind: string; text: string | null }[] } {
+    const prepared = this.preparedFor(from, to);
+    if (prepared === null) return { people: [], drawings: [] };
+    const people = prepared.people
+      .map((person) => ({ track: person.id, label: person.label ?? `#${person.id}`, named: person.label !== null }))
+      .sort((a, b) => Number(b.named) - Number(a.named) || a.track - b.track)
+      .map(({ track, label }) => ({ track, label }));
+    return { people, drawings: prepared.shotDrawings.map((drawing) => ({ id: drawing.id, kind: drawing.kind, text: drawing.text })) };
   }
 
   /** The scene state at a timeline moment, or null outside 3D moments. */
