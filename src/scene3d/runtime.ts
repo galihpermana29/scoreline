@@ -48,8 +48,21 @@ export type BallOverlay = {
   t: number;
   samples: { t: number; image: Vec2; detected: boolean }[];
   /** The keys near t: `state` says whether each lies on the grass, flies (in-air, solved on its flight) or is pending (in the air, its flight not known yet). */
-  keys: { index: number; t: number; image: Vec2 | null; height: number; state: "ground" | "air" | "pending" }[];
+  keys: {
+    index: number;
+    t: number;
+    image: Vec2 | null;
+    height: number;
+    state: "ground" | "air" | "pending";
+    /** An in-air key: how far the solved flight passes from the click (picture heights), and whether that is more than it should. */
+    residual?: number;
+    misfit?: boolean;
+    /** A ground key a flight passes over: how high (metres). */
+    midAir?: number;
+  }[];
   path: { t: number; image: Vec2; air: boolean }[];
+  /** The solved flights around t: where each comes down (on this frame's picture) and how high it gets. */
+  landings: { t: number; image: Vec2; peak: number }[];
   now: { image: Vec2; height: number; source: "key" | "with" | "tracked" } | null;
 };
 
@@ -256,7 +269,19 @@ export class Moments3d {
       if (Math.abs(key.t - t) > window) return [];
       const state = model.keyState(index);
       const height = state.kind === "air" ? state.height : model.height(key.t);
-      return [{ index, t: key.t, image: key.image ?? seen(key.at, height), height, state: state.kind }];
+      const extra =
+        state.kind === "air" && state.residual !== undefined
+          ? { residual: state.residual, ...(state.misfit === true ? { misfit: true } : {}) }
+          : state.kind === "ground" && state.midAir !== undefined
+            ? { midAir: state.midAir }
+            : {};
+      return [{ index, t: key.t, image: key.image ?? seen(key.at, height), height, state: state.kind, ...extra }];
+    });
+    const landings = model.arcs.flatMap((arc) => {
+      const flight = arc.flight;
+      if (flight === undefined || flight.landing === null || flight.kick > t + window || flight.end < t - window) return [];
+      const image = seen(flight.landing, 0);
+      return image === null ? [] : [{ t: flight.end, image, peak: arc.peak }];
     });
     const path: BallOverlay["path"] = [];
     // The Ball mode reaches a little before the 3D bar (a long ball kicked just before it).
@@ -274,7 +299,7 @@ export class Moments3d {
     const image = at === null ? null : seen(at, height);
     const keysSpan = model.keys.length > 0 && t >= model.keys[0]!.t - 1e-6 && t <= model.keys[model.keys.length - 1]!.t + 1e-6;
     const source = model.withAt(t) !== undefined ? "with" : keysSpan ? "key" : "tracked";
-    return { t, samples, keys, path, now: image === null ? null : { image, height, source } };
+    return { t, samples, keys, path, landings, now: image === null ? null : { image, height, source } };
   }
 
   /** The tracked people of a moment on the analysis frame nearest t: their picture boxes and how the scene names them. */

@@ -358,6 +358,7 @@ export const ballModelOf = (input: MomentInput): BallModel => {
     fps,
     mappingAt: (t) => groundMappingAt(input.edit, [tracking], t),
     aspect: input.aspect,
+    events: (entry?.events ?? []).map((event) => ({ t: event.t, kind: event.kind, by: event.by, ...(event.to !== undefined ? { to: event.to } : {}) })),
   });
 };
 

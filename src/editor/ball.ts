@@ -44,8 +44,7 @@ export const refusalMessage = (t: number, refusal: FlightRefusal): string => {
   const at = `The ball at ${formatSeconds(t)}`;
   if (refusal.reason === "too-high")
     return `${at} cannot be where you clicked: on its flight it would be ${Math.round(refusal.height ?? MAX_BALL_HEIGHT)} m up (higher than ${MAX_BALL_HEIGHT} m). Click the ball itself.`;
-  if (refusal.reason === "behind") return `${at} cannot be where you clicked: its flight lies behind the camera there. Click the ball itself.`;
-  return `${at} cannot be placed: the camera looks straight along its flight on this frame. Key a frame either side instead.`;
+  return `${at} cannot be where you clicked: its flight lies behind the camera there. Click the ball itself.`;
 };
 
 /**
@@ -223,8 +222,8 @@ export const settleAir = (ball: MomentBall): MomentBall => {
 export const withKeyAir = (ball: MomentBall, index: number, air: boolean): MomentBall => {
   const key = ball.ball[index];
   if (key === undefined) return ball;
-  const { air: _was, ...rest } = key;
-  const keys = ball.ball.map((other, at) => (at === index ? (air ? { ...rest, air: true as const } : rest) : other));
+  const { air: _was, touch: _touch, ...rest } = key;
+  const keys = ball.ball.map((other, at) => (at === index ? (air ? { ...rest, air: true as const, ...(key.touch === true ? { touch: true as const } : {}) } : rest) : other));
   if (air) return settleAir({ ...ball, ball: keys });
   const ballAir = ball.ballAir.flatMap((stretch) => {
     if (!(key.t > stretch.from + 1e-6 && key.t < stretch.to - 1e-6)) return [stretch];
@@ -241,3 +240,14 @@ export const withKeyAir = (ball: MomentBall, index: number, air: boolean): Momen
 };
 
 const round4 = (value: number): number => Math.round(value * 10000) / 10000;
+
+/**
+ * The ball key at `index` marked (or no longer marked) as a player touching the ball in the air there, a header or a
+ * volley: the flight ends at it and a new one starts from that point. Only a clicked key in the air can be a touch.
+ */
+export const withKeyTouch = (ball: MomentBall, index: number, touch: boolean): MomentBall => {
+  const key = ball.ball[index];
+  if (key === undefined || key.image === undefined) return ball;
+  const { touch: _was, ...rest } = key;
+  return { ...ball, ball: ball.ball.map((other, at) => (at === index ? (touch ? { ...rest, touch: true as const } : rest) : other)) };
+};

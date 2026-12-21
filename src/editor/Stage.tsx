@@ -849,6 +849,18 @@ const BallLayer = ({ ball, size, toPx }: { ball: BallStage; size: Size; toPx: (p
             );
           })()
         : null}
+      {(overlay?.landings ?? []).map((landing) => {
+        // Where a solved flight comes down: a cross on the grass with the flight's peak.
+        const [x, y] = toPx(landing.image);
+        return (
+          <g key={`l${landing.t}`} className="ce-ball-landing">
+            <path d={`M${x - 7} ${y - 7}L${x + 7} ${y + 7}M${x - 7} ${y + 7}L${x + 7} ${y - 7}`} />
+            <text x={x + 11} y={y + 4}>
+              lands · {landing.peak.toFixed(1)} m high
+            </text>
+          </g>
+        );
+      })}
       {(overlay?.keys ?? []).map((key) => {
         if (key.image === null) return null;
         const [x, y] = toPx(key.image);
@@ -860,16 +872,20 @@ const BallLayer = ({ ball, size, toPx }: { ball: BallStage; size: Size; toPx: (p
           <g
             key={`k${key.index}`}
             data-ballkey={here ? key.index : undefined}
-            className={`ce-ball-key is-${key.state}${selected ? " is-selected" : ""}${here ? " is-here" : ""}`}
+            className={`ce-ball-key is-${key.state}${selected ? " is-selected" : ""}${here ? " is-here" : ""}${key.misfit === true || key.midAir !== undefined ? " is-flagged" : ""}`}
           >
             {here ? <circle className="ce-ball-key-hit" cx={x} cy={y} r={10} /> : null}
             <circle className="ce-ball-key-dot" cx={x} cy={y} r={selected ? 6 : 4.5} />
             {here && key.state === "air" ? (
-              <text className="ce-ball-key-label" x={x + 10} y={y - 8}>
-                {key.height.toFixed(1)} m
+              <text className="ce-ball-key-label" x={x + 10} y={y - 16}>
+                {key.height.toFixed(1)} m{key.residual !== undefined ? ` · ${Math.round(key.residual * 1080)} px` : ""}
+              </text>
+            ) : here && key.midAir !== undefined ? (
+              <text className="ce-ball-key-label" x={x + 10} y={y - 16}>
+                flight {key.midAir.toFixed(1)} m above
               </text>
             ) : here && key.state === "pending" ? (
-              <text className="ce-ball-key-label" x={x + 10} y={y - 8}>
+              <text className="ce-ball-key-label" x={x + 10} y={y - 16}>
                 ? m
               </text>
             ) : null}

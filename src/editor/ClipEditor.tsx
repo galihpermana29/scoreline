@@ -555,7 +555,8 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
     if (key === undefined || (key.air !== true && !inAirStretch(ball, key.t))) return;
     const state = moments3d.resolveBall(range.from, range.to, ball).states[index];
     if (state?.kind === "air") {
-      flash(`In the air: ${state.height.toFixed(1)} m up`);
+      const off = state.residual === undefined ? "" : `, the flight passes ${Math.round(state.residual * 1080)} px from your click${state.misfit === true ? " (more than it should: is the click on the ball?)" : ""}`;
+      flash(`In the air: ${state.height.toFixed(1)} m up${off}`);
       return;
     }
     const needs = flightNeeds(ball, key.t) ?? "both";

@@ -1,9 +1,9 @@
 import { useState, type ReactNode } from "react";
 import { round3 } from "../../shared/clip-edit";
-import { BALL_LEAD, MAX_PEAK } from "../../shared/clip-ball";
+import { BALL_LEAD, MAX_PEAK, type Flight } from "../../shared/clip-ball";
 import type { MomentBall } from "../../shared/clip-scene3d";
 import type { Moments3d } from "../scene3d/runtime";
-import { FLIGHT_HINTS, flightNeeds, inAirStretch, MIN_STRETCH, withKeyAir, withStretch, type BallPart, type BallPick } from "./ball";
+import { FLIGHT_HINTS, flightNeeds, inAirStretch, MIN_STRETCH, withKeyAir, withKeyTouch, withStretch, type BallPart, type BallPick } from "./ball";
 import type { Selection } from "./editState";
 import type { Range } from "./povs";
 import { formatTime } from "./Timeline";
@@ -72,6 +72,47 @@ const PlayerSelect = ({ moments3d, range, value, onChange }: { moments3d: Moment
       ))}
     </select>
   );
+};
+
+/** A player as the panel names them: the scene's name and track id, or the track id alone. */
+const playerName = (moments3d: Moments3d, range: Range, track: number): string => {
+  const person = moments3d.shotTargets(range.from, range.to).people.find((candidate) => candidate.track === track);
+  return person === undefined || person.label === `#${track}` ? `#${track}` : `${person.label} (#${track})`;
+};
+
+/** A picture residual (picture heights) in pixels of a 1080-line frame. */
+const pixels = (residual: number): number => Math.round(residual * 1080);
+
+/** How a solved flight came about, for the person: its kick, how it was solved, where it ends. */
+const flightStory = (flight: Flight, moments3d: Moments3d, range: Range): string => {
+  const who = (track: number) => playerName(moments3d, range, track);
+  const kick = flight.kicker === null ? `It leaves the ground at ${formatTime(flight.kick)}` : `${who(flight.kicker)} kicks it at ${formatTime(flight.kick)}`;
+  const aim =
+    flight.aim === null
+      ? ""
+      : flight.aim.by === "receiver" && flight.aim.track !== undefined
+        ? `${who(flight.aim.track)}, who receives it`
+        : flight.aim.by === "end"
+          ? "where you keyed it coming down"
+          : flight.aim.by === "touch"
+            ? "the touch you keyed"
+            : "the ball on the ground at the stretch's end";
+  const drag = flight.segments.some((segment) => segment.drag > 0) ? " with air drag" : "";
+  const solved =
+    flight.fit === "clicks"
+      ? `The flight is a ball's under gravity${drag}, solved from the ${flight.clicks === 1 ? "click" : `${flight.clicks} clicks`} on the ball in the air.`
+      : flight.fit === "aimed"
+        ? `With fewer than two clicks on the ball in the air, the flight is aimed at ${aim}. Click the ball in flight on two frames or more to solve it from the footage.`
+        : `No ball's flight through this camera meets the clicks closely, so the flight is solved from them ${aim === "" ? "as closely as it can" : `together with ${aim}`}.`;
+  const touches = flight.segments.length - 1;
+  const headed = touches > 0 ? ` A player touches it in the air ${touches === 1 ? "once" : `${touches} times`} (a header or a volley); each starts a new flight from there.` : "";
+  const end =
+    flight.landing !== null
+      ? ` It comes down at ${flight.landing[0].toFixed(1)}, ${flight.landing[1].toFixed(1)} m at ${formatTime(flight.end)}.`
+      : flight.endsBy === "player"
+        ? ` A player takes it at ${formatTime(flight.end)}.`
+        : ` A player touches it at ${formatTime(flight.end)}.`;
+  return `${kick}. ${solved}${headed}${end} The drawing bends a little off the flight to meet each click (the broadcast camera's own error).`;
 };
 
 /** The times a ball stretch may take: the moment, and the BALL_LEAD before it (a long ball's kick just before the 3D bar). */
@@ -196,7 +237,18 @@ export const BallPartPanel = ({ moment, part, index, ball, moments3d, seek, sele
             : state.kind === "air"
               ? `in the air ${state.height.toFixed(1)} m above ${at[0].toFixed(1)}, ${at[1].toFixed(1)} m`
               : `on the pitch at ${at[0].toFixed(1)}, ${at[1].toFixed(1)} m`}
+          {state.kind === "air" && state.residual !== undefined ? ` · ${pixels(state.residual)} px off the flight` : ""}
         </p>
+        {state.kind === "air" && state.misfit === true ? (
+          <p className="ce-help is-pending" role="status">
+            The solved flight passes {pixels(state.residual ?? 0)} px from this click, more than a ball's flight through this camera should miss by. Check the click is on the ball; if a player headed or volleyed it here, turn Touch on.
+          </p>
+        ) : null}
+        {state.kind === "ground" && state.midAir !== undefined ? (
+          <p className="ce-help is-pending" role="status">
+            The flight passes {state.midAir.toFixed(1)} m above this key: by the clicks on the ball in the air, it was not on the grass here. Turn In the air on, or move the key to where the ball comes down.
+          </p>
+        ) : null}
         {needs !== null ? (
           <p className="ce-help is-pending" role="status">
             In the air: {FLIGHT_HINTS[needs]}. Until then this key is kept but draws nothing.
@@ -205,8 +257,8 @@ export const BallPartPanel = ({ moment, part, index, ball, moments3d, seek, sele
         <p className="ce-help">
           {key.image === undefined
             ? "The director agent's key: the ball's spot on the ground."
-            : state.kind === "air" && key.air === true && flight !== undefined
-              ? `Clicked on the ball in flight from ${formatTime(flight.from)} to ${formatTime(flight.to)}: the ball sits where that point's camera ray meets the flight's upright plane between its two ends, ${state.height.toFixed(1)} m up; its spot is the grass beneath it.`
+            : state.kind === "air" && flight?.flight !== undefined
+              ? `Clicked on the ball in flight from ${formatTime(flight.from)} to ${formatTime(flight.to)}: the flight is solved from the kick and every click under gravity, and passes ${state.residual === undefined ? "near" : `${pixels(state.residual)} px from`} this one, ${state.height.toFixed(1)} m up.`
               : state.kind === "air"
                 ? `Clicked on the footage inside an air stretch: the ball sits on the arc where that point's camera ray reaches its height (${state.height.toFixed(1)} m up); its spot is the grass beneath it.`
                 : state.kind === "pending"
@@ -231,6 +283,26 @@ export const BallPartPanel = ({ moment, part, index, ball, moments3d, seek, sele
             </span>
             <span className="ce-field-hint">
               {flying ? "Off: the ball touches the grass here (a landing or a bounce)." : "On the grass. On: the ball was in the air here (a lofted ball over the stands is found that way by itself)."}
+            </span>
+          </label>
+        ) : null}
+        {key.image !== undefined && flying ? (
+          <label className="ce-field">
+            <span className="ce-field-label">Touch</span>
+            <span className="ce-field-control">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={key.touch === true}
+                aria-label="A player touches the ball in the air at this key"
+                className={`ce-switch${key.touch === true ? " is-on" : ""}`}
+                onClick={() => report(ball.write(moment, withKeyTouch(current, index, key.touch !== true), { persist: true, select: { kind: "ball", moment, part: "key", index } }))}
+              >
+                <span />
+              </button>
+            </span>
+            <span className="ce-field-hint">
+              {key.touch === true ? "A header or volley here: the ball starts a new flight from this point." : "On: a player heads or volleys the ball here, and it starts a new flight."}
             </span>
           </label>
         ) : null}
@@ -298,17 +370,15 @@ export const BallPartPanel = ({ moment, part, index, ball, moments3d, seek, sele
     <div className="ce-panel">
       {head("Ball in the air", remove)}
       <p className="ce-stat">
-        {formatTime(stretch.from)} to {formatTime(stretch.to)} · {(arc?.knots !== undefined ? arc.peak : shown).toFixed(1)} m high
+        {formatTime(stretch.from)} to {formatTime(stretch.to)} · {(arc?.flight !== undefined ? arc.peak : shown).toFixed(1)} m high
+        {arc?.flight?.landing != null ? ` · lands at ${arc.flight.landing[0].toFixed(1)}, ${arc.flight.landing[1].toFixed(1)} m` : ""}
       </p>
-      <p className="ce-help">
-        The ball flies an arc between these times, its shadow on the grass below it. Keys clicked inside it sit on the arc where they line up with the footage.
-      </p>
-      {arc?.knots !== undefined ? (
-        <p className="ce-help">
-          Its height comes from the {arc.knots.length - 2 === 1 ? "key" : `${arc.knots.length - 2} keys`} clicked on the ball in flight: each sits where its camera ray meets the flight's
-          upright plane between {formatTime(stretch.from)} and {formatTime(stretch.to)}, and the ball flies a ball's curve through them (highest {arc.peak.toFixed(1)} m).
-        </p>
+      {arc?.flight !== undefined ? (
+        <p className="ce-help">{flightStory(arc.flight, moments3d, range)}</p>
       ) : (
+        <p className="ce-help">The ball flies an arc between these times, its shadow on the grass below it. Click the ball in flight inside it to solve its real flight from the footage.</p>
+      )}
+      {arc?.flight !== undefined ? null : (
         <>
           <label className="ce-field">
             <span className="ce-field-label">Height</span>

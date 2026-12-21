@@ -1992,6 +1992,33 @@ kbd {
   fill: #ff9f0a;
 }
 
+/* A key the solved flight disagrees with (a click it passes far from, a ground key it flies over): orange. */
+.ce-ball-key.is-flagged .ce-ball-key-dot {
+  stroke: #ff9f0a;
+}
+
+.ce-ball-key.is-flagged .ce-ball-key-label {
+  fill: #ff9f0a;
+}
+
+/* Where a solved flight comes down. */
+.ce-ball-landing path {
+  fill: none;
+  stroke: #ffffff;
+  stroke-width: 2;
+  stroke-linecap: round;
+  filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.95));
+}
+
+.ce-ball-landing text {
+  fill: #ffffff;
+  font: 600 11px/1 var(--font);
+  paint-order: stroke;
+  stroke: rgba(0, 0, 0, 0.85);
+  stroke-width: 3px;
+  pointer-events: none;
+}
+
 .ce-ball-key-hit {
   fill: transparent;
   pointer-events: all;
