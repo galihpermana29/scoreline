@@ -158,7 +158,7 @@ export type LibraryClip = {
   clip: { startAt: string; endAt: string; durationSeconds: number };
   sizeBytes: number;
   /** The edited video rendered from the clip edit, when there is one. `stale`: the edit changed since. */
-  edited?: { sizeBytes: number; renderedAt: string; stale: boolean } | null;
+  edited?: { sizeBytes: number; renderedAt: string; stale: boolean; notes?: boolean } | null;
 };
 
 export type ClipListing = { clips: LibraryClip[]; totalBytes: number };
@@ -220,6 +220,17 @@ export const editedFileName = (clip: LibraryClip): string => clipFileName(clip).
 
 export const editedDownloadUrl = (clip: LibraryClip): string =>
   `${editedVideoUrl(clip.id)}?download=${encodeURIComponent(editedFileName(clip))}`;
+
+/**
+ * Save to device with its notes (ticket scl-7rb.16): one `.zip` holding the
+ * edited video and the notes JSON the render wrote beside it, both under the
+ * edited video's readable name.
+ */
+export const editedNotesZipUrl = (clip: LibraryClip): string =>
+  `${editedVideoUrl(clip.id)}/zip?download=${encodeURIComponent(editedFileName(clip).replace(/\.mp4$/, ""))}`;
+
+/** The edited video's notes JSON alone. */
+export const editedNotesUrl = (id: string): string => `${editedVideoUrl(id)}/notes`;
 
 /** Removes the edited video alone; the clip and its clip edit stay. */
 export const deleteEditedVideo = async (id: string): Promise<void> => {

@@ -315,6 +315,13 @@ export type MomentScene = {
    * behind a goal, else `fly`).
    */
   transition?: { fade?: number; fly?: number; out?: ShotTransition };
+  /**
+   * The director agent's closing words for this entry: what it did and
+   * decided, and its answers to the person's notes (ticket scl-7rb.16). The
+   * server stores it when an agent run finishes; the agent never writes it,
+   * and a new run replaces it. The edited video's notes carry it.
+   */
+  summary?: string;
 };
 
 export const SCENE_LOOKS = ["grey", "grass", "studio"] as const;
@@ -850,6 +857,8 @@ export type SceneProblem = { path: string; message: string };
 
 const COLOR = /^#[0-9a-fA-F]{6}$/;
 const MAX_TEXT = 120;
+/** The longest director summary an entry keeps (`summary`). */
+export const MAX_SUMMARY = 8000;
 
 type Ctx = { problems: SceneProblem[]; duration: number | null };
 
@@ -993,7 +1002,7 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
     ctx,
     value,
     path,
-    ["from", "to", "title", "header", "teams", "identities", "corrections", "events", "callouts", "rings", "measurements", "metrics", "camera", "shots", "shotsBy", "ballBy", "pacing", "marks", "hideDrawings", "inset", "panel", "look", "players", "grass", "transition"],
+    ["from", "to", "title", "header", "teams", "identities", "corrections", "events", "callouts", "rings", "measurements", "metrics", "camera", "shots", "shotsBy", "ballBy", "pacing", "marks", "hideDrawings", "inset", "panel", "look", "players", "grass", "transition", "summary"],
     "a 3D moment",
   );
   const from = time(ctx, value["from"], `${path}.from`);
@@ -1008,6 +1017,9 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
   if (!optional(value["header"])) list(ctx, value["header"], `${path}.header`, 6)?.forEach((entry, index) => text(ctx, entry, `${path}.header[${index}]`, true));
   if (value["inset"] !== undefined && typeof value["inset"] !== "boolean") ctx.problems.push({ path: `${path}.inset`, message: "must be true or false" });
   if (value["panel"] !== undefined && typeof value["panel"] !== "boolean") ctx.problems.push({ path: `${path}.panel`, message: "must be true or false" });
+  if (value["summary"] !== undefined && (typeof value["summary"] !== "string" || value["summary"].length > MAX_SUMMARY)) {
+    ctx.problems.push({ path: `${path}.summary`, message: `must be a string of at most ${MAX_SUMMARY} characters` });
+  }
   if (value["look"] !== undefined) oneOf(ctx, value["look"], `${path}.look`, SCENE_LOOKS);
   if (value["players"] !== undefined) oneOf(ctx, value["players"], `${path}.players`, PLAYER_STYLES);
   const grass = value["grass"];

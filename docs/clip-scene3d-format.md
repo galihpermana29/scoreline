@@ -39,6 +39,7 @@ It works in its own folder outside the Clip library (`SCORELINE_DIRECTOR_DIR`, d
 It has only `curl` (against this server, one plain command at a time), Read, Write and Edit; no MCP servers, plugins or user settings (`--safe-mode`); a time limit (`SCORELINE_DIRECTOR_MINUTES`, default 20) and a spending cap (`SCORELINE_DIRECTOR_BUDGET_USD`, default 5).
 The command is `SCORELINE_CLAUDE` (default `claude`) and the model `SCORELINE_DIRECTOR_MODEL` (default `opus`); when the command cannot be run the editor shows the agent as unavailable and the scene can still be written by hand.
 A run fails unless the agent actually saved an entry for its moment.
+When it succeeds, the server keeps the agent's closing words in that entry as `summary` (below), so they travel with the edited video's notes (`docs/clip-edited-notes-format.md`).
 Deleting the clip stops its run and deletes its workspaces.
 
 ## Units
@@ -90,6 +91,7 @@ Entries must not overlap each other.
 | `look` | `"grey"`, `"grass"` or `"studio"` | The 3D world (below). Default `"grey"`: a dark-grey analysis pitch. `"grass"`: the pitch in the clip's own grass. `"studio"`: the earlier dark-navy dashboard world. The editor's Look picker on each 3D moment writes it. |
 | `players` | `"solid"` or `"stick"` | How the players are drawn (below). Default `"solid"`: rigged 3D footballers in their kits. `"stick"`: the earlier stick figures from the tracked skeletons. The editor's Players picker on each 3D moment writes it. |
 | `grass` | `{base, stripe, axis, width, phase}` | Overrides of the grass measured from the footage (below); any field, the rest stays measured. Only the `"grass"` look draws it. Leave it out unless the measured grass is wrong. |
+| `summary` | string (at most 8000 characters) | The director agent's closing words for this entry: what it did and decided, and its answers to the person's notes. Written by the server when an agent run finishes, never by the agent (the brief leaves it out of the entry it shows); the next run replaces it. Nothing draws it; the edited video's notes carry it. |
 | `transition` | `{fade, fly, out}` | `fade`: seconds of the cross-fade (0.1 to 2, default 0.5). `fly`: seconds of the moves from and back to the broadcast camera (0.3 to 5; default by the move, see Camera). `out`: how the camera returns to the broadcast camera (`fly`, `whip`, `zoom-blur`, `cut`, `dissolve`; default `whip` from behind a goal, else `fly`). |
 
 ### Teams

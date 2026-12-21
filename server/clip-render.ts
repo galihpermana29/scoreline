@@ -40,10 +40,11 @@
 
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
-import { readFile, rename, stat, unlink } from "node:fs/promises";
+import { readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Resvg } from "@resvg/resvg-js";
 import type { ClipEdit } from "../shared/clip-edit.js";
+import { buildEditedNotes, type NotesClip } from "../shared/clip-edited-notes.js";
 import { CLIP_FONT_FAMILY, renderScene, type Lens, type Scene } from "../shared/clip-scene.js";
 import type { Scene3d } from "../shared/clip-scene3d.js";
 import { insetRect } from "../shared/clip-scene3d-state.js";
@@ -67,10 +68,12 @@ export type RenderStart = { kind: "started"; status: RenderStatus } | { kind: "b
 export type RenderLibrary = {
   readEdit: (id: string) => Promise<{ edit: ClipEdit; saved: boolean } | null>;
   readScene3d: (id: string) => Promise<{ scene: Scene3d; saved: boolean } | null>;
-  describe: (id: string) => Promise<{ channel: { label: string | null } } | null>;
+  describe: (id: string) => Promise<NotesClip | null>;
   videoPath: (id: string) => string;
   editPath: (id: string) => string;
   editedPath: (id: string) => string;
+  /** The edited video's notes (`<id>.edited.json`, ticket scl-7rb.16). */
+  editedNotesPath: (id: string) => string;
   trackingPath: (id: string) => string;
   scene3dPath: (id: string) => string;
 };
@@ -499,6 +502,9 @@ const sourceFrameIndex = (moment: Moment, timeline: Timeline, fps: number): numb
 /** The hidden part file a render writes before it is renamed into place. */
 export const renderPartPath = (libraryDir: string, id: string): string => join(libraryDir, `.${id}.edited.part.mp4`);
 
+/** The hidden part file of the edited video's notes, renamed into place with the video. */
+export const notesPartPath = (libraryDir: string, id: string): string => join(libraryDir, `.${id}.edited.part.json`);
+
 /**
  * Renders the clip's saved edit (or the starter: the trimmed clip as is)
  * into `<id>.edited.mp4`. Runs inside the job process (server/job-worker.ts),
@@ -517,10 +523,16 @@ export const renderEditedVideo = async (
   if (found === null) throw new Error("No such clip.");
   const edit = found.edit;
   const scene = (await library.readScene3d(id))?.scene ?? null;
+  // The notes describe exactly what this render draws: the documents and the tracking as read now.
+  const notesTracking = await readFile(library.trackingPath(id), "utf8").then(
+    (text) => JSON.parse(text) as ClipTracking,
+    () => null,
+  );
   const rasterise = () => createOverlayRasteriser(config.fontFile);
   const startedAt = Date.now();
   const input = library.videoPath(id);
   const part = renderPartPath(config.libraryDir, id);
+  const notesPart = notesPartPath(config.libraryDir, id);
   const children: ChildProcessWithoutNullStreams[] = [];
   let three: ThreeSetup | null = null;
   control.cancel = () => {
@@ -617,12 +629,37 @@ export const renderEditedVideo = async (
     if (code !== 0) throw new Error(`ffmpeg could not encode the edited video: ${encoderErr.trim().slice(-400) || `exit ${code}`}`);
     await three?.page.close();
     three = null;
+    // The notes (ticket scl-7rb.16) are written beside the finished video, then both are renamed into place: the
+    // video first, so a reader never finds new notes over an old video; the notes carry the video's size, and the
+    // library offers them only while that size matches.
+    // Notes that cannot be built never cost the video: it lands without them, and the previous render's are removed.
+    let wroteNotes = false;
+    try {
+      const clip = await library.describe(id);
+      if (clip === null) throw new Error("No such clip.");
+      const notes = buildEditedNotes({
+        clip,
+        video: { file: `${id}.edited.mp4`, sizeBytes: (await stat(part)).size, width, height, fps, renderedAt: new Date().toISOString() },
+        edit,
+        scene,
+        tracking: notesTracking,
+      });
+      await writeFile(notesPart, `${JSON.stringify(notes, null, 2)}\n`, "utf8");
+      wroteNotes = true;
+    } catch (error) {
+      console.error(`${new Date().toISOString()} the edited video's notes could not be written for ${id}: ${error instanceof Error ? error.stack ?? error.message : String(error)}`);
+    }
+    if (control.cancelled) throw new Error("cancelled");
     await rename(part, library.editedPath(id));
+    const notesLanded = wroteNotes && (await rename(notesPart, library.editedNotesPath(id)).then(() => true, () => false));
+    // Never leave the previous render's notes beside the new video.
+    if (!notesLanded) await unlink(library.editedNotesPath(id)).catch(() => undefined);
     return { totalFrames, durationSeconds: Math.round(timeline.duration * 1000) / 1000, renderSeconds: Math.round((Date.now() - startedAt) / 100) / 10 };
   } catch (error) {
     for (const child of children) child.kill("SIGKILL");
     await three?.page.close();
     await unlink(part).catch(() => undefined);
+    await unlink(notesPart).catch(() => undefined);
     throw error;
   }
 };
@@ -694,6 +731,7 @@ export const createRenderer = (config: RendererConfig, library: RenderLibrary) =
       async (error: unknown) => {
         // A killed process cannot clean up after itself: its part file goes here.
         await unlink(renderPartPath(config.libraryDir, id)).catch(() => undefined);
+        await unlink(notesPartPath(config.libraryDir, id)).catch(() => undefined);
         if (child.killed || jobs.get(id) !== job) {
           if (jobs.get(id) === job) jobs.delete(id);
           return;

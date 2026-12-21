@@ -35,7 +35,7 @@ import { basename, join } from "node:path";
 import { describeShows, groundDrawings, groundPointsAt, toPitchFor, type DrawingTimes, type GroundDrawing, type SkippedDrawing } from "../shared/clip-drawings3d.js";
 import { calibrationsOf, clamp, freezesAt, type ClipEdit } from "../shared/clip-edit.js";
 import type { Vec2 } from "../shared/clip-pitch.js";
-import { footageFreezesIn, momentBeats, momentFreezes, SAME_INSTANT, sceneFor, type MomentScene, type Scene3d } from "../shared/clip-scene3d.js";
+import { footageFreezesIn, MAX_SUMMARY, momentBeats, momentFreezes, SAME_INSTANT, sceneFor, type MomentScene, type Scene3d } from "../shared/clip-scene3d.js";
 import { sliceTracking, type ClipTracking } from "../shared/clip-tracking.js";
 import { buildTimeline } from "../shared/clip-timeline.js";
 import type { ClipDescription } from "./recorder.js";
@@ -82,6 +82,7 @@ export type DirectLibrary = {
   describe: (id: string) => Promise<ClipDescription | null>;
   readEdit: (id: string) => Promise<{ edit: ClipEdit; saved: boolean } | null>;
   readScene3d: (id: string) => Promise<{ scene: Scene3d; saved: boolean } | null>;
+  writeScene3d: (id: string, value: unknown) => Promise<{ kind: "saved" } | { kind: "invalid"; problems: { path: string; message: string }[] } | { kind: "no-clip" }>;
   trackingPath: (id: string) => string;
   scene3dPath: (id: string) => string;
 };
@@ -466,6 +467,12 @@ const drawingLines = (brief: DrawingsBrief): string[] => {
 
 const describeNote = (note: ClipEdit["notes"][number]): string => `- at ${note.t} s: "${note.text}"${note.tags.length > 0 ? ` (tags: ${note.tags.join(", ")})` : ""}`;
 
+/** An entry as the brief shows it: without the previous run's summary, which the server keeps and the agent never writes. */
+const withoutSummary = (entry: MomentScene): MomentScene => {
+  const { summary: _summary, ...rest } = entry;
+  return rest;
+};
+
 /** The brief the agent starts from: the clip, the moment, the person's notes, the API. */
 /** The brief's reminder of what the person set in the editor (look, players, their shot list, their ball), which the new entry must carry unchanged. */
 const keptStyle = (entry: MomentScene): string => {
@@ -563,7 +570,7 @@ export const writeBrief = (args: {
     "",
     existing === undefined
       ? "- No scene entry for this moment yet: it plays with defaults (every tracked person, the ball, a default camera)."
-      : `- A scene entry already exists for this moment (below). Replace it with a better one; keep what is right in it.${keptStyle(existing)}\n\n\`\`\`json\n${JSON.stringify(existing, null, 1)}\n\`\`\``,
+      : `- A scene entry already exists for this moment (below). Replace it with a better one; keep what is right in it.${keptStyle(existing)}\n\n\`\`\`json\n${JSON.stringify(withoutSummary(existing), null, 1)}\n\`\`\``,
     "",
     "## Files here",
     "",
@@ -814,6 +821,8 @@ export const createDirectorJobs = (config: DirectorConfig, library: DirectLibrar
       if (after === null || (before !== null && after.mtimeMs <= before.mtimeMs) || entry === undefined) {
         throw new Error("The agent finished without saving a scene entry for this moment.");
       }
+      // 5. Its closing words stay with the entry it wrote (the edited video's notes carry them).
+      await keepSummary(id, saved!, entry, outcome.summary);
       const result: Extract<DirectStatus["job"], { state: "done" }> = {
         state: "done",
         range,
@@ -833,6 +842,22 @@ export const createDirectorJobs = (config: DirectorConfig, library: DirectLibrar
       if (workspace !== null) await writeFile(join(workspace, "result.json"), `${JSON.stringify(job.status, null, 2)}\n`).catch(() => undefined);
       console.error(`${new Date().toISOString()} directing failed for ${id} ${range.from}-${range.to}: ${message}`);
     }
+  };
+
+  /**
+   * Stores the agent's summary in the entry it saved (`summary`, ticket
+   * scl-7rb.16). A summary that no longer validates (too long) is cut to the
+   * limit; a write that still fails is logged and the run stays done - the
+   * scene the agent wrote is what matters.
+   */
+  const keepSummary = async (id: string, scene: Scene3d, entry: MomentScene, summary: string): Promise<void> => {
+    const words = summary.trim();
+    const kept = words.length > MAX_SUMMARY ? `${words.slice(0, MAX_SUMMARY - 1)}…` : words;
+    const next = { ...entry };
+    if (kept === "") delete next.summary;
+    else next.summary = kept;
+    const outcome = await library.writeScene3d(id, { ...scene, moments: scene.moments.map((candidate) => (candidate === entry ? next : candidate)) });
+    if (outcome.kind !== "saved") console.error(`${new Date().toISOString()} could not keep the director's summary for ${id}: ${JSON.stringify(outcome)}`);
   };
 
   /** Starts directing one 3D moment of the clip edit (`range` must be one). */

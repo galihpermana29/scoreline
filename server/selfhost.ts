@@ -34,7 +34,10 @@
  *     /api/clips/<id>/render starts rendering the clip edit into the edited
  *     video `<id>.edited.mp4`, GET reports idle | running (progress) | done
  *     | failed; GET /api/clips/<id>/edited streams it (Range, `?download=`),
- *     DELETE /api/clips/<id>/edited removes it alone; `frame?edit=1` (with
+ *     DELETE /api/clips/<id>/edited removes it with its notes; GET
+ *     /api/clips/<id>/edited/notes answers the notes JSON the render wrote
+ *     beside it (ticket scl-7rb.16) and /edited/zip both as one `.zip`
+ *     (`?download=<name>`); `frame?edit=1` (with
  *     `t=` source seconds or `out=` edited-video seconds) is a still with
  *     the camera and drawings applied by the render's own compositor;
  *   - the tracking (ticket scl-99s.1, server/clip-track.ts,
@@ -94,7 +97,7 @@ import { once } from "node:events";
 import { configEndpoint, probePlayerEndpoint, resolveRedirectEndpoint } from "./endpoints.js";
 import { workerRouter } from "./media-worker.js";
 import { createRecorder, recorderConfigFrom, type ClipOutcome, type ClipRequest } from "./recorder.js";
-import { createClipLibrary, isPackageId, safeDownloadName } from "./clip-library.js";
+import { createClipLibrary, isPackageId, safeDownloadBase, safeDownloadName } from "./clip-library.js";
 import { createRenderer } from "./clip-render.js";
 import { createTrackingJobs, modelsDirFrom, MOMENT_MARGIN, type TrackResult } from "./clip-track.js";
 import { createTrackWorkerHub } from "./track-remote.js";
@@ -183,6 +186,8 @@ const CLIP_EDIT_ROUTE = /^\/api\/clips\/([^/]+)\/edit$/;
 const CLIP_FRAME_ROUTE = /^\/api\/clips\/([^/]+)\/frame$/;
 const CLIP_RENDER_ROUTE = /^\/api\/clips\/([^/]+)\/render$/;
 const CLIP_EDITED_ROUTE = /^\/api\/clips\/([^/]+)\/edited$/;
+/** The edited video's notes alone (`notes`) or zipped with the video (`zip`), ticket scl-7rb.16. */
+const CLIP_EDITED_NOTES_ROUTE = /^\/api\/clips\/([^/]+)\/edited\/(notes|zip)$/;
 const CLIP_TRACK_ROUTE = /^\/api\/clips\/([^/]+)\/track$/;
 const CLIP_TRACKING_ROUTE = /^\/api\/clips\/([^/]+)\/tracking$/;
 const CLIP_GRASS_ROUTE = /^\/api\/clips\/([^/]+)\/grass$/;
@@ -502,6 +507,25 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
       const download = new URL(url, "http://x").searchParams;
       const filename = download.has("download") ? (safeDownloadName(download.get("download")) ?? `${id}.mp4`) : null;
       await library.serveVideo(req, res, id, filename);
+      return;
+    }
+    const notesRoute = CLIP_EDITED_NOTES_ROUTE.exec(pathname);
+    if (notesRoute !== null) {
+      const id = notesRoute[1] ?? "";
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        res.setHeader("allow", "GET, HEAD");
+        json(res, 405, { message: "GET only." });
+        return;
+      }
+      if (!isPackageId(id)) {
+        json(res, 404, { message: "No such clip." });
+        return;
+      }
+      // While a render runs, the files on disk are the previous render's pair, still consistent.
+      const params = new URL(url, "http://x").searchParams;
+      const base = safeDownloadBase(params.get("download")) ?? `${id} edited`;
+      if (notesRoute[2] === "zip") await library.serveNotesZip(req, res, id, base);
+      else await library.serveNotes(req, res, id, params.has("download") ? `${base}.json` : null);
       return;
     }
     const editedRoute = CLIP_EDITED_ROUTE.exec(pathname);

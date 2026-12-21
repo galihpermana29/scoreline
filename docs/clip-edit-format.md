@@ -368,6 +368,10 @@ The Chromium is the newest one Playwright cached (`~/Library/Caches/ms-playwrigh
 It draws with SwiftShader (software WebGL), so the same document renders the same frames every time.
 A render with no 3D moment never starts a browser.
 
+Every render also writes the edited video's notes, `<id>.edited.json`, beside it: every drawing with its note, the free-standing notes, freezes, slow stretches, zoom keys and each 3D moment (its camera, story and the director agent's summary), all timed in seconds of the edited video and marked as made by the person or the agent.
+They are built from the exact documents the render drew, renamed into place with the video, and deleted with it; the Clips screen saves the video alone or the video plus notes as one zip.
+The format is `docs/clip-edited-notes-format.md`.
+
 The sound follows the picture:
 
 - normal stretches keep the clip's sound;

@@ -14,7 +14,11 @@
  *
  * The edited video (ticket scl-lvy.8) is `<id>.edited.mp4`, written by the
  * render (server/clip-render.ts): listed with its clip, streamed with Range
- * support like the clip itself, deleted on its own or with the clip.
+ * support like the clip itself, deleted on its own or with the clip. Its
+ * notes (ticket scl-7rb.16, docs/clip-edited-notes-format.md) are
+ * `<id>.edited.json`, written by the same render: served alone or zipped
+ * with the video, and deleted with it. Notes whose recorded video size no
+ * longer matches the edited video (an interrupted rename) are not offered.
  *
  * The tracking (ticket scl-99s.1, server/clip-track.ts) is
  * `<id>.tracking.json`, deleted with the clip.
@@ -28,21 +32,24 @@
  */
 
 import { createReadStream } from "node:fs";
+import type { Stats } from "node:fs";
 import { readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { starterEdit, validateClipEdit, type ClipEdit, type EditProblem } from "../shared/clip-edit.js";
 import { emptyScene3d, validateScene3d, type Scene3d, type SceneProblem } from "../shared/clip-scene3d.js";
 import { runProcess, type ClipDescription } from "./recorder.js";
+import { storedZip, zipLength, type ZipEntry } from "./zip.js";
 
 /** A package id as the recorder mints it: `20261219-013210-4425161-a1b2`. */
 const PACKAGE_ID = /^\d{8}-\d{6}-[A-Za-z0-9]{1,24}-[0-9a-f]{4}$/;
 
 export const isPackageId = (value: string): boolean => PACKAGE_ID.test(value);
 
-/** A clip's edited video, when one was rendered. `stale`: the clip edit changed after the render. */
-export type EditedVideo = { sizeBytes: number; renderedAt: string; stale: boolean };
+/** A clip's edited video, when one was rendered. `stale`: the clip edit changed after the render; `notes`: its notes JSON is there. */
+export type EditedVideo = { sizeBytes: number; renderedAt: string; stale: boolean; notes: boolean };
 
 export type LibraryEntry = ClipDescription & { edited: EditedVideo | null };
 
@@ -65,6 +72,7 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
   const descriptionPath = (id: string): string => join(libraryDir, `${id}.json`);
   const editPath = (id: string): string => join(libraryDir, `${id}.edit.json`);
   const editedPath = (id: string): string => join(libraryDir, `${id}.edited.mp4`);
+  const editedNotesPath = (id: string): string => join(libraryDir, `${id}.edited.json`);
   const trackingPath = (id: string): string => join(libraryDir, `${id}.tracking.json`);
   const scene3dPath = (id: string): string => join(libraryDir, `${id}.scene3d.json`);
 
@@ -228,6 +236,7 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
                 sizeBytes: sizes.get(editedName) ?? 0,
                 renderedAt: new Date(editedAt).toISOString(),
                 stale: Math.max(modified.get(`${id}.edit.json`) ?? 0, modified.get(`${id}.scene3d.json`) ?? 0) > editedAt,
+                notes: sizes.has(`${id}.edited.json`) && (await readNotes(id)) !== null,
               };
         clips.push({ ...description, sizeBytes: sizes.get(`${id}.mp4`) ?? description.sizeBytes, edited });
       } catch {
@@ -238,10 +247,26 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     return { clips, totalBytes };
   };
 
-  /** Removes every file of a package (video, description, edit, edited video, tracking, 3D scene); false when none existed. */
+  /**
+   * The edited video's notes as text, or null when there are none or they
+   * do not belong to the edited video on disk (their recorded size differs:
+   * a render that died between its two renames).
+   */
+  const readNotes = async (id: string): Promise<{ text: string; video: Stats } | null> => {
+    const [text, video] = await Promise.all([readFile(editedNotesPath(id), "utf8").catch(() => null), stat(editedPath(id)).catch(() => null)]);
+    if (text === null || video === null) return null;
+    try {
+      const parsed = JSON.parse(text) as { video?: { sizeBytes?: unknown } };
+      return parsed.video?.sizeBytes === video.size ? { text, video } : null;
+    } catch {
+      return null;
+    }
+  };
+
+  /** Removes every file of a package (video, description, edit, edited video and its notes, tracking, 3D scene); false when none existed. */
   const remove = async (id: string): Promise<boolean> => {
     const gone = await Promise.all(
-      [videoPath(id), descriptionPath(id), editPath(id), editedPath(id), trackingPath(id), scene3dPath(id)].map((file) =>
+      [videoPath(id), descriptionPath(id), editPath(id), editedPath(id), editedNotesPath(id), trackingPath(id), scene3dPath(id)].map((file) =>
         unlink(file).then(
           () => true,
           (error: NodeJS.ErrnoException) => {
@@ -254,15 +279,75 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     return gone.some(Boolean);
   };
 
-  /** Removes a clip's edited video alone (the clip and its edit stay); false when there was none. */
-  const removeEdited = async (id: string): Promise<boolean> =>
-    unlink(editedPath(id)).then(
-      () => true,
-      (error: NodeJS.ErrnoException) => {
-        if (error.code === "ENOENT") return false;
-        throw error;
-      },
+  /** Removes a clip's edited video and its notes (the clip and its edit stay); false when there was no edited video. */
+  const removeEdited = async (id: string): Promise<boolean> => {
+    const [video] = await Promise.all(
+      [editedPath(id), editedNotesPath(id)].map((file) =>
+        unlink(file).then(
+          () => true,
+          (error: NodeJS.ErrnoException) => {
+            if (error.code === "ENOENT") return false;
+            throw error;
+          },
+        ),
+      ),
     );
+    return video === true;
+  };
+
+  /** Answers the edited video's notes JSON (`filename`: as an attachment), or 404 when there are none. */
+  const serveNotes = async (req: IncomingMessage, res: ServerResponse, id: string, filename: string | null): Promise<void> => {
+    const text = (await readNotes(id))?.text ?? null;
+    res.setHeader("cache-control", "no-store");
+    if (text === null) {
+      res.statusCode = 404;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ message: "This clip's edited video has no notes; render it again to write them." }));
+      return;
+    }
+    const body = Buffer.from(text, "utf8");
+    res.statusCode = 200;
+    res.setHeader("content-type", "application/json; charset=utf-8");
+    res.setHeader("content-length", String(body.byteLength));
+    if (filename !== null) res.setHeader("content-disposition", contentDisposition(filename));
+    res.end(req.method === "HEAD" ? undefined : body);
+  };
+
+  /**
+   * Answers one `.zip` holding the edited video and its notes, named
+   * `<base>.mp4` and `<base>.json` inside (store-only: the video is already
+   * compressed), as an attachment `<base>.zip`; 404 without notes.
+   */
+  const serveNotesZip = async (req: IncomingMessage, res: ServerResponse, id: string, base: string): Promise<void> => {
+    const found = await readNotes(id);
+    res.setHeader("cache-control", "no-store");
+    if (found === null) {
+      res.statusCode = 404;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ message: "This clip's edited video has no notes; render it again to write them." }));
+      return;
+    }
+    const { text, video } = found;
+    // Opened now, so a render that renames a new video into place meanwhile does not change what this zip sends.
+    const videoStream = createReadStream(editedPath(id));
+    const entries: ZipEntry[] = [
+      { name: `${base}.mp4`, size: video.size, modified: video.mtime, open: () => videoStream },
+      { name: `${base}.json`, size: Buffer.byteLength(text, "utf8"), modified: video.mtime, open: () => Readable.from([Buffer.from(text, "utf8")]) },
+    ];
+    res.statusCode = 200;
+    res.setHeader("content-type", "application/zip");
+    res.setHeader("content-length", String(zipLength(entries)));
+    res.setHeader("content-disposition", contentDisposition(`${base}.zip`));
+    if (req.method === "HEAD") {
+      videoStream.destroy();
+      res.end();
+      return;
+    }
+    await pipeline(Readable.from(storedZip(entries)), res).catch(() => {
+      videoStream.destroy();
+      if (!res.destroyed) res.destroy();
+    });
+  };
 
   /**
    * Streams a clip's `.mp4` (or, with `which: "edited"`, its edited video),
@@ -324,6 +409,8 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     remove,
     removeEdited,
     serveVideo,
+    serveNotes,
+    serveNotesZip,
     describe,
     readEdit,
     writeEdit,
@@ -334,6 +421,7 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     videoPath,
     editPath,
     editedPath,
+    editedNotesPath,
     trackingPath,
     scene3dPath,
   };
@@ -370,18 +458,24 @@ const contentDisposition = (filename: string): string => {
 };
 
 /**
- * A readable, filesystem-safe download name the app proposed, or null: path
- * separators, control characters and reserved punctuation are dropped, and
- * it always ends in `.mp4`.
+ * A readable, filesystem-safe base name (no extension) from one the app
+ * proposed, or null: path separators, control characters and reserved
+ * punctuation are dropped, and a trailing `.mp4` / `.zip` / `.json` goes.
  */
-export const safeDownloadName = (value: string | null): string | null => {
+export const safeDownloadBase = (value: string | null): string | null => {
   if (value === null) return null;
   const cleaned = value
     .replace(/[\u0000-\u001f\u007f/\\:*?"<>|]/g, " ")
     .replace(/\s+/g, " ")
     .trim()
-    .replace(/\.mp4$/i, "")
+    .replace(/\.(mp4|zip|json)$/i, "")
     .slice(0, 120)
     .trim();
-  return cleaned === "" || cleaned.startsWith(".") ? null : `${cleaned}.mp4`;
+  return cleaned === "" || cleaned.startsWith(".") ? null : cleaned;
+};
+
+/** A readable, filesystem-safe download name the app proposed, or null; it always ends in `.mp4`. */
+export const safeDownloadName = (value: string | null): string | null => {
+  const base = safeDownloadBase(value);
+  return base === null ? null : `${base}.mp4`;
 };

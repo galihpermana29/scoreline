@@ -9,6 +9,7 @@ import {
   deleteEditedVideo,
   editedDownloadUrl,
   editedFileName,
+  editedNotesZipUrl,
   editedVideoUrl,
   formatBytes,
   listClips,
@@ -66,7 +67,9 @@ const countLabel = (count: number): string => (count === 1 ? "1 clip" : `${count
  * A clip with an edited video (the render of its clip edit) carries an
  * Edited badge; its player opens on the edited video, with a switch back
  * to the clip, and Save / Delete act on whichever version is showing
- * (deleting the edited video keeps the clip and its edit).
+ * (deleting the edited video keeps the clip and its edit). An edited video
+ * rendered with its notes saves as "Video" alone or "Video + notes", one
+ * zip with the notes JSON (ticket scl-7rb.16).
  *
  * Every control is a plain button in DOM order, so the TV remote walks it
  * geometrically like the other browse screens; the two dialogs are
@@ -380,10 +383,28 @@ const ClipPlayer = ({
                 Edit
               </button>
             ) : null}
-            <a className="button-tinted" href={download.href} download={download.name}>
-              <Icon name="download" size={16} />
-              Save
-            </a>
+            {showing === "edited" && clip.edited?.notes === true ? (
+              <>
+                <a className="button-tinted" href={download.href} download={download.name} title="Save the edited video to this device">
+                  <Icon name="download" size={16} />
+                  Video
+                </a>
+                <a
+                  className="button-tinted"
+                  href={editedNotesZipUrl(clip)}
+                  download={editedFileName(clip).replace(/\.mp4$/, ".zip")}
+                  title="Save the edited video with its notes (what was drawn, noted and directed) as one zip"
+                >
+                  <Icon name="download" size={16} />
+                  Video + notes
+                </a>
+              </>
+            ) : (
+              <a className="button-tinted" href={download.href} download={download.name}>
+                <Icon name="download" size={16} />
+                Save
+              </a>
+            )}
             <button className="button-tinted is-destructive" onClick={() => onDelete(showing)}>
               <Icon name="trash" size={16} />
               {showing === "edited" ? "Delete edited" : "Delete"}
