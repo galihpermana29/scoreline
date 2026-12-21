@@ -13,7 +13,7 @@ import type { TrackRole } from "../../shared/clip-tracking.js";
 import type { Detection } from "./detect.js";
 
 export type Rgb = [number, number, number];
-type Lab = [number, number, number];
+export type Lab = [number, number, number];
 
 const isGrass = (r: number, g: number, b: number): boolean => g > r + 12 && g > b + 12;
 
@@ -67,7 +67,7 @@ const median = (values: number[]): number => {
   return sorted[Math.floor(sorted.length / 2)]!;
 };
 
-const toLab = ([r, g, b]: Rgb): Lab => {
+export const toLab = ([r, g, b]: Rgb): Lab => {
   const lin = (c: number) => {
     const v = c / 255;
     return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
@@ -82,7 +82,9 @@ const toLab = ([r, g, b]: Rgb): Lab => {
   return [116 * f(y) - 16, 500 * (f(x) - f(y)), 200 * (f(y) - f(z))];
 };
 
-const distance = (a: Lab, b: Lab): number => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+export const labDistance = (a: Lab, b: Lab): number => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+
+const distance = labDistance;
 
 export const hex = ([r, g, b]: Rgb): string => `#${[r, g, b].map((c) => Math.round(Math.min(255, Math.max(0, c))).toString(16).padStart(2, "0")).join("")}`;
 

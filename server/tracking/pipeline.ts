@@ -30,11 +30,11 @@ import {
   type MapBox,
   type MapFrame,
 } from "./camera.js";
-import { createDetector, type BallCandidate, type Detection } from "./detect.js";
+import { containment, createDetector, iou, type BallCandidate, type Detection } from "./detect.js";
 import { invert, project, roundMat } from "./geometry.js";
 import { BALL_MODEL, ensureModel, POSE_MODEL } from "./models.js";
-import { assignTeams, torsoColour, type Rgb } from "./teams.js";
-import { trackShot } from "./tracker.js";
+import { assignTeams, toLab, torsoColour, type Lab, type Rgb } from "./teams.js";
+import { joinTracks, trackShot, type RawTrack } from "./tracker.js";
 
 export const DEFAULT_ANALYSIS_FPS = 25;
 
@@ -266,10 +266,59 @@ export const trackClip = async (options: TrackOptions): Promise<ClipTracking> =>
     return at !== null && at[0] > -OFF_PITCH && at[0] < 105 + OFF_PITCH && at[1] > -OFF_PITCH && at[1] < 68 + OFF_PITCH;
   };
   const kept = people.map((list, f) => list.filter((d) => onPitch(f, d)));
-  let ids = 0;
-  const raw = shots.flatMap((shot, index) => trackShot(index, shot.firstFrame, shot.lastFrame, kept, motion, width, height, () => (ids += 1)));
   const detectionColour = new Map<Detection, Rgb | null>();
   people.forEach((list, f) => list.forEach((d, i) => detectionColour.set(d, colours[f]![i] ?? null)));
+  const detectionLab = new Map<Detection, Lab | null>();
+  const labOf = (d: Detection): Lab | null => {
+    if (!detectionLab.has(d)) {
+      const rgb = detectionColour.get(d) ?? null;
+      detectionLab.set(d, rgb === null ? null : toLab(rgb));
+    }
+    return detectionLab.get(d)!;
+  };
+  // People exist only where they were looked for: frames decoded just to carry the camera have no detections.
+  const lookedFirst = window.detectFirst - window.first;
+  const lookedLast = window.detectLast - window.first;
+  const coloursOf = (track: RawTrack): (Rgb | null)[] =>
+    track.samples.map((sample) => (sample.detection === null ? null : (detectionColour.get(sample.detection) ?? null)));
+  const pitchOfSample = (sample: { frame: number; detection: Detection | null; box: [number, number, number, number] }): [number, number] | null => {
+    const m = toPitch[sample.frame];
+    if (m === null || m === undefined) return null;
+    const foot = sample.detection !== null ? footOf(sample.detection, width, height) : ([(sample.box[0] + sample.box[2]) / 2 / width, sample.box[3] / height] as Vec2);
+    return project(m, foot);
+  };
+  const log = options.log ?? (() => undefined);
+  /** Tracks every shot, then joins a team's track that ends to one starting close by soon after (re-identification). */
+  const trackPeople = (quiet: boolean): RawTrack[] => {
+    let ids = 0;
+    const tracked = shots.flatMap((shot, index) => {
+      const first = Math.max(shot.firstFrame, lookedFirst);
+      const last = Math.min(shot.lastFrame, lookedLast);
+      return last < first ? [] : trackShot(index, first, last, kept, motion, width, height, fps, labOf, () => (ids += 1));
+    });
+    const firstVote = assignTeams(tracked.map((track) => ({ colours: coloursOf(track), positions: track.samples.map(pitchOfSample).filter((p): p is [number, number] => p !== null) })));
+    const joined = joinTracks({ tracks: tracked, roles: firstVote.roles.map((role) => role.role), pitchOf: pitchOfSample, toImage: (f) => toImage[f] ?? null, width, height, fps });
+    if (!quiet) for (const join of joined.joins) log(`joined track ${join.joined} into ${join.kept} (gap ${join.gap} frames, ${join.metres} m off)`);
+    return joined.tracks;
+  };
+  let raw = trackPeople(true);
+  // A second, closer look where someone was hidden: the frames of every predicted sample inside the
+  // picture are decoded again and the pose model runs on an enlarged square around the prediction.
+  // A person it finds there that the whole-frame pass missed joins that frame's detections, and the
+  // people are tracked again with them.
+  const hidden = hiddenSpots(raw, width, height);
+  if (hidden.size > 0) {
+    progress(0.95, "second look");
+    const found = await lookAgain(options, fps, window, hidden, kept, (f, d) => onPitch(f, d), options.isCancelled ?? (() => false));
+    for (const [f, list] of found) {
+      for (const { detection, colour } of list) {
+        kept[f]!.push(detection);
+        detectionColour.set(detection, colour);
+      }
+    }
+    log(`second look: ${hidden.size} frames, ${[...hidden.values()].reduce((n, l) => n + l.length, 0)} hidden spots, ${[...found.values()].reduce((n, l) => n + l.length, 0)} people found`);
+  }
+  raw = trackPeople(false);
 
   const tracks: Track[] = raw.map((track) => {
     const samples: TrackSample[] = track.samples.map((sample) => {
@@ -294,7 +343,7 @@ export const trackClip = async (options: TrackOptions): Promise<ClipTracking> =>
   });
   const teamResult = assignTeams(
     raw.map((track, index) => ({
-      colours: track.samples.map((sample) => (sample.detection === null ? null : (detectionColour.get(sample.detection) ?? null))),
+      colours: coloursOf(track),
       positions: tracks[index]!.samples.map((sample) => sample.pitch).filter((p): p is Vec2 => p !== null),
     })),
   );
@@ -424,6 +473,100 @@ const toClipFrames = (doc: ClipTracking, window: Window, fps: number, range: Tra
           : `Ball found in ${detected} of ${frames.length} frames (${Math.round((detected / Math.max(1, frames.length)) * 100)}%), ${ballSamples.length - detected} more interpolated across gaps up to 12 frames. Pitch positions assume the ball is on the ground.`,
     },
   };
+};
+
+/** The square a second look runs on around a hidden person's predicted box: about two and a half bodies tall. */
+const lookSquare = (box: readonly number[]): { x: number; y: number; size: number } => {
+  const size = Math.round(Math.min(400, Math.max(192, (box[3]! - box[1]!) * 2.5)));
+  return { x: Math.round((box[0]! + box[2]!) / 2 - size / 2), y: Math.round((box[1]! + box[3]!) / 2 - size / 2), size };
+};
+
+/** Predicted samples inside the picture, by frame: where someone should have been seen and was not. */
+const hiddenSpots = (tracks: RawTrack[], width: number, height: number): Map<number, [number, number, number, number][]> => {
+  const out = new Map<number, [number, number, number, number][]>();
+  for (const track of tracks) {
+    for (const sample of track.samples) {
+      if (sample.detection !== null) continue;
+      const b = sample.box;
+      if (b[2] < 0 || b[0] > width || b[3] < 0 || b[1] > height) continue;
+      const list = out.get(sample.frame) ?? [];
+      list.push(b);
+      out.set(sample.frame, list);
+    }
+  }
+  return out;
+};
+
+/** A box this much over the prediction counts as the hidden person; one this much inside a detection already found is that one. */
+const LOOK_ON_SPOT = 0.2;
+const LOOK_SAME_IOU = 0.5;
+const LOOK_SAME_INSIDE = 0.9;
+
+/**
+ * The second look (ticket scl-7rb.20): decodes the frames holding hidden spots again and runs the
+ * pose model on an enlarged square around each. Keeps a person found there who sits on the spot
+ * and is not one the whole-frame pass already had (measured on the Arsenal clips: it recovered
+ * linesmen, a goalkeeper lying on the grass and players half behind others, and found nobody where
+ * nobody was; ~40 ms per spot on an M4).
+ */
+const lookAgain = async (
+  options: TrackOptions,
+  fps: number,
+  window: Window,
+  hidden: Map<number, [number, number, number, number][]>,
+  existing: Detection[][],
+  onPitch: (f: number, d: Detection) => boolean,
+  cancelled: () => boolean,
+): Promise<Map<number, { detection: Detection; colour: Rgb | null }[]>> => {
+  const frames = [...hidden.keys()].sort((a, b) => a - b);
+  const first = frames[0]!;
+  const last = frames.at(-1)!;
+  const info = await probeVideo(options.ffprobe, options.video);
+  const { width, height } = info;
+  const detector = await createDetector(await ensureModel(options.modelsDir, POSE_MODEL), await ensureModel(options.modelsDir, BALL_MODEL));
+  const decoder = spawn(
+    options.ffmpeg,
+    [
+      "-hide_banner", "-loglevel", "error",
+      "-ss", ((window.first + first) / fps).toFixed(6),
+      "-i", options.video,
+      "-frames:v", String(last - first + 1),
+      "-an", "-vf", `fps=${fps},scale=in_color_matrix=${info.matrix}:in_range=tv`, "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
+    ],
+    { stdio: ["pipe", "pipe", "pipe"] },
+  );
+  decoder.stdin.end();
+  const next = frameReader(decoder, width * height * 3);
+  const out = new Map<number, { detection: Detection; colour: Rgb | null }[]>();
+  const grown = (b: readonly number[]): number[] => {
+    const w = (b[2]! - b[0]!) * 0.3;
+    const h = (b[3]! - b[1]!) * 0.3;
+    return [b[0]! - w, b[1]! - h, b[2]! + w, b[3]! + h];
+  };
+  try {
+    for (let f = first; f <= last; f += 1) {
+      if (cancelled()) throw new Error("cancelled");
+      const rgb = await next();
+      if (rgb === null) break;
+      const spots = hidden.get(f);
+      if (spots === undefined) continue;
+      const added: { detection: Detection; colour: Rgb | null }[] = [];
+      for (const spot of spots) {
+        for (const detection of await detector.detectIn(rgb, width, height, lookSquare(spot))) {
+          if (iou(grown(spot), grown(detection.box)) < LOOK_ON_SPOT) continue;
+          const known = [...(existing[f] ?? []), ...added.map((entry) => entry.detection)];
+          if (known.some((other) => iou(other.box, detection.box) >= LOOK_SAME_IOU || containment(other.box, detection.box) > LOOK_SAME_INSIDE)) continue;
+          if (!onPitch(f, detection)) continue;
+          added.push({ detection, colour: torsoColour(rgb, width, height, detection) });
+        }
+      }
+      if (added.length > 0) out.set(f, added);
+    }
+  } finally {
+    decoder.kill("SIGKILL");
+    await detector.release();
+  }
+  return out;
 };
 
 /** A pixel box on the map grid, grown by `pad` map pixels. */

@@ -114,7 +114,7 @@ export const iou = (a: readonly number[], b: readonly number[]): number => {
 };
 
 /** Intersection over the smaller box's area: 1 when one box sits inside the other. */
-const containment = (a: readonly number[], b: readonly number[]): number => {
+export const containment = (a: readonly number[], b: readonly number[]): number => {
   const x1 = Math.max(a[0]!, b[0]!);
   const y1 = Math.max(a[1]!, b[1]!);
   const x2 = Math.min(a[2]!, b[2]!);
@@ -131,8 +131,24 @@ const cutByTile = (box: readonly number[], tile: Tile, width: number, height: nu
   (tile.x + tile.size < width && box[2]! >= tile.x + tile.size - EDGE_PX) ||
   (tile.y + tile.size < height && box[3]! >= tile.y + tile.size - EDGE_PX);
 
+/** Non-maximum suppression of people, best score first: a box overlapping (IoU > 0.45) or mostly inside (> 0.75) a kept one goes. */
+const suppress = (raw: Detection[]): Detection[] => {
+  const people: Detection[] = [];
+  for (const candidate of [...raw].sort((a, b) => b.score - a.score)) {
+    if (people.some((kept) => iou(kept.box, candidate.box) > 0.45 || containment(kept.box, candidate.box) > 0.75)) continue;
+    people.push(candidate);
+  }
+  return people;
+};
+
 export type Detector = {
   detect: (rgb: Buffer, width: number, height: number) => Promise<{ people: Detection[]; balls: BallCandidate[] }>;
+  /**
+   * People inside one square of the frame (`x`, `y`, `size` in frame pixels), enlarged to the pose
+   * model's 640 input: a close second look where the whole-frame pass lost someone (ticket scl-7rb.20).
+   * Boxes cut by the square's edge are dropped, the rest merged like `detect`'s.
+   */
+  detectIn: (rgb: Buffer, width: number, height: number, square: { x: number; y: number; size: number }) => Promise<Detection[]>;
   tilesPerFrame: (width: number, height: number) => number;
   /** Frees both sessions and the CoreML models they compiled into the temp folder. */
   release: () => Promise<void>;
@@ -249,12 +265,7 @@ export const createDetector = async (posePath: string, ballPath: string): Promis
     const raw: Detection[] = [];
     for (const tile of native) await runPose(rgb, width, height, tile, raw);
     for (const tile of far) await runPose(rgb, width, height, tile, raw);
-    raw.sort((a, b) => b.score - a.score);
-    const people: Detection[] = [];
-    for (const candidate of raw) {
-      if (people.some((kept) => iou(kept.box, candidate.box) > 0.45 || containment(kept.box, candidate.box) > 0.75)) continue;
-      people.push(candidate);
-    }
+    const people = suppress(raw);
     const rawBalls: BallCandidate[] = [];
     for (const tile of native) await runBall(rgb, width, height, tile, rawBalls);
     rawBalls.sort((a, b) => b.score - a.score);
@@ -264,6 +275,12 @@ export const createDetector = async (posePath: string, ballPath: string): Promis
       balls.push(candidate);
     }
     return { people, balls };
+  };
+
+  const detectIn = async (rgb: Buffer, width: number, height: number, square: Tile): Promise<Detection[]> => {
+    const raw: Detection[] = [];
+    await runPose(rgb, width, height, square, raw);
+    return suppress(raw);
   };
 
   const release = async () => {
@@ -276,6 +293,7 @@ export const createDetector = async (posePath: string, ballPath: string): Promis
 
   return {
     detect,
+    detectIn,
     release,
     tilesPerFrame: (width, height) => {
       const layout = tileLayout(width, height);

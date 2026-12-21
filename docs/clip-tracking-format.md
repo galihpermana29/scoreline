@@ -151,7 +151,7 @@ A sample:
 | `foot` | The point the person stands on, in the picture: midway between the ankles (when both are seen with confidence 0.4 or more), else the bottom centre of the box. |
 | `pitchRaw` | `foot` through the frame's `toPitch`, in metres. Null in uncalibrated frames. |
 | `pitch` | `pitchRaw` smoothed over time (a 5-frame median, then a 7-frame mean, within runs of consecutive calibrated frames): use this one for positions, distances and speeds. |
-| `predicted` | `true` when the person was not detected in this frame and the tracker filled the gap from its prediction (a short occlusion it bridged). |
+| `predicted` | `true` when the person was not detected in this frame and the tracker carried them on its prediction: hidden behind another player, out of the picture, or after the last detection when the shot or the analysed stretch ends first. Predicted samples have a `pitch` like detected ones, so the 3D keeps drawing the person. |
 
 How it is measured:
 
@@ -159,8 +159,13 @@ How it is measured:
   Tile results are merged by non-maximum suppression; a box cut by a tile edge is dropped (the overlapping tile sees it whole).
 - **Off the pitch.** In calibrated frames, a person standing more than 3 m outside the pitch (spectators, coaches, ball kids) is dropped.
 - **Tracker.** ByteTrack-style: every track's box is first moved by the camera's motion, then by its own velocity; confident detections are matched first (to every track, lost ones included), weak ones (score 0.3 to 0.5) then keep partly hidden tracks alive.
-  A track lost for more than a second ends; a gap it bridges is filled with predicted samples.
+  A lost track's box grows the longer it is lost, and it takes back only a detection whose shirt colour is close to its own (in a duel the player in front must not take the hidden player's id); after five frames lost it also searches untaken detections by foot distance, with a strict colour gate.
+  While lost it travels at the median of its last ten foot steps, slowing by 5% per frame.
+  A lost track is carried for up to 2 seconds of being unseen inside the picture, and for as long as it stays out of the picture; found again, its predicted boxes are corrected towards where it came back; never found again, it ends at its last detection, unless the shot or the analysed stretch ends first, when it keeps its predicted tail.
   Tracks with fewer than 8 detected frames are dropped as noise.
+- **Second look.** Where a track is predicted inside the picture, the pose model runs again on a square crop (2.5 body heights, 192 to 400 px) around the predicted spot; a person found there that overlaps no known detection is added, and the tracker runs again.
+  It finds players half behind others and people lying on the grass that the whole-frame pass missed (Arsenal clips: 12 to 16 more boxes from about 100 hidden spots, no phantoms), at about 10 to 13 s per tracking on the Mac.
+- **Joins (re-identification).** A track that starts 1 to 2 seconds after another ended, in the same shot, on the same team (a first team vote), and within 1.5 m + 3 m per second of where the first one would have moved, continues the first one: it keeps the FIRST id, and the gap is filled with predicted samples.
 - **Teams.** The median colour of the shirt (between shoulders and hips, grass pixels left out) per detection, then per track; tracks are split into two kit colours (k-means in CIELAB, longer tracks weigh more).
   `team-a` is the colour with more tracks.
   A kit far from both team colours is a referee or a goalkeeper: `keeper` when the track stays inside a penalty box, otherwise `referee`.
