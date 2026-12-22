@@ -47,7 +47,9 @@ export type IconName =
   | "person"
   | "check"
   | "refresh"
-  | "orbit";
+  | "orbit"
+  | "upload"
+  | "rename";
 
 const STROKE = {
   fill: "none",
@@ -154,6 +156,13 @@ const PATHS: Record<IconName, React.ReactNode> = {
   ),
   download: <path {...STROKE} d="M10 3.4v9.2M6.2 9l3.8 3.8L13.8 9M4 16.4h12" />,
   edit: <path {...STROKE} d="M12.8 3.8 16.2 7.2 7.4 16H4v-3.4zM11 5.6l3.4 3.4" />,
+  upload: <path {...STROKE} d="M10 12.6V3.4M6.2 7.2 10 3.4l3.8 3.8M4 16.4h12" />,
+  rename: (
+    <>
+      <path {...STROKE} d="M10.4 5.6H4.6a2 2 0 0 0-2 2v4.8a2 2 0 0 0 2 2h5.8M16.2 5.6h.2a1 1 0 0 1 1 1v6.8a1 1 0 0 1-1 1h-.2" />
+      <path {...STROKE} d="M13.4 3.4v13.2M11.8 3.4h3.2M11.8 16.6h3.2M5.6 10h3" />
+    </>
+  ),
   trash: (
     <>
       <path {...STROKE} d="M3.6 5.6h12.8M8 5.6V3.8h4v1.8" />

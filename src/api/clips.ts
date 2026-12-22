@@ -143,6 +143,8 @@ export type LibraryClip = {
   id: string;
   createdAt: string;
   video: string;
+  /** The person's own name for the clip (ticket scl-7rb.23). */
+  title?: string;
   match: {
     id: string;
     sport: string;
@@ -152,8 +154,12 @@ export type LibraryClip = {
     competition: { id: string; name: string };
     minute: string | null;
     score: { home: number; away: number } | null;
+    /** The match date typed for an import, `YYYY-MM-DD`. */
+    date?: string | null;
   };
-  channel: { source: "source" | "tim"; label: string | null };
+  channel: { source: "source" | "tim" | "import"; label: string | null };
+  /** Present on an imported clip (ticket scl-7rb.23). */
+  import?: { originalName: string; originalCodec: string | null; transcoded: boolean; reasons?: string[] };
   quality: { width: number | null; height: number | null; fps: number | null };
   clip: { startAt: string; endAt: string; durationSeconds: number };
   sizeBytes: number;
@@ -179,17 +185,43 @@ export const deleteClip = async (id: string): Promise<void> => {
   if (!response.ok && response.status !== 404) throw new Error(`The clip library answered ${response.status}.`);
 };
 
-/** The clip's title: "Home v Away", or the single title of a title-only fixture. */
-export const clipTitle = (clip: LibraryClip): string =>
-  clip.match.titleOnly || clip.match.away === "" ? clip.match.home || "Clip" : `${clip.match.home} v ${clip.match.away}`;
+/** The match a clip shows: "Home v Away", the single title of a title-only fixture, or "" when an import named none. */
+export const matchLine = (clip: LibraryClip): string =>
+  clip.match.titleOnly || clip.match.away === "" ? clip.match.home : clip.match.home === "" ? clip.match.away : `${clip.match.home} v ${clip.match.away}`;
+
+/** The clip's title: the person's own (ticket scl-7rb.23), else its match line, else "Clip". */
+export const clipTitle = (clip: LibraryClip): string => clip.title ?? (matchLine(clip) || "Clip");
+
+/**
+ * Names a clip (an empty title clears it); answers the saved description.
+ * The id and the files on the server never change.
+ */
+export const renameClip = async (id: string, title: string): Promise<LibraryClip> => {
+  const response = await fetch(`/api/clips/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ title }),
+    cache: "no-store",
+  });
+  const body = (await response.json().catch(() => ({}))) as Partial<LibraryClip> & { message?: string };
+  if (!response.ok || typeof body.id !== "string") throw new Error(body.message ?? `The clip library answered ${response.status}.`);
+  return body as LibraryClip;
+};
 
 /** The in-app player's source: the .mp4, streamed with Range support. */
 export const clipVideoUrl = (id: string): string => `/api/clips/${encodeURIComponent(id)}/video`;
 
 const two = (value: number): string => String(value).padStart(2, "0");
 
-/** A readable file name in the viewer's own clock: `Arsenal v Chelsea 2026-12-19 21.32.mp4`. */
+/**
+ * A readable file name: the clip's title when it has one (`Saka's run.mp4`),
+ * else the match in the viewer's own clock (`Arsenal v Chelsea 2026-12-19 21.32.mp4`).
+ */
 export const clipFileName = (clip: LibraryClip): string => {
+  if (clip.title !== undefined) {
+    const named = clip.title.replace(/[\u0000-\u001f\u007f\\/:*?"<>|]/g, " ").replace(/\s+/g, " ").trim();
+    if (named !== "" && !named.startsWith(".")) return `${named}.mp4`;
+  }
   const at = new Date(clip.clip.endAt || clip.createdAt);
   const stamp = Number.isNaN(at.getTime())
     ? clip.id

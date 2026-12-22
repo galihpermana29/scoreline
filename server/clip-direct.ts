@@ -559,8 +559,11 @@ export const writeBrief = (args: {
     "",
     "## The clip",
     "",
+    ...(clip.title !== undefined ? [`- The person's title for this clip: "${clip.title}".`] : []),
     `- Match: ${clip.match.home ?? "?"} v ${clip.match.away ?? "?"}${clip.match.competition?.name ? `, ${clip.match.competition.name}` : ""}${clip.match.minute && clip.match.minute !== "LIVE" ? `, minute ${clip.match.minute}` : ""}.`,
-    `- Recorded ${clip.clip.endAt} from the channel "${clip.channel.label ?? "?"}", ${clip.quality.width ?? "?"}x${clip.quality.height ?? "?"} at ${clip.quality.fps ?? "?"} fps, ${clip.clip.durationSeconds} s long.`,
+    clip.channel.source === "import"
+      ? `- Imported from the file "${clip.channel.label ?? "?"}" (not recorded live)${clip.match.date ? `, match date ${clip.match.date}` : ""}, ${clip.quality.width ?? "?"}x${clip.quality.height ?? "?"} at ${clip.quality.fps ?? "?"} fps, ${clip.clip.durationSeconds} s long.`
+      : `- Recorded ${clip.clip.endAt} from the channel "${clip.channel.label ?? "?"}", ${clip.quality.width ?? "?"}x${clip.quality.height ?? "?"} at ${clip.quality.fps ?? "?"} fps, ${clip.clip.durationSeconds} s long.`,
     "- The home team is listed first. Which shirt colour belongs to which club is not given anywhere: read it from the frames (the broadcast's score bug helps).",
     "",
     "## The moment",

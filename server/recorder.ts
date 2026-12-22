@@ -155,13 +155,36 @@ export type ClipRequest = {
   channelLabel: string | null;
 };
 
+/**
+ * A Clip package's description, `<id>.json` (docs/clip-package-format.md).
+ * Recorded by the recorder below, or imported from a file (server/clip-import.ts,
+ * ticket scl-7rb.23): an import carries `import`, its channel source is
+ * `"import"`, and its `clip` has no stream sequences.
+ */
 export type ClipDescription = {
   id: string;
   createdAt: string;
   video: string;
-  match: ClipRequest["match"];
+  /** The person's own name for the clip (ticket scl-7rb.23); absent until they give one. */
+  title?: string;
+  match: ClipRequest["match"] & {
+    /** The match date the person typed for an import, `YYYY-MM-DD`. */
+    date?: string | null;
+  };
+  /** Present on an imported clip: the file it came from and what the server did to it. */
+  import?: {
+    originalName: string;
+    originalCodec: string | null;
+    transcoded: boolean;
+    /** Why it was converted (empty when it was copied as it is). */
+    reasons: string[];
+    /** True when the file carried its own creation time (clip.startAt is it); false: the upload time. */
+    createdFromFile: boolean;
+    /** An HDR source (HLG / PQ): whether it was tone-mapped to SDR, or only converted to BT.709 as it is. */
+    hdr: { transfer: string; toneMapped: boolean } | null;
+  };
   channel: {
-    source: "source" | "tim";
+    source: "source" | "tim" | "import";
     label: string | null;
     streamId: number | null;
     streamIdentity: string;
@@ -177,12 +200,13 @@ export type ClipDescription = {
     startAt: string;
     endAt: string;
     durationSeconds: number;
-    requestedSeconds: number;
-    endRule: "on-screen" | "newest-received";
-    playheadLagSeconds: number | null;
-    firstSequence: number;
-    lastSequence: number;
-    segments: number;
+    /** The rest is the recorder's own record of the capture; an import has none of it. */
+    requestedSeconds?: number;
+    endRule?: "on-screen" | "newest-received";
+    playheadLagSeconds?: number | null;
+    firstSequence?: number;
+    lastSequence?: number;
+    segments?: number;
   };
   sizeBytes: number;
 };
@@ -240,13 +264,13 @@ const run = async (command: string, args: readonly string[]): Promise<{ code: nu
 const pad = (value: number): string => String(value).padStart(2, "0");
 
 /** `20261219-013210-4425161-a1b2` - sortable, filesystem-safe, unique. */
-const packageId = (at: Date, matchId: string): string => {
+export const packageId = (at: Date, matchId: string): string => {
   const stamp = `${at.getUTCFullYear()}${pad(at.getUTCMonth() + 1)}${pad(at.getUTCDate())}-${pad(at.getUTCHours())}${pad(at.getUTCMinutes())}${pad(at.getUTCSeconds())}`;
   const safeMatch = matchId.replace(/[^A-Za-z0-9]/g, "").slice(0, 24) || "match";
   return `${stamp}-${safeMatch}-${randomBytes(2).toString("hex")}`;
 };
 
-const parseRate = (rate: unknown): number | null => {
+export const parseRate = (rate: unknown): number | null => {
   if (typeof rate !== "string") return null;
   const [num, den] = rate.split("/").map(Number);
   if (num === undefined || !Number.isFinite(num) || num <= 0) return null;

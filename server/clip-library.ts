@@ -28,6 +28,9 @@
  * validated by shared/clip-scene3d.ts and written atomically like the edit;
  * a clip without one reads as an empty scene. Deleted with the clip.
  *
+ * A package's description can be renamed (ticket scl-7rb.23): `title` in
+ * `<id>.json`, the person's own name for the clip (docs/clip-package-format.md).
+ *
  * No auth: the self-hosted deployment has one user on a private LAN.
  */
 
@@ -40,6 +43,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { starterEdit, validateClipEdit, type ClipEdit, type EditProblem } from "../shared/clip-edit.js";
 import { agentTextProblems, emptyScene3d, validateScene3d, type Scene3d, type SceneProblem } from "../shared/clip-scene3d.js";
+import { cleanClipTitle } from "../shared/clip-package.js";
 import { runProcess, type ClipDescription } from "./recorder.js";
 import { storedZip, zipLength, type ZipEntry } from "./zip.js";
 
@@ -291,6 +295,25 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     }
   };
 
+  /**
+   * Names a clip (ticket scl-7rb.23): writes `title` into the package's
+   * description atomically (temp file + rename), every other field kept as
+   * it was; an empty title removes it. The id and every file name stay.
+   * Null when the clip does not exist.
+   */
+  const retitle = async (id: string, title: string): Promise<ClipDescription | null> => {
+    const description = await describe(id);
+    if (description === null) return null;
+    const cleaned = cleanClipTitle(title);
+    const { title: _old, ...rest } = description;
+    void _old;
+    const next: ClipDescription = cleaned === null ? rest : { ...description, title: cleaned };
+    const temp = join(libraryDir, `.${id}.json.${process.pid}.${Date.now()}.tmp`);
+    await writeFile(temp, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+    await rename(temp, descriptionPath(id));
+    return next;
+  };
+
   /** Removes every file of a package (video, description, edit, edited video and its notes, tracking, 3D scene, ball pass); false when none existed. */
   const remove = async (id: string): Promise<boolean> => {
     const gone = await Promise.all(
@@ -434,6 +457,7 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
 
   return {
     list,
+    retitle,
     remove,
     removeEdited,
     serveVideo,

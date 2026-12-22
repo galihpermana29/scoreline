@@ -42,7 +42,7 @@ The notes carry the video's size (`video.sizeBytes`), and the library only offer
   "version": 1,
   "about": "...",
   "video": { "file": "<id>.edited.mp4", "sizeBytes": 0, "durationSeconds": 23.479, "width": 1920, "height": 1080, "fps": 50, "renderedAt": "..." },
-  "clip": { "id": "...", "match": { "home": "Arsenal", "away": "Manchester United", "sport": "Football", "competition": "Premier League" }, "channel": "...", "recorded": { "from": "...", "to": "..." }, "durationSeconds": 43.42 },
+  "clip": { "id": "...", "title": "Saka's run in behind", "match": { "home": "Arsenal", "away": "Manchester United", "sport": "Football", "competition": "Premier League" }, "channel": "...", "recorded": { "from": "...", "to": "..." }, "durationSeconds": 43.42 },
   "trim": { "source": { "from": 22.1, "to": 41.9 } },
   "notes": [],
   "drawings": [],
@@ -52,6 +52,8 @@ The notes carry the video's size (`video.sizeBytes`), and the library only offer
   "moments3d": []
 }
 ```
+
+`clip.title` is the person's own name for the clip (ticket scl-7rb.23, the Clips screen's Rename), or null when they gave none; it is the title the clip had when the video was rendered.
 
 `video.file` is the name the render gave the video; a downloaded zip renames both files to a readable name, and `file` keeps the library name.
 

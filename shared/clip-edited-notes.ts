@@ -50,6 +50,8 @@ export type Span = { from: number; to: number };
 /** What the render knows about the clip and its edited video. */
 export type NotesClip = {
   id: string;
+  /** The person's own title for the clip (ticket scl-7rb.23). */
+  title?: string;
   match: { home: string; away: string; sport: string; titleOnly: boolean; competition: { name: string } | null };
   channel: { label: string | null };
   clip: { startAt: string; endAt: string; durationSeconds: number };
@@ -410,6 +412,8 @@ export const buildEditedNotes = (args: {
     },
     clip: {
       id: clip.id,
+      // The person's name for the clip (ticket scl-7rb.23), null when they gave none.
+      title: clip.title ?? null,
       match: {
         // A title-only listing (a race, a card) has its title in `home` and no away side.
         home: clip.match.home,

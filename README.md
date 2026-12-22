@@ -96,6 +96,17 @@ When video spins: check the container logs for the `/mp` route - if segment fetc
 `4xx`, the egress is being refused (wrong network, or the source rotated something); the
 triage runbook lives in the deployment's homeserver notes.
 
+### Import your own videos
+
+The Clips screen's Import button (or a file dropped onto the page) adds a video from your
+device to the Clip library: mp4, mov, m4v, mkv or webm, up to 20 minutes and 4 GB. The upload
+resumes after a dropped connection or a reload (choose the same file again). H.264 files are
+copied as they are; anything else (iPhone HEVC, WebM, rotated or variable-frame-rate video) is
+converted on the server. The disk needs room for the file twice over above
+`SCORELINE_CLIP_MIN_FREE_MB`. An imported clip works like a recorded one: play, save, edit,
+Track, 3D, render. Any clip can be renamed from its card. Format and API:
+[`docs/clip-package-format.md`](docs/clip-package-format.md).
+
 ### Track on the Mac
 
 Track (measuring a 3D moment's players and ball) takes about 23 minutes on the home server's two cores.

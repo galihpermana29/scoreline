@@ -24,7 +24,10 @@
  *     screen: GET /api/clips lists every package newest first with the
  *     library's total size, GET /api/clips/<id>/video streams the .mp4 with
  *     Range support (`?download=<name>` makes it an attachment), and
- *     DELETE /api/clips/<id> removes every file of a package;
+ *     DELETE /api/clips/<id> removes every file of a package, PATCH
+ *     /api/clips/<id> {title} names it (ticket scl-7rb.23);
+ *   - Import (ticket scl-7rb.23, server/clip-import.ts): /api/imports takes
+ *     a video file in resumable chunks and converts it into a Clip package;
  *   - the clip edit (ticket scl-lvy.4, docs/clip-edit-format.md): GET and PUT
  *     /api/clips/<id>/edit read and write `<id>.edit.json` (PUT validates
  *     with the shared validator and answers 422 with `{problems: [{path,
@@ -107,6 +110,7 @@ import { createDirectorJobs, directorConfigFrom, type EnsureTracking } from "./c
 import { drawTrackingOverlay } from "./tracking-overlay.js";
 import { CLIP_FONT_FILE } from "../shared/clip-scene.js";
 import { forwardTimAsset, isTimRoute, timAssetOrigin, timRouter } from "./tim-proxy.js";
+import { createImports } from "./clip-import.js";
 
 type Env = Record<string, string | undefined>;
 
@@ -137,6 +141,9 @@ const renderer = createRenderer(
   },
   library,
 );
+
+/** Import (ticket scl-7rb.23, server/clip-import.ts): resumable uploads of video files, converted into Clip packages one at a time. */
+const imports = createImports({ ffmpeg: recorderConfig.ffmpeg, ffprobe: recorderConfig.ffprobe, libraryDir: recorderConfig.libraryDir, minFreeBytes: recorderConfig.minFreeBytes });
 
 /** Track on the Mac (ticket scl-7rb.10, server/track-remote.ts): a worker on the LAN connects out to this server and takes Track jobs. */
 const macWorkers = createTrackWorkerHub();
@@ -581,6 +588,7 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
       return;
     }
     if (await macWorkers.route(req, res, pathname)) return;
+    if (await imports.route(req, res, pathname, () => readJson(req))) return;
     const trackRoute = CLIP_TRACK_ROUTE.exec(pathname);
     if (trackRoute !== null) {
       const id = trackRoute[1] ?? "";
@@ -925,9 +933,22 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
     const clipRoute = CLIP_ROUTE.exec(pathname);
     if (clipRoute !== null) {
       const id = clipRoute[1] ?? "";
+      if (req.method === "PATCH") {
+        // Name the clip (ticket scl-7rb.23): `{title}`, an empty one clears it.
+        const body = await readJson(req);
+        const title = typeof body === "object" && body !== null ? (body as { title?: unknown }).title : undefined;
+        if (typeof title !== "string") {
+          json(res, 400, { message: "A rename is {\"title\": \"...\"} (an empty title clears it)." });
+          return;
+        }
+        const renamed = isPackageId(id) ? await library.retitle(id, title) : null;
+        if (renamed === null) json(res, 404, { message: "No such clip." });
+        else json(res, 200, renamed);
+        return;
+      }
       if (req.method !== "DELETE") {
-        res.setHeader("allow", "DELETE");
-        json(res, 405, { message: "DELETE only." });
+        res.setHeader("allow", "PATCH, DELETE");
+        json(res, 405, { message: "PATCH or DELETE only." });
         return;
       }
       // A render of a clip being deleted stops first, so its file never reappears.
@@ -1005,6 +1026,9 @@ const main = async (): Promise<void> => {
     // Watching never depends on the recorder: a missing library folder only
     // makes every Record press answer "failed".
     console.error("clip recorder could not start:", error);
+  });
+  await imports.start().catch((error: unknown) => {
+    console.error("clip imports could not start:", error);
   });
   const server = createServer((req, res) => {
     void handle(req, res);

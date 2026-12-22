@@ -1,6 +1,6 @@
 /**
- * Heavy clip jobs in their own processes (ticket scl-eyt.1): Track and the
- * edited-video render each run in a child Node process (server/job-worker.ts)
+ * Heavy clip jobs in their own processes (ticket scl-eyt.1): Track, the
+ * edited-video render and an import's conversion (ticket scl-7rb.23) each run in a child Node process (server/job-worker.ts)
  * at a lower CPU priority, so the web server only starts them, relays their
  * progress and kills them when asked.
  *
@@ -34,6 +34,7 @@ import { fileURLToPath } from "node:url";
 import type { ClipEdit } from "../shared/clip-edit.js";
 import type { RendererConfig } from "./clip-render.js";
 import type { TrackerConfig, TrackRange } from "./clip-track.js";
+import type { ImportConfig, ImportRequestBody } from "./clip-import-job.js";
 
 /** What the web server asks a job process to do. */
 export type JobRequest =
@@ -47,7 +48,9 @@ export type JobRequest =
   /** The ball pass over a clip of the library (server/clip-ballpass.ts, ticket scl-7rb.21), stored beside it. */
   | { kind: "ballpass"; config: TrackerConfig; id: string }
   /** The Mac worker's ball pass over a downloaded clip video, written to `output`; the server stores it. */
-  | { kind: "ballpass-measure"; config: TrackerConfig; clipId: string; video: string; output: string };
+  | { kind: "ballpass-measure"; config: TrackerConfig; clipId: string; video: string; output: string }
+  /** An uploaded video file made into a Clip package (server/clip-import-job.ts, ticket scl-7rb.23). */
+  | { kind: "import"; config: ImportConfig; upload: ImportRequestBody };
 
 /** What a job process reports back. */
 export type JobMessage =

@@ -329,6 +329,7 @@
   /* A phone row is narrow: the match name and details wrap instead of
      hiding behind an ellipsis. */
   .clip-title,
+  .clip-context.is-match,
   .clip-details {
     overflow: visible;
     white-space: normal;
@@ -410,4 +411,375 @@ html[data-tv="on"] .clip-action:focus-visible {
 .clip-player.is-sheet .clip-version button {
   flex: 1;
   text-align: center;
+}
+
+/* ---------- Import and titles (ticket scl-7rb.23) ----------
+
+   An Import button beside the page title, a strip of the imports the home
+   server still holds (a paused upload, a conversion, a failure), the import
+   dialog (the match info form, then one progress bar for the upload and one
+   for the conversion), a page-wide drop target, and the inline title field
+   on a card and in the player. */
+
+.clips-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px 16px;
+  max-width: calc(880px + 2 * var(--gutter) - 20px);
+}
+
+.clips-head-text {
+  min-width: 0;
+}
+
+.clips-import {
+  flex: none;
+  height: 38px;
+  padding: 0 16px;
+  border-radius: 10px;
+  font: var(--style-subhead-em);
+  letter-spacing: var(--track-subhead);
+}
+
+.clips-import-notice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 860px;
+  margin: 8px var(--gutter) 0;
+  padding: 10px 10px 10px 14px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--red) 12%, transparent);
+  color: var(--label);
+  font: var(--style-subhead);
+  letter-spacing: var(--track-subhead);
+  text-wrap: pretty;
+}
+
+.clips-import-notice .close-button {
+  position: static;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  margin-left: auto;
+  background: var(--fill);
+}
+
+.clip-imports {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 860px;
+  margin: 12px var(--gutter) 0;
+  padding: 0;
+  list-style: none;
+}
+
+.clip-import-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px 10px 14px;
+  border-radius: 14px;
+  background: var(--fill);
+  color: var(--label-2);
+}
+
+.clip-import-row.is-failed {
+  background: color-mix(in srgb, var(--red) 12%, transparent);
+}
+
+.clip-import-row-text {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.clip-import-row-name {
+  overflow: hidden;
+  color: var(--label);
+  font: var(--style-subhead-em);
+  letter-spacing: var(--track-subhead);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.clip-import-row-line {
+  font: var(--style-footnote);
+  letter-spacing: var(--track-footnote);
+  font-variant-numeric: tabular-nums;
+  text-wrap: pretty;
+}
+
+.clip-import-row .button-tinted {
+  flex: none;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 9px;
+  font: var(--style-subhead-em);
+  letter-spacing: var(--track-subhead);
+}
+
+.clip-import {
+  position: fixed;
+  z-index: 91;
+  top: 50%;
+  left: 50%;
+  width: min(560px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+  padding: 22px;
+  border-radius: 22px;
+  background: var(--surface);
+  box-shadow:
+    0 40px 120px var(--shadow),
+    inset 0 0 0 0.5px var(--stroke-strong);
+  translate: -50% -50%;
+}
+
+.clip-import.is-sheet {
+  top: auto;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  width: auto;
+  max-height: calc(100dvh - 24px);
+  padding-bottom: calc(22px + env(safe-area-inset-bottom));
+  border-radius: 18px 18px 0 0;
+  translate: none;
+}
+
+.clip-import h2 {
+  margin: 0;
+  font: var(--style-title3-em);
+  letter-spacing: var(--track-title3);
+}
+
+.clip-import-file {
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
+  color: var(--label-2);
+  font: var(--style-subhead);
+  letter-spacing: var(--track-subhead);
+  font-variant-numeric: tabular-nums;
+}
+
+.clip-import-hint {
+  margin: 0;
+  color: var(--label-3);
+  font: var(--style-footnote);
+  letter-spacing: var(--track-footnote);
+  text-wrap: pretty;
+}
+
+.clip-import-form {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px 12px;
+  margin-top: 16px;
+}
+
+.clip-import-wide {
+  grid-column: 1 / -1;
+}
+
+.clip-import-form .clip-confirm-actions {
+  margin-top: 6px;
+}
+
+.clip-import-form select,
+.clip-import-form input[type="date"] {
+  height: 48px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--fill);
+  color: var(--label);
+  font-size: 16px;
+  font-weight: 500;
+  outline: none;
+}
+
+.clip-import-form button:disabled {
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.clip-import > .gate-error {
+  margin-top: 14px;
+  font: var(--style-subhead);
+  text-wrap: pretty;
+}
+
+.clip-import-bar {
+  position: relative;
+  height: 6px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--fill-strong);
+}
+
+.clip-import > .clip-import-bar {
+  margin-top: 18px;
+}
+
+.clip-import-bar > span {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--label);
+  transform-origin: left center;
+  transition: transform 300ms ease;
+}
+
+.clip-import-bar.is-indeterminate > span {
+  width: 33%;
+  animation: clip-import-slide 1.2s ease-in-out infinite;
+}
+
+@keyframes clip-import-slide {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(300%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .clip-import-bar.is-indeterminate > span {
+    width: 100%;
+    animation: none;
+    opacity: 0.5;
+  }
+}
+
+.clip-import-status {
+  margin: 10px 0 0;
+  color: var(--label-2);
+  font: var(--style-subhead);
+  letter-spacing: var(--track-subhead);
+  font-variant-numeric: tabular-nums;
+}
+
+.clip-drop {
+  position: fixed;
+  z-index: 95;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: rgba(0, 0, 0, 0.55);
+  pointer-events: none;
+}
+
+.clip-drop-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 36px 48px;
+  border: 2px dashed rgba(255, 255, 255, 0.7);
+  border-radius: 22px;
+  color: #ffffff;
+  font: var(--style-headline);
+  letter-spacing: var(--track-headline);
+}
+
+.clip-rename,
+.clip-player-rename {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  min-width: 0;
+  align-items: center;
+  gap: 4px;
+}
+
+.clip-rename {
+  gap: 4px 14px;
+  padding: 10px;
+}
+
+.clip-rename .clip-action {
+  margin-left: -10px;
+}
+
+.clip-rename .clip-action + .clip-action {
+  margin-left: -6px;
+}
+
+.clip-rename .clip-rename-error {
+  padding-left: 110px;
+}
+
+.clip-rename-input {
+  flex: 1;
+  min-width: 0;
+  height: 44px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--fill);
+  color: var(--label);
+  font: var(--style-headline);
+  font-size: max(16px, 1em);
+  letter-spacing: var(--track-headline);
+  outline: none;
+}
+
+.clip-rename-input:focus {
+  background: var(--fill-strong);
+}
+
+.clip-rename-input[aria-invalid="true"] {
+  box-shadow: inset 0 0 0 1.5px var(--red);
+}
+
+.clip-rename .clip-action:disabled,
+.clip-player-rename .clip-action:disabled {
+  opacity: 0.45;
+}
+
+.clip-rename-error {
+  flex: 1 1 100%;
+  color: var(--red);
+  font: var(--style-footnote);
+  letter-spacing: var(--track-footnote);
+}
+
+.clip-title-rename {
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  margin-left: 4px;
+  border-radius: 50%;
+  color: var(--label-2);
+  vertical-align: -6px;
+  transition: background-color 150ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .clip-title-rename:hover {
+    background: var(--fill);
+    color: var(--label);
+  }
+}
+
+@media (max-width: 739px) {
+  .clip-import-form {
+    grid-template-columns: 1fr;
+  }
+
+  .clip-import-row {
+    flex-wrap: wrap;
+  }
+
+  .clip-import-row-text {
+    flex-basis: calc(100% - 40px);
+  }
 }

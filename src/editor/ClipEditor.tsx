@@ -21,7 +21,7 @@ import { buildTimeline, playheadSource, type TimelinePiece } from "../../shared/
 import { saveClipEdit } from "../api/clipEdit";
 import { fetchGrass, fetchScene3d, fetchTrackingSlice, saveScene3d } from "../api/scene3d";
 import { Moments3d } from "../scene3d/runtime";
-import { clipTitle, clipVideoUrl, type LibraryClip } from "../api/clips";
+import { clipTitle, clipVideoUrl, matchLine, type LibraryClip } from "../api/clips";
 import { Icon } from "../components/icons";
 import { browsePath, navigate } from "../lib/router";
 import { EditorClock } from "./clock";
@@ -943,7 +943,7 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
         </button>
         <div className="ce-title">
           <h1>{clipTitle(clip)}</h1>
-          <p>{[clip.match.competition.name, clip.match.minute, `${Math.round(duration)}s clip`].filter((part) => part !== null && part !== "").join(" · ")}</p>
+          <p>{[clip.title !== undefined ? matchLine(clip) : null, clip.match.competition.name, clip.match.minute, `${Math.round(duration)}s clip`].filter((part) => part !== null && part !== "").join(" · ")}</p>
         </div>
         <span className={`ce-save is-${save.status}`} role="status" aria-live="polite">
           {save.status === "saved" ? <Icon name="check" size={14} /> : null}

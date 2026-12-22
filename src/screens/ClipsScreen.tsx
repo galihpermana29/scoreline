@@ -1,9 +1,11 @@
 import { AnimatePresence, motion } from "motion/react";
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react";
 import {
   clipDownloadUrl,
   clipFileName,
   clipTitle,
+  matchLine,
+  renameClip,
   clipVideoUrl,
   deleteClip,
   deleteEditedVideo,
@@ -17,6 +19,9 @@ import {
   type LibraryClip,
 } from "../api/clips";
 import { Icon } from "../components/icons";
+import { CLIP_TITLE_MAX } from "../../shared/clip-package";
+import { IMPORT_ACCEPT, cancelImport, isSameFile, listImports, type ImportStatus } from "../api/imports";
+import { DropOverlay, ImportDialog, PendingImports, importRefusal } from "./ClipImport";
 import { Notice } from "../components/ui";
 import { browsePath, navigate } from "../lib/router";
 import { useTvMode } from "../lib/tvmode";
@@ -42,10 +47,23 @@ const qualityOf = (clip: LibraryClip): string | null => {
   return fps !== null && fps > 30 ? `${height}p${Math.round(fps)}` : `${height}p`;
 };
 
-/** Competition and the moment on the feed's clock, e.g. `Premier League · 67' · 2-1`. */
+/** `22 Dec 2026` from an import's typed match date. */
+const dateOf = (value: string | null | undefined): string | null => {
+  if (value == null) return null;
+  const at = new Date(`${value}T12:00:00`);
+  return Number.isNaN(at.getTime()) ? null : at.toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" });
+};
+
+/**
+ * The match under the title, e.g. `Premier League · 67' · 2-1`; a titled
+ * clip leads with its match (`Arsenal v Chelsea · Premier League`), and an
+ * import adds the match date it was given.
+ */
 const contextOf = (clip: LibraryClip): string =>
   [
+    clip.title !== undefined ? matchLine(clip) : null,
     clip.match.competition.name,
+    dateOf(clip.match.date),
     clip.match.minute,
     clip.match.score !== null ? `${clip.match.score.home}-${clip.match.score.away}` : null,
   ]
@@ -53,7 +71,7 @@ const contextOf = (clip: LibraryClip): string =>
     .join(" · ");
 
 const detailsOf = (clip: LibraryClip): string =>
-  [whenOf(clip), clip.channel.label, qualityOf(clip), formatBytes(clip.sizeBytes)]
+  [whenOf(clip), clip.channel.source === "import" ? `Imported ${clip.channel.label ?? ""}`.trim() : clip.channel.label, qualityOf(clip), formatBytes(clip.sizeBytes)]
     .filter((part): part is string => part !== null && part !== "")
     .join(" · ");
 
@@ -78,7 +96,7 @@ const countLabel = (count: number): string => (count === 1 ? "1 clip" : `${count
  * topmost one.
  */
 export const ClipsScreen = () => {
-  const { state, reload } = useAsync("clips", listClips);
+  const { state, reload, refresh } = useAsync("clips", listClips);
   const phone = useMediaQuery(PHONE_QUERY);
   // Editing is a desktop job (a pointer and a wide screen): phone and TV only watch.
   const tv = useTvMode();
@@ -100,6 +118,160 @@ export const ClipsScreen = () => {
     requestAnimationFrame(() => {
       if (opener !== null && opener.isConnected) opener.focus();
     });
+  };
+
+  const [renaming, setRenaming] = useState<string | null>(null);
+
+  // ---------- Import (ticket scl-7rb.23) ----------
+  // A TV has no files to give: Import is a desktop and phone action.
+  const canImport = tv !== "on";
+  const [importing, setImporting] = useState<{ file: File; resume: ImportStatus | null } | null>(null);
+  const [serverImports, setServerImports] = useState<ImportStatus[]>([]);
+  const [importNotice, setImportNotice] = useState<string | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const picker = useRef<HTMLInputElement>(null);
+  // The paused upload a Resume press asked for: the next picked file must be it.
+  const resumeTarget = useRef<ImportStatus | null>(null);
+  const seenDone = useRef<Set<string>>(new Set());
+
+  const pollImports = useCallback(async () => {
+    const found = await listImports().catch(() => null);
+    if (found === null) return;
+    setServerImports(found);
+    // A conversion that finished while nobody watched it: its clip is in the library now.
+    const fresh = found.filter((upload) => upload.state === "done" && !seenDone.current.has(upload.id));
+    for (const upload of fresh) seenDone.current.add(upload.id);
+    if (fresh.length > 0) refresh();
+  }, [refresh]);
+
+  useEffect(() => {
+    void pollImports();
+    const timer = setInterval(() => void pollImports(), 3000);
+    return () => clearInterval(timer);
+  }, [pollImports]);
+
+  const takeFile = (file: File) => {
+    setImportNotice(null);
+    if (importing !== null) {
+      setImportNotice("One import at a time: finish or cancel the one in progress first.");
+      return;
+    }
+    const refusal = importRefusal(file);
+    if (refusal !== null) {
+      resumeTarget.current = null;
+      setImportNotice(refusal);
+      return;
+    }
+    const wanted = resumeTarget.current;
+    resumeTarget.current = null;
+    if (wanted !== null && !isSameFile(wanted, file)) {
+      setImportNotice(`That is not the paused file: pick ${wanted.name} (${formatBytes(wanted.size)}) to continue it.`);
+      return;
+    }
+    const paused = serverImports.find((upload) => isSameFile(upload, file)) ?? null;
+    remember();
+    setImporting({ file, resume: paused });
+  };
+
+  const choose = (resume: ImportStatus | null = null) => {
+    resumeTarget.current = resume;
+    picker.current?.click();
+  };
+
+  const closeImport = useCallback(() => {
+    setImporting(null);
+    void pollImports();
+    restore();
+    // restore() is stable in effect (it only reads refs).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pollImports]);
+
+  const importDone = useCallback(
+    (clipId: string) => {
+      seenDone.current.add(clipId);
+      setImporting(null);
+      setImportNotice(null);
+      refresh();
+      void pollImports();
+      restore();
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [pollImports, refresh],
+  );
+
+  const discardImport = async (upload: ImportStatus) => {
+    setServerImports((current) => current.filter((entry) => entry.id !== upload.id));
+    await cancelImport(upload.id).catch(() => undefined);
+    void pollImports();
+  };
+
+  // Drag a file anywhere over the screen to import it.
+  const dialogOpen = playing !== null || confirming !== null || renaming !== null;
+  useEffect(() => {
+    if (!canImport || dialogOpen) return;
+    const hasFiles = (event: DragEvent) => event.dataTransfer?.types.includes("Files") === true;
+    let depth = 0;
+    const enter = (event: DragEvent) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      depth += 1;
+      setDragging(true);
+    };
+    const over = (event: DragEvent) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      if (event.dataTransfer !== null) event.dataTransfer.dropEffect = "copy";
+    };
+    const leave = (event: DragEvent) => {
+      if (!hasFiles(event)) return;
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) setDragging(false);
+    };
+    const drop = (event: DragEvent) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      depth = 0;
+      setDragging(false);
+      const file = event.dataTransfer?.files[0];
+      if (file !== undefined) takeFile(file);
+    };
+    window.addEventListener("dragenter", enter);
+    window.addEventListener("dragover", over);
+    window.addEventListener("dragleave", leave);
+    window.addEventListener("drop", drop);
+    return () => {
+      window.removeEventListener("dragenter", enter);
+      window.removeEventListener("dragover", over);
+      window.removeEventListener("dragleave", leave);
+      window.removeEventListener("drop", drop);
+    };
+  });
+
+  // The strip shows what no open dialog drives (a done one is a clip in the list now).
+  const pending = serverImports.filter(
+    (upload) => upload.state !== "done" && !(importing !== null && isSameFile({ ...upload, state: "uploading" }, importing.file)),
+  );
+
+  // ---------- naming a clip (ticket scl-7rb.23) ----------
+  // Saved titles shown at once, before the list refetches (null: cleared).
+  const [titles, setTitles] = useState<ReadonlyMap<string, string | null>>(new Map());
+  const withTitle = (clip: LibraryClip): LibraryClip => {
+    if (!titles.has(clip.id)) return clip;
+    const title = titles.get(clip.id);
+    const { title: _old, ...rest } = clip;
+    void _old;
+    return title == null ? rest : { ...rest, title };
+  };
+  /** Leaves a card's title field: focus goes back to that card's Rename button (the remote's place), which re-mounts with the card. */
+  const endRename = (id: string) => {
+    setRenaming(null);
+    requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-rename="${CSS.escape(id)}"]`)?.focus({ preventScroll: true }));
+  };
+  const saveTitle = async (clip: LibraryClip, title: string): Promise<void> => {
+    const saved = await renameClip(clip.id, title);
+    setTitles((current) => new Map(current).set(clip.id, saved.title ?? null));
+    setPlaying((current) => (current?.id === clip.id ? withTitleOf(current, saved.title) : current));
+    refresh();
   };
 
   const openPlayer = (clip: LibraryClip) => {
@@ -166,18 +338,47 @@ export const ClipsScreen = () => {
     return () => window.removeEventListener("keydown", onKey);
   });
 
-  const clips = state.status === "ready" ? state.data.clips.filter((clip) => !removed.has(clip.id)) : [];
+  const clips = state.status === "ready" ? state.data.clips.filter((clip) => !removed.has(clip.id)).map(withTitle) : [];
 
   return (
     <div className="screen screen-padded clips">
-      <header className="page-head">
-        <h1 className="page-title">Clips</h1>
-        <p className="page-sub">
-          {state.status === "ready" && clips.length > 0
-            ? `${countLabel(clips.length)} · ${formatBytes(state.data.totalBytes)} on the home server`
-            : "The moments you saved with Record, kept on the home server."}
-        </p>
+      <header className="page-head clips-head">
+        <div className="clips-head-text">
+          <h1 className="page-title">Clips</h1>
+          <p className="page-sub">
+            {state.status === "ready" && clips.length > 0
+              ? `${countLabel(clips.length)} · ${formatBytes(state.data.totalBytes)} on the home server`
+              : "The moments you saved with Record, kept on the home server."}
+          </p>
+        </div>
+        {canImport ? (
+          <button className="button-tinted clips-import" onClick={() => choose()} title="Import a video clip from this device (or drop one on the page)">
+            <Icon name="upload" size={16} />
+            Import
+          </button>
+        ) : null}
+        <input
+          ref={picker}
+          type="file"
+          accept={IMPORT_ACCEPT}
+          hidden
+          onChange={(event) => {
+            const file = event.target.files?.[0];
+            event.target.value = "";
+            if (file !== undefined) takeFile(file);
+            else resumeTarget.current = null;
+          }}
+        />
       </header>
+      {importNotice !== null ? (
+        <p className="clips-import-notice" role="alert">
+          {importNotice}
+          <button className="close-button" aria-label="Dismiss" onClick={() => setImportNotice(null)}>
+            <Icon name="close" size={12} />
+          </button>
+        </p>
+      ) : null}
+      <PendingImports imports={pending} onResume={(upload) => choose(upload)} onDiscard={(upload) => void discardImport(upload)} />
 
       {state.status === "loading" ? (
         <ul className="clip-list" aria-hidden>
@@ -197,11 +398,34 @@ export const ClipsScreen = () => {
         <Notice
           icon="🎬"
           title="No clips yet"
-          body="While a match plays on the live player, press Record (or R) to save the last 40 seconds here."
+          body={
+            canImport
+              ? "While a match plays on the live player, press Record (or R) to save the last 40 seconds here, or import a clip you already have."
+              : "While a match plays on the live player, press Record (or R) to save the last 40 seconds here."
+          }
         />
       ) : (
         <ul className="clip-list">
-          {clips.map((clip) => (
+          {clips.map((clip) =>
+            renaming === clip.id ? (
+              <li key={clip.id} className="clip-row">
+                <TitleEditor
+                  clip={clip}
+                  className="clip-rename"
+                  tile={
+                    <span className="clip-tile" aria-hidden>
+                      <Icon name="play" size={18} />
+                      <span className="clip-length">{lengthOf(clip)}</span>
+                    </span>
+                  }
+                  onSave={async (title) => {
+                    await saveTitle(clip, title);
+                    endRename(clip.id);
+                  }}
+                  onCancel={() => endRename(clip.id)}
+                />
+              </li>
+            ) : (
             <li key={clip.id} className="clip-row">
               <button className="clip-open" aria-label={`Play ${clipTitle(clip)}, ${whenOf(clip)}`} onClick={() => openPlayer(clip)}>
                 <span className="clip-tile" aria-hidden>
@@ -217,9 +441,18 @@ export const ClipsScreen = () => {
                       </span>
                     ) : null}
                   </span>
-                  {contextOf(clip) !== "" ? <span className="clip-context">{contextOf(clip)}</span> : null}
+                  {contextOf(clip) !== "" ? <span className={clip.title !== undefined ? "clip-context is-match" : "clip-context"}>{contextOf(clip)}</span> : null}
                   <span className="clip-details">{detailsOf(clip)}</span>
                 </span>
+              </button>
+              <button
+                className="clip-action"
+                aria-label={`Rename ${clipTitle(clip)}`}
+                title="Rename: give this clip a title"
+                data-rename={clip.id}
+                onClick={() => setRenaming(clip.id)}
+              >
+                <Icon name="rename" size={20} />
               </button>
               {canEdit ? (
                 <button
@@ -249,7 +482,8 @@ export const ClipsScreen = () => {
                 <Icon name="trash" size={20} />
               </button>
             </li>
-          ))}
+            ),
+          )}
         </ul>
       )}
 
@@ -262,9 +496,16 @@ export const ClipsScreen = () => {
             canEdit={canEdit}
             onClose={closePlayer}
             onDelete={(version) => askDelete(playing, version)}
+            onRename={(title) => saveTitle(playing, title)}
           />
         ) : null}
       </AnimatePresence>
+      <AnimatePresence>
+        {importing !== null ? (
+          <ImportDialog key={`import-${importing.file.name}`} file={importing.file} resume={importing.resume} phone={phone} onDone={importDone} onClose={closeImport} />
+        ) : null}
+      </AnimatePresence>
+      <DropOverlay visible={dragging} />
       <AnimatePresence>
         {confirming !== null ? (
           <ConfirmDelete
@@ -291,13 +532,17 @@ const ClipPlayer = ({
   canEdit,
   onClose,
   onDelete,
+  onRename,
 }: {
   clip: LibraryClip;
   phone: boolean;
   canEdit: boolean;
   onClose: () => void;
   onDelete: (version: Version) => void;
+  onRename: (title: string) => Promise<void>;
 }) => {
+  const [renaming, setRenaming] = useState(false);
+  const renameButton = useRef<HTMLButtonElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const toggleRef = useRef<HTMLButtonElement>(null);
   const [paused, setPaused] = useState(false);
@@ -357,7 +602,28 @@ const ClipPlayer = ({
         />
         <div className="clip-player-bar">
           <div className="clip-player-text">
-            <h2 id="clip-player-title">{clipTitle(clip)}</h2>
+            {renaming ? (
+              <TitleEditor
+                clip={clip}
+                className="clip-player-rename"
+                onSave={async (title) => {
+                  await onRename(title);
+                  setRenaming(false);
+                  requestAnimationFrame(() => renameButton.current?.focus({ preventScroll: true }));
+                }}
+                onCancel={() => {
+                  setRenaming(false);
+                  requestAnimationFrame(() => renameButton.current?.focus({ preventScroll: true }));
+                }}
+              />
+            ) : (
+              <h2 id="clip-player-title">
+                {clipTitle(clip)}
+                <button ref={renameButton} className="clip-title-rename" aria-label={`Rename ${clipTitle(clip)}`} title="Rename" onClick={() => setRenaming(true)}>
+                  <Icon name="rename" size={16} />
+                </button>
+              </h2>
+            )}
             <p>
               {showing === "edited" && clip.edited != null
                 ? [
@@ -491,5 +757,89 @@ const ConfirmDelete = ({
         </div>
       </motion.div>
     </>
+  );
+};
+
+/** A clip with its saved title (null or undefined: none). */
+const withTitleOf = (clip: LibraryClip, title: string | null | undefined): LibraryClip => {
+  const { title: _old, ...rest } = clip;
+  void _old;
+  return title == null ? rest : { ...rest, title };
+};
+
+/**
+ * The inline title field (ticket scl-7rb.23): Enter or Save stores it,
+ * Escape or Cancel leaves it as it was, an empty field clears the title (the
+ * clip shows its match again). The id and the files never change.
+ */
+const TitleEditor = ({
+  clip,
+  className,
+  tile = null,
+  onSave,
+  onCancel,
+}: {
+  clip: LibraryClip;
+  className: string;
+  /** The card's play tile, kept in place while the title is edited. */
+  tile?: ReactNode;
+  onSave: (title: string) => Promise<void>;
+  onCancel: () => void;
+}) => {
+  const [value, setValue] = useState(clip.title ?? "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const input = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    input.current?.focus({ preventScroll: true });
+    input.current?.select();
+  }, []);
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await onSave(value);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Could not rename the clip.");
+      setBusy(false);
+    }
+  };
+  return (
+    <form className={className} onSubmit={(event) => void submit(event)}>
+      {tile}
+      <input
+        ref={input}
+        className="clip-rename-input"
+        type="text"
+        value={value}
+        maxLength={CLIP_TITLE_MAX}
+        placeholder={matchLine(clip) || "Title"}
+        aria-label="Clip title"
+        aria-invalid={error !== null}
+        disabled={busy}
+        onChange={(event) => setValue(event.target.value)}
+        onKeyDown={(event) => {
+          if (isBackKey(event.nativeEvent)) {
+            // The field's own Escape / Back: it must not also close the dialog around it.
+            event.preventDefault();
+            event.stopPropagation();
+            onCancel();
+          }
+        }}
+      />
+      <button type="submit" className="clip-action" aria-label="Save title" title="Save title" disabled={busy}>
+        <Icon name="check" size={20} />
+      </button>
+      <button type="button" className="clip-action" aria-label="Cancel renaming" title="Cancel" onClick={onCancel} disabled={busy}>
+        <Icon name="close" size={16} />
+      </button>
+      {error !== null ? (
+        <span className="clip-rename-error" role="alert">
+          {error}
+        </span>
+      ) : null}
+    </form>
   );
 };

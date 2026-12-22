@@ -143,6 +143,15 @@ const colourTags = (matrix: VideoInfo["matrix"]): string[] =>
     ? ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]
     : ["-colorspace", "smpte170m", "-color_primaries", "smpte170m", "-color_trc", "smpte170m", "-color_range", "tv"];
 
+/**
+ * The same tags written onto the frames: ffmpeg 9 lets the frames' own (unknown) primaries and transfer win over
+ * the `-color_*` output options, so without this the edited video was tagged with its matrix only.
+ */
+const colourParams = (matrix: VideoInfo["matrix"]): string => {
+  const tag = matrix === "bt709" ? "bt709" : "smpte170m";
+  return `setparams=color_primaries=${tag}:color_trc=${tag}:colorspace=${tag}:range=tv`;
+};
+
 // ---------- compositing ----------
 
 /** Rasterises overlay SVGs with the clip font; identical SVGs (still drawings, freezes) are rasterised once. */
@@ -635,7 +644,7 @@ export const renderEditedVideo = async (
         "-hide_banner", "-loglevel", "error", "-y",
         "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${output.width}x${output.height}`, "-framerate", info.rate, "-i", "pipe:0",
         ...audioArgs,
-        "-filter_complex", `[0:v]scale=out_color_matrix=${info.matrix}:out_range=tv,format=yuv420p[v];${audioGraph(timeline, info.hasAudio)}`,
+        "-filter_complex", `[0:v]scale=out_color_matrix=${info.matrix}:out_range=tv,format=yuv420p,${colourParams(info.matrix)}[v];${audioGraph(timeline, info.hasAudio)}`,
         "-map", "[v]", "-map", "[a]",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", ...colourTags(info.matrix), "-r", info.rate,
         "-c:a", "aac", "-b:a", "160k", "-ar", "48000",
