@@ -14,7 +14,7 @@ It sits beside the clip in the Clip library, is re-runnable, and is deleted with
 
 The document is written as a hidden part file and renamed into place, so a reader never sees half of one.
 The editor's Format section runs it ("Find the ball", Server or Mac), and the edited video's render reads it whenever the frame follows the ball.
-A render made before a later ball pass reads as stale.
+A render whose frame follows the ball reads as out of date after a later ball pass.
 
 ## The document
 

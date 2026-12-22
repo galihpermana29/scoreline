@@ -47,6 +47,15 @@ export type Author = "person" | "agent" | "default";
 /** A stretch of the edited video, in its seconds: from the first frame showing it to the end of the last (exclusive). */
 export type Span = { from: number; to: number };
 
+/**
+ * The documents an edited video is drawn from, each as a fingerprint of what
+ * the render read (null: there was none, or this edit does not use it). The
+ * Clip library compares them with the documents as they are now to know
+ * whether the edited video is out of date (ticket scl-7rb.24).
+ */
+export type RenderDocument = "edit" | "scene3d" | "tracking" | "ballPass";
+export type RenderInputs = Record<RenderDocument, string | null>;
+
 /** What the render knows about the clip and its edited video. */
 export type NotesClip = {
   id: string;
@@ -157,6 +166,8 @@ export const buildEditedNotes = (args: {
   /** The footage's own size (a cropped format's video differs) and the crop frame's follow path the render used (ticket scl-7rb.21). */
   source?: { width: number; height: number };
   follow?: FollowPath | null;
+  /** What the render read, so a later change to any of it shows as out of date (ticket scl-7rb.24). */
+  inputs?: RenderInputs | null;
 }) => {
   const { clip, video, edit, scene, tracking } = args;
   const source = args.source ?? { width: video.width, height: video.height };
@@ -425,6 +436,7 @@ export const buildEditedNotes = (args: {
       recorded: { from: clip.clip.startAt, to: clip.clip.endAt },
       durationSeconds: clip.clip.durationSeconds,
     },
+    inputs: args.inputs ?? null,
     trim: { source: { from: t3(timeline.trim.start), to: t3(timeline.trim.end) } },
     notes,
     drawings,

@@ -351,7 +351,7 @@ html[data-tv="on"] .clip-action:focus-visible {
 
 .clip-badge {
   display: inline-block;
-  margin-left: 8px;
+  /* a space stands before it in the text, so a badge that wraps starts flush with its line */
   padding: 1px 7px;
   border-radius: 6px;
   background: var(--accent-bg);
@@ -359,6 +359,96 @@ html[data-tv="on"] .clip-action:focus-visible {
   font: var(--style-caption2-em);
   letter-spacing: 0.02em;
   vertical-align: 2px;
+}
+
+/* An edited video older than its edit (ticket scl-7rb.24): amber, on the card and in the player. */
+.clip-badge.is-stale {
+  background: var(--orange);
+  color: #1c1c1e;
+}
+
+.clip-row:has(.clip-stale) {
+  flex-wrap: wrap;
+}
+
+.clip-stale {
+  display: flex;
+  flex: 1 1 100%;
+  align-items: center;
+  gap: 10px 14px;
+  margin: 0 10px 10px;
+  padding: 10px 10px 10px 14px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--orange) 16%, transparent);
+}
+
+.clip-stale.is-running {
+  background: var(--fill);
+}
+
+.clip-stale p {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  min-width: 0;
+  gap: 2px 8px;
+  margin: 0;
+  color: var(--label);
+  font: var(--style-footnote);
+  letter-spacing: var(--track-footnote);
+  font-variant-numeric: tabular-nums;
+}
+
+.clip-stale strong {
+  font: var(--style-footnote-em);
+}
+
+.clip-stale-bar {
+  flex: 1 1 100%;
+  height: 4px;
+  margin-top: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--fill);
+}
+
+.clip-stale-bar span {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--label);
+  transform-origin: 0 50%;
+  transition: transform 0.3s linear;
+}
+
+.clip-stale-button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 14px;
+  border-radius: 10px;
+  background: var(--orange);
+  color: #1c1c1e;
+  font: var(--style-footnote-em);
+  white-space: nowrap;
+}
+
+.clip-stale-button[aria-disabled="true"] {
+  background: var(--fill);
+  color: var(--label-2);
+  cursor: default;
+}
+
+/* The remote's Down from a card goes to what sits under it, so on a TV the button leads the strip. */
+html[data-tv="on"] .clip-stale-button {
+  order: -1;
+}
+
+.clip-player .clip-stale {
+  flex: none;
+  margin: 12px 18px 0;
 }
 
 .clip-version {

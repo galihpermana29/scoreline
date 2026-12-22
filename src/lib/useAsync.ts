@@ -76,5 +76,8 @@ export const useAsync = <T>(
     run(true);
   }, [paused, refreshMs, run]);
 
-  return { state, reload: () => run(false), refresh: () => run(true) };
+  // Stable identities: effects depend on these, and a new function per render would restart their timers and requests forever.
+  const reload = useCallback(() => run(false), [run]);
+  const refresh = useCallback(() => run(true), [run]);
+  return { state, reload, refresh };
 };

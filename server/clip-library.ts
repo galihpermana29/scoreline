@@ -34,6 +34,7 @@
  * No auth: the self-hosted deployment has one user on a private LAN.
  */
 
+import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import type { Stats } from "node:fs";
 import { readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
@@ -44,6 +45,8 @@ import { pipeline } from "node:stream/promises";
 import { starterEdit, validateClipEdit, type ClipEdit, type EditProblem } from "../shared/clip-edit.js";
 import { agentTextProblems, emptyScene3d, validateScene3d, type Scene3d, type SceneProblem } from "../shared/clip-scene3d.js";
 import { cleanClipTitle } from "../shared/clip-package.js";
+import type { RenderDocument, RenderInputs } from "../shared/clip-edited-notes.js";
+import { activeFormat } from "../shared/clip-format.js";
 import { runProcess, type ClipDescription } from "./recorder.js";
 import { storedZip, zipLength, type ZipEntry } from "./zip.js";
 
@@ -53,14 +56,15 @@ const PACKAGE_ID = /^\d{8}-\d{6}-[A-Za-z0-9]{1,24}-[0-9a-f]{4}$/;
 export const isPackageId = (value: string): boolean => PACKAGE_ID.test(value);
 
 /**
- * A clip's edited video, when one was rendered. `stale`: the clip edit changed after the render; `notes`: its notes JSON
- * is there; `format`: the frame it was cut to and its pixel size, read from the notes (null for a render made before
+ * A clip's edited video, when one was rendered. `stale`: something it is drawn from changed after the render read it, and
+ * `changed` says what (ticket scl-7rb.24); `notes`: its notes JSON is there; `format`: the frame it was cut to and its pixel size, read from the notes (null for a render made before
  * them, ticket scl-7rb.21).
  */
 export type EditedVideo = {
   sizeBytes: number;
   renderedAt: string;
   stale: boolean;
+  changed: RenderDocument[];
   notes: boolean;
   format: { ratio: string; width: number; height: number } | null;
 };
@@ -249,13 +253,15 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
         const editedName = `${id}.edited.mp4`;
         const editedAt = modified.get(editedName);
         const notes = editedAt !== undefined && sizes.has(`${id}.edited.json`) ? await readNotes(id) : null;
+        const changed = editedAt === undefined ? [] : await changedSinceRender(id);
         const edited: EditedVideo | null =
           editedAt === undefined
             ? null
             : {
                 sizeBytes: sizes.get(editedName) ?? 0,
                 renderedAt: new Date(editedAt).toISOString(),
-                stale: Math.max(modified.get(`${id}.edit.json`) ?? 0, modified.get(`${id}.scene3d.json`) ?? 0) > editedAt,
+                stale: changed.length > 0,
+                changed,
                 notes: notes !== null,
                 format: notes === null ? null : notesFormat(notes.text),
               };
@@ -266,6 +272,69 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     }
     clips.sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : a.id < b.id ? 1 : -1));
     return { clips, totalBytes };
+  };
+
+  /** Fingerprints of the big documents, kept while the file on disk is the same one. */
+  const fingerprints = new Map<string, { key: string; hash: string }>();
+  const fileFingerprint = async (file: string): Promise<string | null> => {
+    const info = await stat(file).catch(() => null);
+    if (info === null) return null;
+    const key = `${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`;
+    const known = fingerprints.get(file);
+    if (known?.key === key) return known.hash;
+    const bytes = await readFile(file).catch(() => null);
+    if (bytes === null) return null;
+    const hash = createHash("sha256").update(bytes).digest("hex").slice(0, 32);
+    fingerprints.set(file, { key, hash });
+    return hash;
+  };
+  const valueFingerprint = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 32);
+
+  /** Which documents a render of this clip edit reads: the 3D scene and the tracking only draw 3D moments, the ball pass only moves a crop frame that follows the ball. */
+  const documentsOf = (edit: ClipEdit): Record<RenderDocument, boolean> => {
+    const three = edit.time.some((effect) => effect.kind === "3d");
+    return { edit: true, scene3d: three, tracking: three, ballPass: activeFormat(edit)?.frame === "follow" };
+  };
+
+  /**
+   * What a render of the clip would read right now, as fingerprints (ticket
+   * scl-7rb.24). The render takes them BEFORE it reads anything and stores
+   * them in the edited video's notes, so a document saved at any later point -
+   * while the render still runs included - differs from what was drawn.
+   */
+  const renderInputs = async (id: string): Promise<RenderInputs | null> => {
+    const edit = (await readEdit(id))?.edit;
+    if (edit === undefined) return null;
+    const used = documentsOf(edit);
+    return {
+      edit: valueFingerprint(edit),
+      scene3d: used.scene3d ? valueFingerprint((await readScene3d(id))?.scene ?? null) : null,
+      tracking: used.tracking ? await fileFingerprint(trackingPath(id)) : null,
+      ballPass: used.ballPass ? await fileFingerprint(ballPassPath(id)) : null,
+    };
+  };
+
+  /**
+   * The documents that changed since the edited video was drawn from them;
+   * empty when it is up to date (or there is none). An edited video without
+   * recorded inputs (rendered before ticket scl-7rb.24, or whose notes could
+   * not be written) is judged by the files' times instead.
+   */
+  const changedSinceRender = async (id: string): Promise<RenderDocument[]> => {
+    const video = await stat(editedPath(id)).catch(() => null);
+    if (video === null) return [];
+    const now = await renderInputs(id);
+    if (now === null) return [];
+    const names: RenderDocument[] = ["edit", "scene3d", "tracking", "ballPass"];
+    const notes = await readNotes(id);
+    const drawn = notes === null ? null : ((JSON.parse(notes.text) as { inputs?: RenderInputs | null }).inputs ?? null);
+    if (drawn !== null) return names.filter((name) => (drawn[name] ?? null) !== now[name]);
+    const files: Record<RenderDocument, string> = { edit: editPath(id), scene3d: scene3dPath(id), tracking: trackingPath(id), ballPass: ballPassPath(id) };
+    const found = await readEdit(id);
+    if (found === null) return [];
+    const used = documentsOf(found.edit);
+    const times = await Promise.all(names.map((name) => (used[name] ? stat(files[name]).then((info) => info.mtimeMs, () => 0) : 0)));
+    return names.filter((_, index) => (times[index] ?? 0) > video.mtimeMs);
   };
 
   /** The format the notes report for their video (`video.format.ratio`, `video.width`, `video.height`). */
@@ -477,6 +546,8 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     trackingPath,
     scene3dPath,
     ballPassPath,
+    renderInputs,
+    changedSinceRender,
   };
 };
 

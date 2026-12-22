@@ -485,7 +485,8 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
           return null;
         });
         if (listing === null) json(res, 500, { message: "The clip library is not reachable." });
-        else json(res, 200, listing);
+        // A clip whose edited video is being rendered right now says how far it is (ticket scl-7rb.24).
+        else json(res, 200, { ...listing, clips: listing.clips.map((clip) => ({ ...clip, rendering: renderer.progress(clip.id) })) });
         return;
       }
       if (req.method !== "POST") {

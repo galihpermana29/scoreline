@@ -105,7 +105,7 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
   // takes it at once; when persisted it is applied again to the latest saved scene (so an agent's or another tab's
   // entries are kept) and saved, one save at a time in the order made. Each change is a pure transform, so applying it
   // again on a fresh copy is safe.
-  const sceneQueue = useRef<Promise<unknown>>(Promise.resolve());
+  const sceneQueue = useRef<Promise<string | null>>(Promise.resolve(null));
   const updateScene = useCallback(
     (transform: (scene: Scene3d) => Scene3d, persist = true): Promise<string | null> => {
       setScene3d((current) => transform(current ?? emptyScene3d(clip.id)));
@@ -129,6 +129,10 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
         }
       });
       sceneQueue.current = run;
+      // Settled and reported: a failure (its change is taken back above) must not block a later render.
+      void run.then(() => {
+        if (sceneQueue.current === run) sceneQueue.current = Promise.resolve(null);
+      });
       return run;
     },
     [clip.id],
@@ -301,6 +305,12 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
   }, [clip.id, pieces3d, trackedTick, savedTick, moments3d]);
   /** Saves now (the render reads the saved document); false when the document does not save. */
   const flush = useCallback(async (): Promise<boolean> => {
+    // The 3D scene saves on its own queue (camera POVs, looks, ball keys): a render must not start before the last one landed.
+    let scenes: Promise<string | null>;
+    do {
+      scenes = sceneQueue.current;
+      if ((await scenes) !== null) return false;
+    } while (scenes !== sceneQueue.current);
     const { doc: current, revision } = latest.current;
     if (revision === savedRevision.current) return true;
     const outcome = await saveClipEdit(current);

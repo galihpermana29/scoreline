@@ -1,5 +1,6 @@
 import type { Match } from "../domain/match";
 import type { StreamOption } from "./streams";
+import type { RenderDocument } from "../../shared/clip-edited-notes";
 
 /**
  * The app's half of the clip recorder (server/recorder.ts, ADR 0001): a
@@ -163,8 +164,10 @@ export type LibraryClip = {
   quality: { width: number | null; height: number | null; fps: number | null };
   clip: { startAt: string; endAt: string; durationSeconds: number };
   sizeBytes: number;
-  /** The edited video rendered from the clip edit, when there is one. `stale`: the edit changed since. */
-  edited?: { sizeBytes: number; renderedAt: string; stale: boolean; notes?: boolean; format?: { ratio: string; width: number; height: number } | null } | null;
+  /** How far the edited video's running render is (0..1), or null when none runs. */
+  rendering?: number | null;
+  /** The edited video rendered from the clip edit, when there is one. `stale`: what it was drawn from changed since (`changed` says what). */
+  edited?: { sizeBytes: number; renderedAt: string; stale: boolean; changed?: RenderDocument[]; notes?: boolean; format?: { ratio: string; width: number; height: number } | null } | null;
 };
 
 export type ClipListing = { clips: LibraryClip[]; totalBytes: number };
@@ -247,6 +250,13 @@ export const formatBytes = (bytes: number): string => {
 /** The edited video's player source, streamed with Range support. */
 export const editedVideoUrl = (id: string): string => `/api/clips/${encodeURIComponent(id)}/edited`;
 
+/**
+ * The same video for watching, with its render time in the address: the
+ * browser keeps a video it already loaded for an address (`no-store` does not
+ * stop that), and would play the old one after a new render.
+ */
+export const editedWatchUrl = (id: string, renderedAt: string): string => `${editedVideoUrl(id)}?rendered=${encodeURIComponent(renderedAt)}`;
+
 /** The ratio a social-format edited video was cut to (`9:16`), or null for the clip's own frame (ticket scl-7rb.21). */
 export const editedRatio = (clip: LibraryClip): string | null => {
   const ratio = clip.edited?.format?.ratio;
@@ -282,8 +292,22 @@ export const deleteEditedVideo = async (id: string): Promise<void> => {
 export type RenderStatus =
   | { state: "idle" }
   | { state: "running"; progress: number; startedAt: string }
-  | { state: "done"; renderedAt: string; sizeBytes: number; durationSeconds: number | null; renderSeconds: number | null; stale: boolean }
+  | { state: "done"; renderedAt: string; sizeBytes: number; durationSeconds: number | null; renderSeconds: number | null; stale: boolean; changed?: RenderDocument[] }
   | { state: "failed"; message: string; finishedAt: string };
+
+const CHANGED_NAMES: Record<RenderDocument, string> = {
+  edit: "the clip edit",
+  scene3d: "the 3D scene",
+  tracking: "the tracking",
+  ballPass: "the ball pass",
+};
+
+/** What changed after a render, in words: "the clip edit and the 3D scene". */
+export const changedWords = (changed: readonly RenderDocument[] | undefined): string => {
+  const names = (changed ?? []).map((name) => CHANGED_NAMES[name]);
+  if (names.length === 0) return "the clip edit";
+  return names.length === 1 ? names[0]! : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]!}`;
+};
 
 const renderUrl = (id: string): string => `/api/clips/${encodeURIComponent(id)}/render`;
 

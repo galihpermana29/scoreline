@@ -40,11 +40,11 @@
 
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
-import { readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { readFile, rename, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Resvg } from "@resvg/resvg-js";
 import type { ClipEdit } from "../shared/clip-edit.js";
-import { buildEditedNotes, type NotesClip } from "../shared/clip-edited-notes.js";
+import { buildEditedNotes, type NotesClip, type RenderDocument, type RenderInputs } from "../shared/clip-edited-notes.js";
 import { CLIP_FONT_FAMILY, renderScene, type Lens, type Scene } from "../shared/clip-scene.js";
 import type { Scene3d } from "../shared/clip-scene3d.js";
 import { insetRect } from "../shared/clip-scene3d-state.js";
@@ -61,7 +61,7 @@ import type { CameraRect } from "../shared/clip-edit.js";
 export type RenderStatus =
   | { state: "idle" }
   | { state: "running"; progress: number; startedAt: string }
-  | { state: "done"; renderedAt: string; sizeBytes: number; durationSeconds: number | null; renderSeconds: number | null; stale: boolean }
+  | { state: "done"; renderedAt: string; sizeBytes: number; durationSeconds: number | null; renderSeconds: number | null; stale: boolean; changed: RenderDocument[] }
   | { state: "failed"; message: string; finishedAt: string };
 
 export type RenderStart = { kind: "started"; status: RenderStatus } | { kind: "busy"; status: RenderStatus } | { kind: "no-clip" };
@@ -80,6 +80,9 @@ export type RenderLibrary = {
   scene3dPath: (id: string) => string;
   /** The ball pass the crop frame's Follow ball follows (`<id>.ballpass.json`, ticket scl-7rb.21). */
   ballPassPath: (id: string) => string;
+  /** Fingerprints of what a render would read now, and what changed since the edited video was drawn (ticket scl-7rb.24). */
+  renderInputs: (id: string) => Promise<RenderInputs | null>;
+  changedSinceRender: (id: string) => Promise<RenderDocument[]>;
 };
 
 export type RendererConfig = {
@@ -585,6 +588,9 @@ export const renderEditedVideo = async (
   control: RenderControl,
   onProgress: (progress: number) => void,
 ): Promise<RenderResult> => {
+  const startedAt = Date.now();
+  // Before anything is read: whatever is saved from here on is not (surely) in this video, so it must read as a change.
+  const inputs = await library.renderInputs(id);
   const found = await library.readEdit(id);
   if (found === null) throw new Error("No such clip.");
   const edit = found.edit;
@@ -595,7 +601,6 @@ export const renderEditedVideo = async (
     () => null,
   );
   const rasterise = () => createOverlayRasteriser(config.fontFile);
-  const startedAt = Date.now();
   const input = library.videoPath(id);
   const part = renderPartPath(config.libraryDir, id);
   const notesPart = notesPartPath(config.libraryDir, id);
@@ -715,6 +720,7 @@ export const renderEditedVideo = async (
         tracking: notesTracking,
         source: { width, height },
         follow: framing.follow,
+        inputs,
       });
       await writeFile(notesPart, `${JSON.stringify(notes, null, 2)}\n`, "utf8");
       wroteNotes = true;
@@ -725,7 +731,12 @@ export const renderEditedVideo = async (
     await rename(part, library.editedPath(id));
     const notesLanded = wroteNotes && (await rename(notesPart, library.editedNotesPath(id)).then(() => true, () => false));
     // Never leave the previous render's notes beside the new video.
-    if (!notesLanded) await unlink(library.editedNotesPath(id)).catch(() => undefined);
+    if (!notesLanded) {
+      await unlink(library.editedNotesPath(id)).catch(() => undefined);
+      // Without notes nothing records what was read, and the files' times decide: the video then carries the time the
+      // render started, so a save made while it ran is still newer than it.
+      await utimes(library.editedPath(id), new Date(startedAt), new Date(startedAt)).catch(() => undefined);
+    }
     return { totalFrames, durationSeconds: Math.round(timeline.duration * 1000) / 1000, renderSeconds: Math.round((Date.now() - startedAt) / 100) / 10 };
   } catch (error) {
     for (const child of children) child.kill("SIGKILL");
@@ -759,11 +770,7 @@ export const createRenderer = (config: RendererConfig, library: RenderLibrary) =
       return job.status;
     }
     if (file !== null && file.isFile()) {
-      const edit = await stat(library.editPath(id)).catch(() => null);
-      const scene = await stat(library.scene3dPath(id)).catch(() => null);
-      // A ball pass run after the render moves a crop frame that follows the ball.
-      const ballPass = await stat(library.ballPassPath(id)).catch(() => null);
-      const followMoved = ballPass !== null && ballPass.mtimeMs > file.mtimeMs && activeFormat((await library.readEdit(id))?.edit ?? {})?.frame === "follow";
+      const changed = await library.changedSinceRender(id);
       const last = finished.get(id);
       return {
         state: "done",
@@ -771,11 +778,18 @@ export const createRenderer = (config: RendererConfig, library: RenderLibrary) =
         sizeBytes: file.size,
         durationSeconds: last?.durationSeconds ?? null,
         renderSeconds: last?.renderSeconds ?? null,
-        // The clip edit or its 3D scene changed after this render: the video no longer shows it.
-        stale: (edit !== null && edit.mtimeMs > file.mtimeMs) || (scene !== null && scene.mtimeMs > file.mtimeMs) || followMoved,
+        // Something it is drawn from changed after this render read it: the video no longer shows it.
+        stale: changed.length > 0,
+        changed,
       };
     }
     return { state: "idle" };
+  };
+
+  /** How far a clip's running render is (0..1), or null when none runs. */
+  const progress = (id: string): number | null => {
+    const job = jobs.get(id);
+    return job?.status.state === "running" ? job.status.progress : null;
   };
 
   /** Starts a render of the clip's saved edit (or the starter: the trimmed clip as is). */
@@ -905,7 +919,7 @@ export const createRenderer = (config: RendererConfig, library: RenderLibrary) =
     );
   };
 
-  return { start, status, cancel, frame, grass };
+  return { start, status, progress, cancel, frame, grass };
 };
 
 export type Renderer = ReturnType<typeof createRenderer>;

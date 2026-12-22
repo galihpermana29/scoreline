@@ -392,8 +392,13 @@ An agent writing the document directly gets the same result by setting `from` an
 |---|---|
 | `idle` | Nothing rendered yet and nothing running. |
 | `running` | `progress` (0 to 1), `startedAt`. |
-| `done` | `renderedAt`, `sizeBytes`, `durationSeconds` (the edited video's length), `renderSeconds` (how long the render took; `durationSeconds` and `renderSeconds` are `null` when the render ran before the server last started), `stale` (`true` when the edit was saved after this render: render again to include the change). |
+| `done` | `renderedAt`, `sizeBytes`, `durationSeconds` (the edited video's length), `renderSeconds` (how long the render took; `durationSeconds` and `renderSeconds` are `null` when the render ran before the server last started), `stale` (`true` when something the video is drawn from changed after the render read it: render again to include the change), `changed` (what did: any of `edit`, `scene3d`, `tracking`, `ballPass`). |
 | `failed` | `message` (ffmpeg's own words, for example a missing encoder), `finishedAt`. The previous edited video, if any, stays in place and is still served; the status goes back to `done` once a render succeeds. |
+
+Out of date (`stale`) is decided by content, not by time: before a render reads anything it fingerprints the clip edit, and, when the edit has a 3D moment, the 3D scene and the tracking, and, when the frame follows the ball, the ball pass.
+The fingerprints are stored in the edited video's notes (`inputs`, `docs/clip-edited-notes-format.md`), so a save made while the render runs counts as a change, and saving the same content again does not.
+An edited video without them (rendered before they existed, or whose notes could not be written) is compared by file times.
+`GET /api/clips` carries the same `edited.stale` and `edited.changed` per clip, plus `rendering` (0 to 1 while its render runs, else `null`); the Clips screen marks such a video "out of date" on its card and in its player, with a Render again button.
 
 The edited video is H.264 (yuv420p, BT.709 tags for HD clips) at the clip's own size (or its format's size, see "Format") and frame rate, with AAC sound, and its length is exactly the output timeline's.
 Frames are drawn by the same scene code as the editor (`shared/clip-scene.ts`) and rasterised on the server; the font is the same Barlow SemiBold.

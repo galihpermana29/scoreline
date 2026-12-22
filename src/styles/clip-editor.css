@@ -1337,6 +1337,18 @@ kbd {
   color: var(--label);
 }
 
+.ce-render-button.is-stale {
+  background: var(--orange);
+  color: #1c1c1e;
+}
+
+.ce-render-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #1c1c1e;
+}
+
 .ce-render-button:disabled {
   opacity: 0.6;
   cursor: default;
@@ -1353,6 +1365,10 @@ kbd {
 @media (hover: hover) and (pointer: fine) {
   .ce-render-button:hover:not(:disabled) {
     background: var(--accent-bg-hover);
+  }
+
+  .ce-render-button.is-stale:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--orange) 86%, #ffffff);
   }
 
   .ce-render-button.is-done:hover:not(:disabled) {
