@@ -2,12 +2,19 @@
 
 A local React mirror-client for a third-party sports-streaming network (Indonesian-facing; the network family is deliberately unnamed in this repo).
 The app mirrors their match listings from the protobuf feed and embeds their actual video streams.
-There is no backend - only Vite dev-server middleware - and every domain the source network uses is a time bomb that rotates as it gets blocked.
+Its server side is the self-hosted adapter (`server/selfhost.ts`, the home-server deployment), plus the Vite dev-server middleware in development; every domain the source network uses is a time bomb that rotates as it gets blocked.
 This guide is written for an agent with an empty context window: read it top to bottom before touching the streaming pipeline.
+The clip side (Record, Import, the editor, tracking, 3D moments, the director agent and the render) has its own code map: `docs/clip-pipeline.md`.
 
 - Stack: Vite + React 19 + TypeScript + `motion`. No test suite; `npm run typecheck` is the gate.
 - Dev server: `npm run dev`, port 5188, strict - if the port is taken, find and kill the stale process rather than changing the port (the probe middleware derives its Referer from it, see below).
 - Working agreement: never commit or push unless the user explicitly says so in that message.
+
+## Clips and 3D: where to look
+
+A guide for finding code, not rules: `docs/clip-pipeline.md` maps every part of the clip pipeline to its files.
+In short: tracking (players, ball, camera, the `.onnx` models) is `server/tracking/`; the 3D look (player model, kits, pitch, stands, overlays) is `src/scene3d/` and `public/scene3d/player.glb`; what a 3D moment says is `shared/clip-scene3d*.ts` and `shared/clip-ball.ts`; the render is `server/clip-render.ts`.
+File formats are in `docs/clip-*-format.md`; the dated facts below record what each ticket measured.
 
 ## The one rule that outranks everything else
 
