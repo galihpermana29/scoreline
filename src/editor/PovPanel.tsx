@@ -15,7 +15,8 @@ import {
 } from "../../shared/clip-scene3d";
 import type { FreeCamera } from "./freeCamera";
 import type { Moments3d } from "../scene3d/runtime";
-import { Scene3dView } from "../scene3d/view";
+import { ensurePlayerModel } from "../scene3d/players";
+import { ensureSceneFont, Scene3dView } from "../scene3d/view";
 import { freeTime, withCustomAngle, type Range } from "./povs";
 import { PovCone, viewOfPose } from "./PovCone";
 
@@ -138,6 +139,90 @@ const useThumbs = (moments3d: Moments3d, from: number, to: number, base: CameraS
   return thumbs;
 };
 
+const MONITOR_WIDTH = 480;
+
+/**
+ * The POV panel's live camera monitor: the moment as this POV's camera
+ * shows it at the instant the camera has arrived (or the POV's own time
+ * before any move), drawn at 480 px with the same 3D view the render uses.
+ * It follows every cone or Height change; the editor's main preview is
+ * only part of the layout, so this is the surface to compose the shot on.
+ */
+const PovMonitor = ({
+  moments3d,
+  from,
+  to,
+  shot,
+  aspect,
+  view,
+}: {
+  moments3d: Moments3d;
+  from: number;
+  to: number;
+  shot: CameraShot;
+  aspect: number;
+  /** The camera as a custom view (for the readout), when the POV has one. */
+  view: ShotView | null;
+}) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const viewRef = useRef<Scene3dView | null>(null);
+  const [ready, setReady] = useState(false);
+  const ratio = Number.isFinite(aspect) && aspect > 0 ? aspect : 16 / 9;
+  const height = Math.max(1, Math.round(MONITOR_WIDTH / ratio));
+  useEffect(() => {
+    let cancelled = false;
+    // One extra draw once the rig and the clip font are in, so the first frame is never stick figures or fallback text.
+    void Promise.all([ensurePlayerModel(), ensureSceneFont()]).then(
+      () => {
+        if (!cancelled) setReady(true);
+      },
+      () => undefined,
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (canvas === null) return;
+    if (viewRef.current === null) viewRef.current = new Scene3dView(MONITOR_WIDTH, height, canvas);
+    else viewRef.current.resize(MONITOR_WIDTH, height);
+    const state = moments3d.povStill(from, to, shot);
+    if (state !== null) viewRef.current.render(state);
+  }, [moments3d, from, to, shot, aspect, height, ready]);
+  useEffect(
+    () => () => {
+      viewRef.current?.dispose();
+      viewRef.current = null;
+    },
+    [],
+  );
+  const readout =
+    view === null
+      ? null
+      : `${view.height < 10 ? view.height.toFixed(1) : Math.round(view.height)} m up · ${Math.round(Math.hypot(view.distance, view.height))} m · ${Math.round(view.fov)}°`;
+  return (
+    <div className="ce-pov-monitor">
+      <div className="ce-pov-monitor-frame">
+        <canvas
+          ref={canvasRef}
+          className="ce-pov-monitor-canvas"
+          width={MONITOR_WIDTH}
+          height={height}
+          role="img"
+          aria-label={`Live view through the ${SHOT_LABELS[shot.shot].toLowerCase()} camera`}
+        />
+        <svg className="ce-pov-monitor-grid" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden>
+          <path d="M33.333 0V100M66.667 0V100M0 33.333H100V66.667H0" />
+          <path className="is-cross" d="M48.75 50H51.25M50 48.75V51.25" />
+        </svg>
+        <span className="ce-pov-monitor-badge">Live camera</span>
+        {readout !== null ? <span className="ce-pov-monitor-readout">{readout}</span> : null}
+      </div>
+    </div>
+  );
+};
+
 
 export const PovPanel = ({
   range,
@@ -149,6 +234,7 @@ export const PovPanel = ({
   write,
   open,
   seek,
+  align,
   freeCamera,
 }: {
   /** The 3D moment as the 3D draws it (its range inside the trim). */
@@ -165,6 +251,8 @@ export const PovPanel = ({
   /** Selects a POV and puts the playhead where its camera has arrived. */
   open: (index: number) => void;
   seek: (source: number) => void;
+  /** Puts the playhead where this POV's camera has arrived (before a cone or Height drag makes the main preview show it). */
+  align: () => void;
   /** The 3D preview's orbit mode: a custom POV re-opens its angle there and re-captures it. */
   freeCamera: FreeCamera;
 }) => {
@@ -174,6 +262,7 @@ export const PovPanel = ({
   const orbitVersion = useSyncExternalStore(freeCamera.subscribe, freeCamera.snapshot);
   const orbitOn = orbitVersion >= 0 && freeCamera.on;
   const targets = useMemo(() => moments3d.shotTargets(range.from, range.to), [moments3d, range.from, range.to, entry]);
+  const monitorAspect = moments3d.previewAspect(range.from, range.to);
   const thumbs = useThumbs(moments3d, range.from, range.to, shot, aspect);
   const plan = moments3d.povPlan(range.from, range.to, shot);
   const view = shot.shot === "custom" && shot.view !== undefined ? shot.view : plan === null ? null : viewOfPose(plan.pose);
@@ -227,12 +316,13 @@ export const PovPanel = ({
 
   return (
     <div className="ce-pov">
+      <PovMonitor moments3d={moments3d} from={range.from} to={range.to} shot={shot} aspect={monitorAspect} view={view} />
       <p className="ce-help">
         From {shot.t.toFixed(2)} s the 3D camera moves to {SHOT_LABELS[shot.shot].toLowerCase()}
         {shot.shot === "broadcast-hold" || shot.shot === "custom" ? "" : ` on ${targetName(shot.target)}`}, and holds it until the next POV.
         {entry?.shotsBy === "person" ? " The agent keeps your POVs unless a note inside the moment asks it to redo the camera." : ""}
       </p>
-      <PovCone plan={plan} view={view} ghost={ghost} aspect={aspect} focus={focus} onChange={coneChange} />
+      <PovCone plan={plan} view={view} ghost={ghost} aspect={aspect} focus={focus} onChange={coneChange} onStart={align} />
       <p className="ce-help">
         {shot.shot === "custom"
           ? "Drag the camera to where it stands, the cross to what it looks at, the dot on the cone's edge to zoom."

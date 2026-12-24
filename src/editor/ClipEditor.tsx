@@ -386,6 +386,26 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
     },
     [povsOf, select, pieceOf, moments3d, clock],
   );
+  /** Puts the playhead where a POV's camera has arrived (no selection change): the main preview follows a cone or Height drag. */
+  const alignPov = useCallback(
+    (moment: number, index: number) => {
+      const shot = povsOf(moment)[index];
+      if (shot === undefined) return;
+      const piece = pieceOf(moment);
+      if (piece === undefined) {
+        if (Math.abs(clock.moment().source - shot.t) > 0.02) clock.seekSource(shot.t);
+        return;
+      }
+      const arrival = moments3d.povPlan(piece.from, piece.to, shot)?.arrival;
+      if (arrival === null || arrival === undefined) {
+        if (Math.abs(clock.moment().source - shot.t) > 0.02) clock.seekSource(shot.t);
+        return;
+      }
+      const target = piece.outFrom + arrival;
+      if (Math.abs(clock.moment().output - target) > 0.02) clock.seekOutput(target);
+    },
+    [povsOf, pieceOf, moments3d, clock],
+  );
   /** Writes a moment's POVs as the person's (the preview at once; saved when `persist`), keeping POV `select` selected. */
   const writePovs = useCallback(
     (moment: number, shots: CameraShot[], options: { persist: boolean; select?: number | null } = { persist: true }): Promise<string | null> => {
@@ -1159,7 +1179,7 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
           calibrationUi={calibrationUi}
           setCalibrationUi={setCalibrationUi}
           freeCamera={freeCamera}
-          povs={{ of: povsOf, range: drawnRange, write: writePovs, open: openPov, add: addPov, remove: removePov }}
+          povs={{ of: povsOf, range: drawnRange, write: writePovs, open: openPov, align: alignPov, add: addPov, remove: removePov }}
           format={{ follow, ballPass, onBallPassed, add: addCrop, entries: format === null ? [] : cropEntries(format), source: clipSize }}
           ball={{
             of: ballOf,

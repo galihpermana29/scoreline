@@ -1,7 +1,7 @@
 import type { ClipEdit } from "../../shared/clip-edit";
 import { beatAt, localAtScene, orbitSeconds, sceneFor, type CameraShot, type MomentBall, type Scene3d } from "../../shared/clip-scene3d";
 import { prepareMoment, sceneStateAt, shotArrival, shotCamera, type Prepared, type SceneState } from "../../shared/clip-scene3d-state";
-import { pictureRay, pitchToWorld, projectPoint, worldToPitch, type CameraPose, type PictureWindow } from "../../shared/clip-camera3d";
+import { pictureRay, pitchToWorld, projectPoint, windowPose, worldToPitch, type CameraPose, type PictureWindow } from "../../shared/clip-camera3d";
 import { project, type Mat3, type Vec2 } from "../../shared/clip-pitch";
 import { groundMappingAt } from "../../shared/clip-ground";
 import { BALL_LEAD, clampToSurround, framePose, type Arc, type FlightRefusal, type KeyState } from "../../shared/clip-ball";
@@ -191,6 +191,41 @@ export class Moments3d {
     const camera = shotCamera(prepared, shot, { previous: state.pose, local });
     const at = shot.shot === "orbit" ? local + orbitSeconds(shot.duration) / 2 : local;
     return { ...state, pose: camera.at(state.scene, at), effect: null, hud: 0, alpha: 1 };
+  }
+
+  /**
+   * The aspect ratio a moment's 3D picture is drawn at: the clip's own, or
+   * the cropped format's output frame when the edit has one.
+   */
+  previewAspect(from: number, to: number): number {
+    const base = this.look.width / this.look.height;
+    const frame = this.frames.get(sliceKey(from, to)) ?? null;
+    return frame === null ? base : base * (frame.out.w / frame.out.h);
+  }
+
+  /**
+   * A still through a POV's own camera when it has settled (the POV
+   * panel's live camera monitor): the moment at the shot's arrival (or its
+   * own time before any move) seen through that shot's camera, the overlay
+   * hidden, and a cropped format's frame centred as its shots hold it. An
+   * orbit is shown half way round. Null before the clip edit is loaded.
+   */
+  povStill(from: number, to: number, shot: CameraShot): SceneState | null {
+    const prepared = this.preparedFor(from, to);
+    if (prepared === null) return null;
+    const arrival = shotArrival(prepared, shot);
+    const local = arrival ?? localAtScene(prepared.beats, Math.min(to, Math.max(from, shot.t)));
+    const state = sceneStateAt(prepared, beatAt(prepared.beats, local));
+    const camera = shotCamera(prepared, shot, { previous: state.pose, local });
+    const at = shot.shot === "orbit" ? local + orbitSeconds(shot.duration) / 2 : local;
+    let pose = camera.at(state.scene, at);
+    const frame = prepared.input.frame;
+    if (frame !== undefined && frame !== null) {
+      // During the play a cropped format centres its window; the shots are framed in the clip's own aspect before it.
+      const edge = frame.out;
+      pose = windowPose(pose, prepared.input.aspect, { x: (1 - edge.w) / 2, y: (1 - edge.h) / 2, w: edge.w, h: edge.h });
+    }
+    return { ...state, pose, effect: null, hud: 0, alpha: 1 };
   }
 
   /**
