@@ -268,7 +268,7 @@ export class Scene3dView {
     draw.ground(state);
     if (solid) {
       this.crowd.setLight(state.look.style === "grey");
-      this.crowd.render(state.figures, this.camera);
+      this.crowd.render(state.figures, this.camera, state.ball);
       ctx.globalAlpha = 1;
       ctx.drawImage(this.crowd.canvas, 0, 0, this.width, this.height);
     }

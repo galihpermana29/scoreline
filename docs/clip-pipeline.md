@@ -82,7 +82,7 @@ Everything below is three.js, the same code in the editor Preview, `/clips/<id>/
 
 | What you see | Where |
 |---|---|
-| The player body and its four animations (idle, walk, jog, sprint) | `public/scene3d/player.glb` (Quaternius mannequin, CC0, `public/scene3d/LICENSE.md`), packed by `scripts/player-model/pack.mjs` |
+| The player body and its animations (idle, walk, jog, sprint, crouch idle, crouch forward) | `public/scene3d/player.glb` (Quaternius mannequin, CC0, `public/scene3d/LICENSE.md`), packed by `scripts/player-model/pack.mjs` |
 | Kits, numbers, animation choice, stick figures | `src/scene3d/players.ts` |
 | Pitch, lines, goals, stands, sky, lights, and the three looks (Dark grey, Real grass, Studio) | `src/scene3d/grass-world.ts` |
 | Arrows, rings, callout chips, labels, note chips, the header, the footage inset | `src/scene3d/view.ts` |

@@ -2,8 +2,9 @@ import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { clone as cloneRig } from "three/examples/jsm/utils/SkeletonUtils.js";
 import { PERSON_HEIGHT, type Figure } from "../../shared/clip-scene3d-state";
-import { kickLegAt, type Leg } from "../../shared/clip-players";
+import { kickLegAt, kickUpperAt, type Leg } from "../../shared/clip-players";
 import { CLIP_FONT_FAMILY } from "../../shared/clip-scene";
+import type { Vec3 } from "../../shared/clip-camera3d";
 import { LIGHT_FROM } from "./grass-world";
 
 /**
@@ -15,21 +16,23 @@ import { LIGHT_FROM } from "./grass-world";
  * file only poses and draws.
  *
  * The rig is Quaternius's Universal Animation Library mannequin (CC0 1.0,
- * public/scene3d/LICENSE.md), packed with its idle, walk, jog and sprint
- * loops by scripts/player-model/pack.mjs. The kit is painted by cutting the
- * mesh into skin, hair, shirt, shorts, socks and boots by bone and height in
- * the bind pose (the rig's one material is a plain colour), so each region
- * takes a plain material; the shirt number is a small textured card on the
- * upper back, riding the chest bone.
+ * public/scene3d/LICENSE.md), packed with its idle, walk, jog, sprint and
+ * crouch-idle / crouch-forward loops by scripts/player-model/pack.mjs. The
+ * kit is painted by cutting the mesh into skin, hair, shirt, shorts, socks
+ * and boots by bone and height in the bind pose (the rig's one material is a
+ * plain colour), so each region takes a plain material; the shirt number is
+ * a small textured card on the upper back, riding the chest bone.
  *
  * Poses are set, never stepped: every loop's time is written from the
- * state, so a frame drawn twice is the same frame. The kick is keyed by
- * hand on top (the pack has no kick loop): the striking leg's thigh, shin
- * and foot are turned to absolute angles in the body's own frame and
- * blended over the gait, and those bones are put back to their gait pose
- * before the next frame - the mixer only rewrites a bone whose animated
- * value changed, so a standing player's kick would otherwise pile onto the
- * last frame's and spin the leg round.
+ * state, so a frame drawn twice is the same frame. The view adds the
+ * procedural layers on top of the mixed gait: the root leans into speed
+ * and acceleration and banks through turns; the upper spine, neck and head
+ * turn toward the ball; the kick is keyed by hand (the pack has no kick
+ * loop), the striking thigh, shin and foot turned to absolute angles in the
+ * body's frame while the spine twists/leans and the arms counter-swing; and
+ * the procedural bones are put back to their gait pose before the next mix
+ * (the mixer only rewrites a bone whose animated value changed, so a
+ * standing player's kick would otherwise pile onto the last frame's).
  */
 
 export const PLAYER_MODEL_URL = "/scene3d/player.glb";
@@ -46,7 +49,14 @@ const BOOTS = "#141414";
 
 type Model = {
   template: THREE.Group;
-  clips: { idle: THREE.AnimationClip; walk: THREE.AnimationClip; jog: THREE.AnimationClip; sprint: THREE.AnimationClip };
+  clips: {
+    idle: THREE.AnimationClip;
+    walk: THREE.AnimationClip;
+    jog: THREE.AnimationClip;
+    sprint: THREE.AnimationClip;
+    crouchIdle: THREE.AnimationClip;
+    crouchFwd: THREE.AnimationClip;
+  };
   /** Where the number card sits, in the chest bone's space. */
   numberMatrix: THREE.Matrix4;
   /** Each leg's thigh, shin and foot in the bind pose (legs hanging straight down), in the rig's own space. */
@@ -55,6 +65,25 @@ type Model = {
 
 /** The kicking leg's bones, hip to ankle. */
 const LEG_BONES: Record<Leg, string[]> = { left: ["DEF-thighL", "DEF-shinL", "DEF-footL"], right: ["DEF-thighR", "DEF-shinR", "DEF-footR"] };
+
+/** Bones whose pose the view edits after the gait mixer (restored before every mix, then reposed). */
+const PROCEDURAL_BONES = [
+  "DEF-thighL",
+  "DEF-shinL",
+  "DEF-footL",
+  "DEF-thighR",
+  "DEF-shinR",
+  "DEF-footR",
+  "DEF-spine001",
+  "DEF-spine002",
+  "DEF-spine003",
+  "DEF-neck",
+  "DEF-head",
+  "DEF-upper_armL",
+  "DEF-forearmL",
+  "DEF-upper_armR",
+  "DEF-forearmR",
+];
 
 let model: Model | null = null;
 let loading: Promise<void> | null = null;
@@ -159,7 +188,14 @@ const load = async (): Promise<void> => {
   const card = new THREE.Matrix4().compose(new THREE.Vector3(0, 1.29, chestBack - 0.012), new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI), new THREE.Vector3(1, 1, 1));
   model = {
     template,
-    clips: { idle: clip("Idle_Loop"), walk: clip("Walk_Loop"), jog: clip("Jog_Fwd_Loop"), sprint: clip("Sprint_Loop") },
+    clips: {
+      idle: clip("Idle_Loop"),
+      walk: clip("Walk_Loop"),
+      jog: clip("Jog_Fwd_Loop"),
+      sprint: clip("Sprint_Loop"),
+      crouchIdle: clip("Crouch_Idle_Loop"),
+      crouchFwd: clip("Crouch_Fwd_Loop"),
+    },
     numberMatrix: new THREE.Matrix4().multiplyMatrices(inverse, card),
     legRest: { left: LEG_BONES.left.map(rest), right: LEG_BONES.right.map(rest) },
   };
@@ -184,22 +220,57 @@ type Instance = {
   root: THREE.Group;
   rig: THREE.Object3D;
   mixer: THREE.AnimationMixer;
-  actions: { idle: THREE.AnimationAction; walk: THREE.AnimationAction; jog: THREE.AnimationAction; sprint: THREE.AnimationAction };
+  actions: {
+    idle: THREE.AnimationAction;
+    walk: THREE.AnimationAction;
+    jog: THREE.AnimationAction;
+    sprint: THREE.AnimationAction;
+    crouchIdle: THREE.AnimationAction;
+    crouchFwd: THREE.AnimationAction;
+  };
   meshes: THREE.SkinnedMesh[];
+  bones: Map<string, THREE.Bone>;
   legs: Record<Leg, THREE.Bone[]>;
-  /** The leg bones' gait pose as the mixer last wrote it, restored before each pose (see the file's note). */
+  /** The bones the view edits procedurally, and their gait pose as the mixer last wrote it. */
+  procedural: THREE.Bone[];
   gaitPose: THREE.Quaternion[];
   card: THREE.Mesh;
   dress: string;
 };
 
 const scratch = { rig: new THREE.Quaternion(), parent: new THREE.Quaternion(), target: new THREE.Quaternion(), turn: new THREE.Quaternion(), axis: new THREE.Vector3(1, 0, 0) };
+const rigScratch = {
+  rigInv: new THREE.Quaternion(),
+  parent: new THREE.Quaternion(),
+  parentRig: new THREE.Quaternion(),
+  parentRigInv: new THREE.Quaternion(),
+  delta: new THREE.Quaternion(),
+  local: new THREE.Quaternion(),
+};
+const AXIS_X = new THREE.Vector3(1, 0, 0);
+const AXIS_Y = new THREE.Vector3(0, 1, 0);
+
+/** Rotates one bone (and its children) by `angle` about an axis of the rig's own frame, on top of its current pose. */
+const rotateRig = (instance: Instance, bone: THREE.Bone, axis: THREE.Vector3, angle: number): void => {
+  if (Math.abs(angle) < 1e-5 || bone.parent === null) return;
+  bone.parent.updateWorldMatrix(true, false);
+  instance.rig.getWorldQuaternion(rigScratch.rigInv).invert();
+  bone.parent.getWorldQuaternion(rigScratch.parent);
+  rigScratch.parentRig.copy(rigScratch.parent).premultiply(rigScratch.rigInv);
+  rigScratch.parentRigInv.copy(rigScratch.parentRig).invert();
+  rigScratch.delta.setFromAxisAngle(axis, angle);
+  // qLocal' = parentRig^-1 * delta * parentRig * qLocal
+  rigScratch.local.copy(rigScratch.parentRigInv).multiply(rigScratch.delta).multiply(rigScratch.parentRig).multiply(bone.quaternion);
+  bone.quaternion.copy(rigScratch.local);
+  bone.updateMatrixWorld(true);
+};
 
 /**
  * Lays the kick's striking leg over the gait pose: thigh, shin and foot
  * turned about the body's sideways axis (the rig's x; a positive turn
  * swings a hanging limb back) to the kick's angles from their bind pose,
- * blended in by the kick's weight.
+ * blended in by the kick's weight; the torso twists and leans with the
+ * strike and the arms counter-swing (kickUpperAt, shared/clip-players.ts).
  */
 const poseKick = (instance: Instance, leg: Leg, s: number): void => {
   if (model === null) return;
@@ -218,6 +289,61 @@ const poseKick = (instance: Instance, leg: Leg, s: number): void => {
     bone.quaternion.slerp(scratch.target, index === 0 ? weight : 1 - (1 - weight) ** 2);
     bone.updateMatrixWorld(true);
   });
+  const upper = kickUpperAt(s);
+  // The torso turns and leans into the strike, distributed up the spine.
+  const twist = (leg === "right" ? 1 : -1) * upper.twist;
+  const spine: [string, number][] = [
+    ["DEF-spine001", 0.22],
+    ["DEF-spine002", 0.34],
+    ["DEF-spine003", 0.44],
+  ];
+  for (const [name, share] of spine) {
+    const bone = instance.bones.get(name);
+    if (bone === undefined) continue;
+    rotateRig(instance, bone, AXIS_Y, twist * share);
+    rotateRig(instance, bone, AXIS_X, upper.lean * share);
+  }
+  // Arms counter-swing: the arm opposite the striking leg comes forward, the same-side arm goes back.
+  const forwardArm = instance.bones.get(leg === "right" ? "DEF-upper_armL" : "DEF-upper_armR");
+  const backArm = instance.bones.get(leg === "right" ? "DEF-upper_armR" : "DEF-upper_armL");
+  if (forwardArm !== undefined) rotateRig(instance, forwardArm, AXIS_X, -upper.arm);
+  if (backArm !== undefined) rotateRig(instance, backArm, AXIS_X, upper.arm * 0.68);
+};
+
+/** Turns the upper spine, neck and head toward the ball, keeping the body's own direction. */
+const poseLook = (instance: Instance, body: Figure["body"], ball: Vec3 | null): void => {
+  if (ball === null) return;
+  const dx = ball[0] - body.at[0];
+  const dy = ball[1] - (body.at[1] + 1.52);
+  const dz = ball[2] - body.at[2];
+  const f = body.facing;
+  const lx = dx * Math.cos(f) - dz * Math.sin(f);
+  const lz = dx * Math.sin(f) + dz * Math.cos(f);
+  const horizontal = Math.hypot(lx, lz);
+  if (horizontal < 0.25 && Math.abs(dy) < 0.2) return;
+  const yaw = Math.max(-0.9, Math.min(0.9, Math.atan2(lx, lz)));
+  const pitch = Math.max(-0.4, Math.min(0.34, -Math.atan2(dy, Math.max(0.3, horizontal))));
+  const yawShare: [string, number][] = [
+    ["DEF-spine001", 0.12],
+    ["DEF-spine002", 0.16],
+    ["DEF-spine003", 0.2],
+    ["DEF-neck", 0.2],
+    ["DEF-head", 0.32],
+  ];
+  for (const [name, share] of yawShare) {
+    const bone = instance.bones.get(name);
+    if (bone !== undefined) rotateRig(instance, bone, AXIS_Y, yaw * share);
+  }
+  const pitchShare: [string, number][] = [
+    ["DEF-spine002", 0.1],
+    ["DEF-spine003", 0.18],
+    ["DEF-neck", 0.28],
+    ["DEF-head", 0.44],
+  ];
+  for (const [name, share] of pitchShare) {
+    const bone = instance.bones.get(name);
+    if (bone !== undefined) rotateRig(instance, bone, AXIS_X, pitch * share);
+  }
 };
 
 /** Whether the house font is loaded (the shirt numbers are drawn in it). */
@@ -342,7 +468,14 @@ export class PlayerCrowd {
       made.play();
       return made;
     };
-    const actions = { idle: action(model.clips.idle), walk: action(model.clips.walk), jog: action(model.clips.jog), sprint: action(model.clips.sprint) };
+    const actions = {
+      idle: action(model.clips.idle),
+      walk: action(model.clips.walk),
+      jog: action(model.clips.jog),
+      sprint: action(model.clips.sprint),
+      crouchIdle: action(model.clips.crouchIdle),
+      crouchFwd: action(model.clips.crouchFwd),
+    };
     const meshes: THREE.SkinnedMesh[] = [];
     const bones = new Map<string, THREE.Bone>();
     rig.traverse((object) => {
@@ -362,28 +495,34 @@ export class PlayerCrowd {
         return bone;
       });
     const legs = { left: leg(LEG_BONES.left), right: leg(LEG_BONES.right) };
+    const procedural = PROCEDURAL_BONES.map((name) => {
+      const bone = bones.get(name);
+      if (bone === undefined) throw new Error(`player model: missing ${name}`);
+      return bone;
+    });
     if (chest === undefined) throw new Error("player model: missing bones");
     const card = new THREE.Mesh(this.cardGeometry);
     card.matrixAutoUpdate = false;
     card.matrix.copy(model.numberMatrix);
     card.visible = false;
     chest.add(card);
-    const gaitPose = [...legs.left, ...legs.right].map((bone) => bone.quaternion.clone());
-    const made: Instance = { root, rig, mixer, actions, meshes, legs, gaitPose, card, dress: "" };
+    const gaitPose = procedural.map((bone) => bone.quaternion.clone());
+    root.rotation.order = "YXZ";
+    const made: Instance = { root, rig, mixer, actions, meshes, bones, legs, procedural, gaitPose, card, dress: "" };
     this.scene.add(root);
     this.instances.set(id, made);
     return made;
   }
 
   /** Poses every figure (hiding players not in this frame) and draws them through `camera`. */
-  render(figures: readonly Figure[], camera: THREE.Camera): void {
+  render(figures: readonly Figure[], camera: THREE.Camera, ball: Vec3 | null = null): void {
     const shown = new Set<number>();
     if (model !== null) {
       for (const figure of figures) {
         const instance = this.instance(figure.id);
         if (instance === null) continue;
         shown.add(figure.id);
-        this.pose(instance, figure);
+        this.pose(instance, figure, ball);
       }
     }
     for (const [id, instance] of this.instances) instance.root.visible = shown.has(id);
@@ -391,12 +530,12 @@ export class PlayerCrowd {
     this.gl.render(this.scene, camera);
   }
 
-  private pose(instance: Instance, figure: Figure): void {
+  private pose(instance: Instance, figure: Figure, ball: Vec3 | null): void {
     const { body } = figure;
     const { root, actions, mixer } = instance;
     // Feet on the grass: a sprint's loop dips a few centimetres below its own floor.
     root.position.set(body.at[0], body.gait.sprint * 0.045 + body.gait.jog * 0.01, body.at[2]);
-    root.rotation.set(0, body.facing, 0);
+    root.rotation.set(body.lean, body.facing, body.bank);
     root.visible = true;
 
     const set = (action: THREE.AnimationAction, weight: number, time: number) => {
@@ -409,14 +548,16 @@ export class PlayerCrowd {
     set(actions.walk, body.gait.walk, body.loops.walk * actions.walk.getClip().duration);
     set(actions.jog, body.gait.jog, body.loops.jog * actions.jog.getClip().duration);
     set(actions.sprint, body.gait.sprint, body.loops.sprint * actions.sprint.getClip().duration);
-    // The leg bones back to the gait pose the mixer last wrote: it skips a bone whose animated value did not change.
-    const legBones = [...instance.legs.left, ...instance.legs.right];
-    legBones.forEach((bone, index) => bone.quaternion.copy(instance.gaitPose[index]!));
+    set(actions.crouchIdle, body.gait.crouchIdle, (body.loops.crouchIdle % 1) * actions.crouchIdle.getClip().duration);
+    set(actions.crouchFwd, body.gait.crouchFwd, body.loops.crouchFwd * actions.crouchFwd.getClip().duration);
+    // The procedural bones back to the gait pose the mixer last wrote: it skips a bone whose animated value did not change.
+    instance.procedural.forEach((bone, index) => bone.quaternion.copy(instance.gaitPose[index]!));
     mixer.update(0);
-    legBones.forEach((bone, index) => instance.gaitPose[index]!.copy(bone.quaternion));
+    instance.procedural.forEach((bone, index) => instance.gaitPose[index]!.copy(bone.quaternion));
     root.updateMatrixWorld(true);
 
     if (body.kick !== null) poseKick(instance, body.kick.leg, body.kick.s);
+    poseLook(instance, body, ball);
 
     const kit = body.kit;
     const skin = SKIN_TONES[Math.floor(hash(figure.id, 1) * SKIN_TONES.length)]!;
