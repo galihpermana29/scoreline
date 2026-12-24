@@ -268,7 +268,7 @@ export class Scene3dView {
     draw.ground(state);
     if (solid) {
       this.crowd.setLight(state.look.style === "grey");
-      this.crowd.render(state.figures, this.camera);
+      this.crowd.render(state.figures, this.camera, state.ball);
       ctx.globalAlpha = 1;
       ctx.drawImage(this.crowd.canvas, 0, 0, this.width, this.height);
     }
@@ -655,7 +655,8 @@ class Overlay {
     const chips = callouts.map((layout) => layout.box);
     for (const figure of figures) this.figure(figure, chips);
 
-    if (state.ball !== null) {
+    // Solid players' pass draws the ball as a 3D sphere alongside them; stick figures keep the 2D disc.
+    if (state.ball !== null && !this.solid) {
       const at = this.px(state.ball);
       if (at !== null) {
         const r = Math.max(3.5 * this.k, this.personPx([state.ball[0], 0, state.ball[2]]) * 0.065);

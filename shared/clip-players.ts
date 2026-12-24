@@ -13,6 +13,13 @@
  * ground instead of sliding. The phase is integrated over the tracked path
  * from the first analysis frame, so any instant answers the same pose no
  * matter which instants were asked before.
+ *
+ * Motion layers for smoothness and life: positions follow a Catmull-Rom
+ * spline (not linear 25 fps steps); facing turns toward the ball when a
+ * player is near it and not sprinting; a player moving backward relative to
+ * their facing runs the gait phase backwards (backpedal); a near-ball side-on
+ * move blends a light crouch (jockey stance); and acceleration, speed and
+ * turn rate output root lean/bank for the view.
  */
 
 import type { Vec2 } from "./clip-pitch.js";
@@ -28,29 +35,47 @@ export const GAITS = {
   walk: { cycle: 1.25, lead: 0 },
   jog: { cycle: 2.8, lead: 0 },
   sprint: { cycle: 3.3, lead: 0.875 },
+  crouch: { cycle: 1.5, lead: 0 },
 } as const;
 
-/** The blend of the rig's loops at a speed (m/s): weights summing to 1, so the rest pose never shows through. */
-export type GaitWeights = { idle: number; walk: number; jog: number; sprint: number };
+/** The blend of the rig's loops at a speed (m/s) and a jockey factor: weights summing to 1, so the rest pose never shows through. */
+export type GaitWeights = { idle: number; walk: number; jog: number; sprint: number; crouchIdle: number; crouchFwd: number };
 
 const ramp = (value: number, from: number, to: number): number => Math.min(1, Math.max(0, (value - from) / (to - from)));
+const clamp01 = (value: number): number => Math.min(1, Math.max(0, value));
 
-export const gaitWeights = (speed: number): GaitWeights => {
+/**
+ * Locomotion blend: speed picks idle / walk / jog / sprint, while a jockey
+ * factor (a player near the ball moving sideways or backpedalling toward it)
+ * blends in the crouched ready and side-on loops.
+ */
+export const gaitWeights = (speed: number, jockey = 0): GaitWeights => {
   const moving = ramp(speed, 0.4, 1.1);
   const jogging = ramp(speed, 2.2, 3.0);
   const sprinting = ramp(speed, 4.6, 5.8);
   const walk = moving * (1 - jogging);
   const jog = moving * jogging * (1 - sprinting);
   const sprint = moving * jogging * sprinting;
-  return { idle: 1 - moving, walk, jog, sprint };
+  const j = clamp01(jockey);
+  const crouchMoving = ramp(speed, 0.25, 0.95);
+  const keep = 1 - j;
+  return {
+    idle: (1 - moving) * keep,
+    walk: walk * keep,
+    jog: jog * keep,
+    sprint: sprint * keep,
+    crouchIdle: j * (1 - crouchMoving),
+    crouchFwd: j * crouchMoving,
+  };
 };
 
 /** Gait cycles per second at a speed: the speed over the blended loops' cycle length (0 standing). */
-export const cadence = (speed: number): number => {
-  const w = gaitWeights(speed);
-  const moving = w.walk + w.jog + w.sprint;
+export const cadence = (speed: number, jockey = 0): number => {
+  const w = gaitWeights(speed, jockey);
+  const moving = w.walk + w.jog + w.sprint + w.crouchFwd;
   if (moving < 1e-6) return 0;
-  const cycle = (w.walk * GAITS.walk.cycle + w.jog * GAITS.jog.cycle + w.sprint * GAITS.sprint.cycle) / moving;
+  const cycle =
+    (w.walk * GAITS.walk.cycle + w.jog * GAITS.jog.cycle + w.sprint * GAITS.sprint.cycle + w.crouchFwd * GAITS.crouch.cycle) / moving;
   return speed / cycle;
 };
 
@@ -64,13 +89,31 @@ export type Motion = {
   at: (Vec2 | null)[];
   /** Ground speed (m/s). */
   speed: number[];
+  /** Velocity components (m/s) in pitch axes. */
+  vx: number[];
+  vy: number[];
   /** Facing as a yaw about the vertical (radians; 0 faces +pitch y, the rig's forward). */
   facing: number[];
   /** Gait cycles since the first frame (not wrapped). */
   phase: number[];
+  /** 0..1: how much the person is in a side-on / backpedal jockey stance near the ball. */
+  jockey: number[];
+  /** Rate of speed change (m/s^2) and turn rate (rad/s), both smoothed over frames. */
+  accel: number[];
+  turn: number[];
 };
 
-export type MotionAt = { at: Vec2; speed: number; facing: number; phase: number };
+export type MotionAt = {
+  at: Vec2;
+  speed: number;
+  vx: number;
+  vy: number;
+  facing: number;
+  phase: number;
+  jockey: number;
+  accel: number;
+  turn: number;
+};
 
 /** Seconds of the position smoothing (each side), of the velocity's span, and of the facing's look back / ahead. */
 const SMOOTH = 0.16;
@@ -126,16 +169,18 @@ export const motionOf = (raw: (f: number) => Vec2 | null, first: number, last: n
     const dt = (b - a) / fps;
     return [(pb[0] - pa[0]) / dt, (pb[1] - pa[1]) / dt];
   });
-  const speed = velocity.map(([vx, vy]) => Math.hypot(vx, vy));
+  const vx = velocity.map((v) => v[0]!);
+  const vy = velocity.map((v) => v[1]!);
+  const speed = velocity.map(([x, y]) => Math.hypot(x, y));
 
   const back = Math.round(FACE_BACK * fps);
   const ahead = Math.round(FACE_AHEAD * fps);
-  const facing: number[] = [];
+  const rawFacing: number[] = [];
   let held = 0; // Nothing known yet: facing the near touchline (+pitch y), where the broadcast camera stands.
   for (let index = 0; index < count; index += 1) {
     const p = at[index] ?? null;
     if (p === null) {
-      facing.push(held);
+      rawFacing.push(held);
       continue;
     }
     let sx = 0;
@@ -154,23 +199,82 @@ export const motionOf = (raw: (f: number) => Vec2 | null, first: number, last: n
       const dx = b[0] - p[0];
       const dy = b[1] - p[1];
       const d = Math.hypot(dx, dy);
-      // A standing player turns to the ball; a running one barely.
       if (d > 0.5) {
-        sx += (dx / d) * 0.25;
-        sy += (dy / d) * 0.25;
+        // A player near the ball turns toward it (defenders jockey side-on); a sprinter keeps their run direction.
+        const near = clamp01(1 - (d - 2) / 10);
+        const nearSmooth = near * near * (3 - 2 * near);
+        const fast = clamp01((speed[index]! - 4.5) / 2.5);
+        const weight = (0.25 + 0.6 * nearSmooth) * (1 - 0.75 * fast);
+        sx += (dx / d) * weight;
+        sy += (dy / d) * weight;
       }
     }
     if (Math.hypot(sx, sy) > 1e-4) held = Math.atan2(sx, sy);
-    facing.push(held);
+    rawFacing.push(held);
+  }
+  // A light 3-tap smoothing on the facing angle removes one-frame weighting flips without adding lag.
+  const facing = rawFacing.map((value, index) => {
+    const before = rawFacing[Math.max(0, index - 1)]!;
+    const after = rawFacing[Math.min(count - 1, index + 1)]!;
+    return wrap(value + wrap(before - value) * 0.25 + wrap(after - value) * 0.25);
+  });
+
+  // Jockey stance: near the ball, not sprinting, moving across or away from the direction faced.
+  const jockey: number[] = [];
+  for (let index = 0; index < count; index += 1) {
+    const p = at[index] ?? null;
+    if (p === null) {
+      jockey.push(jockey.length > 0 ? jockey.at(-1)! : 0);
+      continue;
+    }
+    const s = speed[index]!;
+    const f = facing[index]!;
+    const forward = vx[index]! * Math.sin(f) + vy[index]! * Math.cos(f);
+    const align = s > 0.05 ? forward / s : 1;
+    const side = clamp01((0.8 - Math.max(0, align)) / 0.55);
+    const b = ball?.(first + index) ?? null;
+    const dist = b === null ? Number.POSITIVE_INFINITY : Math.hypot(b[0] - p[0], b[1] - p[1]);
+    const near = clamp01(1 - (dist - 1.2) / 4.3);
+    const nearSmooth = near * near * (3 - 2 * near);
+    const slow = clamp01(1 - (s - 3.2) / 1.8);
+    // Jockeying is a light crouch blend (Crouch_Fwd_Loop is a deep squat; keep its weight modest).
+    const moving = nearSmooth * slow * side * 0.55;
+    jockey.push(clamp01(moving));
   }
 
+  const ka = Math.max(1, Math.round(0.16 * fps));
+  const accel = speed.map((_, index) => {
+    const a = Math.max(0, index - ka);
+    const b = Math.min(count - 1, index + ka);
+    return b > a ? (speed[b]! - speed[a]!) / ((b - a) / fps) : 0;
+  });
+  const turn = facing.map((_, index) => {
+    const a = Math.max(0, index - ka);
+    const b = Math.min(count - 1, index + ka);
+    return b > a ? wrap(facing[b]! - facing[a]!) / ((b - a) / fps) : 0;
+  });
+
   const phase: number[] = [];
+  // Integrating the gait phase: a player moving backward relative to the way they face (a backpedal)
+  // runs the loop backwards, so the feet step the way they travel.
   let cycles = seed;
   for (let index = 0; index < count; index += 1) {
-    if (index > 0) cycles += ((cadence(speed[index - 1]!) + cadence(speed[index]!)) / 2) / fps;
+    if (index > 0) {
+      const f = facing[index]!;
+      const forward = vx[index]! * Math.sin(f) + vy[index]! * Math.cos(f);
+      const direction = speed[index]! > 0.7 && forward < -0.3 * speed[index]! ? -1 : 1;
+      cycles += (direction * (cadence(speed[index - 1]!, jockey[index - 1]!) + cadence(speed[index]!, jockey[index]!))) / 2 / fps;
+    }
     phase.push(cycles);
   }
-  return { first, fps, at, speed, facing, phase };
+  return { first, fps, at, speed, vx, vy, facing, phase, jockey, accel, turn };
+};
+
+/** Catmull-Rom point on one coordinate of four consecutive samples. */
+const catmull = (p0: number, p1: number, p2: number, p3: number, u: number): number => {
+  const u2 = u * u;
+  const u3 = u2 * u;
+  return 0.5 * (2 * p1 + (-p0 + p2) * u + (2 * p0 - 5 * p1 + 4 * p2 - p3) * u2 + (-p0 + 3 * p1 - 3 * p2 + p3) * u3);
 };
 
 /** The motion at source time t, between analysis frames; null when the person is not seen then. */
@@ -180,17 +284,39 @@ export const motionAt = (motion: Motion, t: number): MotionAt | null => {
   const a = motion.at[i0] ?? null;
   const b = motion.at[i0 + 1] ?? null;
   if (a === null && b === null) return null;
+  const field = (values: number[]): number => values[i0]! + (values[i0 + 1]! - values[i0]!) * (ft - i0);
   if (a === null || b === null) {
     const index = a === null ? i0 + 1 : i0;
-    return { at: (a ?? b)!, speed: motion.speed[index]!, facing: motion.facing[index]!, phase: motion.phase[index]! };
+    return {
+      at: (a ?? b)!,
+      speed: motion.speed[index]!,
+      vx: motion.vx[index]!,
+      vy: motion.vy[index]!,
+      facing: motion.facing[index]!,
+      phase: motion.phase[index]!,
+      jockey: motion.jockey[index]!,
+      accel: motion.accel[index]!,
+      turn: motion.turn[index]!,
+    };
   }
   const p = ft - i0;
+  const before = motion.at[i0 - 1] ?? null;
+  const after = motion.at[i0 + 2] ?? null;
+  const at: Vec2 =
+    before !== null && after !== null
+      ? [catmull(before[0], a[0], b[0], after[0], p), catmull(before[1], a[1], b[1], after[1], p)]
+      : [a[0] + (b[0] - a[0]) * p, a[1] + (b[1] - a[1]) * p];
   const fa = motion.facing[i0]!;
   return {
-    at: [a[0] + (b[0] - a[0]) * p, a[1] + (b[1] - a[1]) * p],
-    speed: motion.speed[i0]! + (motion.speed[i0 + 1]! - motion.speed[i0]!) * p,
+    at,
+    speed: field(motion.speed),
+    vx: field(motion.vx),
+    vy: field(motion.vy),
     facing: wrap(fa + wrap(motion.facing[i0 + 1]! - fa) * p),
-    phase: motion.phase[i0]! + (motion.phase[i0 + 1]! - motion.phase[i0]!) * p,
+    phase: field(motion.phase),
+    jockey: field(motion.jockey),
+    accel: field(motion.accel),
+    turn: field(motion.turn),
   };
 };
 
@@ -387,6 +513,22 @@ const keyed = (keys: readonly [number, number][], s: number): number => {
 export const kickLegAt = (s: number): { thigh: number; knee: number; toes: number; weight: number } => {
   const deg = Math.PI / 180;
   return { thigh: keyed(KICK_KEYS.thigh, s) * deg, knee: keyed(KICK_KEYS.knee, s) * deg, toes: keyed(KICK_KEYS.toes, s) * deg, weight: keyed(KICK_KEYS.weight, s) };
+};
+
+/**
+ * The upper body during a kick (radians): torso twist about the vertical
+ * toward the striking side, torso lean about the body's sideways axis, and
+ * the counter-swing of the arms on the opposite side.
+ */
+export const KICK_UPPER_KEYS: Record<"twist" | "lean" | "arm", [number, number][]> = {
+  twist: [[-KICK_BEFORE, 0], [-0.28, -9], [-0.12, -15], [0, 6], [0.14, 18], [0.34, 9], [KICK_AFTER, 0]],
+  lean: [[-KICK_BEFORE, 0], [-0.26, -4], [-0.1, -7], [0, 3], [0.15, 10], [0.36, 4], [KICK_AFTER, 0]],
+  arm: [[-KICK_BEFORE, 0], [-0.26, -13], [-0.1, -8], [0, 17], [0.16, 27], [0.36, 11], [KICK_AFTER, 0]],
+};
+
+export const kickUpperAt = (s: number): { twist: number; lean: number; arm: number } => {
+  const deg = Math.PI / 180;
+  return { twist: keyed(KICK_UPPER_KEYS.twist, s) * deg, lean: keyed(KICK_UPPER_KEYS.lean, s) * deg, arm: keyed(KICK_UPPER_KEYS.arm, s) * deg };
 };
 
 // ---------- kits ----------

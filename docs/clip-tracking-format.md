@@ -159,13 +159,14 @@ How it is measured:
   Tile results are merged by non-maximum suppression; a box cut by a tile edge is dropped (the overlapping tile sees it whole).
 - **Off the pitch.** In calibrated frames, a person standing more than 3 m outside the pitch (spectators, coaches, ball kids) is dropped.
 - **Tracker.** ByteTrack-style: every track's box is first moved by the camera's motion, then by its own velocity; confident detections are matched first (to every track, lost ones included), weak ones (score 0.3 to 0.5) then keep partly hidden tracks alive.
+  Matches within each pass are chosen by maximum-weight assignment (Hungarian) over the IoU similarities instead of greedy best-first pairing.
   A lost track's box grows the longer it is lost, and it takes back only a detection whose shirt colour is close to its own (in a duel the player in front must not take the hidden player's id); after five frames lost it also searches untaken detections by foot distance, with a strict colour gate.
   While lost it travels at the median of its last ten foot steps, slowing by 5% per frame.
   A lost track is carried for up to 2 seconds of being unseen inside the picture, and for as long as it stays out of the picture; found again, its predicted boxes are corrected towards where it came back; never found again, it ends at its last detection, unless the shot or the analysed stretch ends first, when it keeps its predicted tail.
   Tracks with fewer than 8 detected frames are dropped as noise.
 - **Second look.** Where a track is predicted inside the picture, the pose model runs again on a square crop (2.5 body heights, 192 to 400 px) around the predicted spot; a person found there that overlaps no known detection is added, and the tracker runs again.
   It finds players half behind others and people lying on the grass that the whole-frame pass missed (Arsenal clips: 12 to 16 more boxes from about 100 hidden spots, no phantoms), at about 10 to 13 s per tracking on the Mac.
-- **Joins (re-identification).** A track that starts 1 to 2 seconds after another ended, in the same shot, on the same team (a first team vote), and within 1.5 m + 3 m per second of where the first one would have moved, continues the first one: it keeps the FIRST id, and the gap is filled with predicted samples.
+- **Joins (re-identification).** A track that starts 1 to 5 seconds after another ended, in the same shot, on the same team (a first team vote, and a median torso colour within CIELAB distance 35 when both are known), and within 1.5 m + 3 m per second of where the first one would have moved, continues the first one: it keeps the FIRST id, and the gap is filled with predicted samples.
 - **Teams.** The median colour of the shirt (between shoulders and hips, grass pixels left out) per detection, then per track; tracks are split into two kit colours (k-means in CIELAB, longer tracks weigh more).
   `team-a` is the colour with more tracks.
   A kit far from both team colours is a referee or a goalkeeper: `keeper` when the track stays inside a penalty box, otherwise `referee`.
@@ -186,13 +187,13 @@ How it is measured:
 | `image` | The ball's centre in the picture. |
 | `pitch` | The ball's position on the pitch **assuming it is on the ground**: wrong while it is in the air (a lofted pass appears to run away from the camera). Null in uncalibrated frames. |
 | `score` | The detector's confidence; 0 when interpolated. |
-| `source` | `"detected"` or `"interpolated"` (a gap of up to 12 frames between two consistent detections, filled along a straight line on the pitch, or in the picture when uncalibrated). |
+| `source` | `"detected"` or `"interpolated"` (a gap of up to 13 frames between two detections, filled along a straight line in the picture with the camera motion carried through, so a lofted ball is not forced onto the ground plane). |
 
 Frames without a sample: the ball was not found there (hidden, blurred, out of the picture, or the detector missed it).
 Where the ball is unknown it is simply not drawn.
 
-How it is measured: the COCO detector's "sports ball" candidates (confidence 0.12 or more) on the same full-resolution tiles as the people; candidates more than 5 m off the pitch are dropped; the rest are linked frame to frame into short paths (camera motion compensated, within a speed gate), single-frame flickers dropped, and the best set of paths that never overlap in time is kept.
-It finds a ball rolling or passed along the grass in clear view well (score up to about 0.5); it loses the ball at players' feet, in the air against the crowd or floodlights, and when motion blur stretches it.
+How it is measured: the COCO detector's "sports ball" candidates (confidence 0.08 or more) on 480 px tiles enlarged to the model's 640 input (the ball is 4-10 px in broadcast frames and the upscale finds it markedly more often than unscaled 640 px tiles; no on-pitch filter is applied because a lofted ball's ground projection leaves the pitch). Candidates are then linked into one path by a beam search over camera-compensated constant-velocity transitions: a candidate extends a hypothesis if it lies within the growing speed gate around the prediction, earning its confidence minus a distance and per-skipped-frame cost; hypotheses may wait up to 12 frames and every candidate starts its own hypothesis, so the best-scoring chain wins rather than a set of non-overlapping tracklets.
+It finds a ball rolling or passed along the grass well, and keeps a lofted ball over the stands that the old on-pitch filter and tracklet picker lost (measured on the two hand-checked clips: frame recall 0.46/0.62 -> 0.77/0.93, samples >12 px wrong 77/19 -> 7/2); it still misses the ball at players' feet, in heavy motion blur or against floodlights for stretches of up to half a second, which are interpolated.
 The 3D scene may correct or add ball positions by hand.
 
 ## Reading it well

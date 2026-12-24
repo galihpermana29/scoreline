@@ -36,12 +36,20 @@ type Tile = { x: number; y: number; size: number };
 
 const INPUT = 640;
 const POSE_MIN_SCORE = 0.3;
-const BALL_MIN_SCORE = 0.12;
+const BALL_MIN_SCORE = 0.08;
 const BALL_CLASS = 32;
 const EDGE_PX = 3;
 /** The far band, as fractions of the frame height, and how much its tiles are enlarged. */
 const FAR_BAND: [number, number] = [0.08, 0.62];
 const FAR_SCALE = 1.8;
+/**
+ * Ball tiles: 480 px source squares enlarged to the 640 model input (1.33x).
+ * The ball is 4-10 px in broadcast frames and COCO's sports-ball detector
+ * finds it noticeably more often when it is a little larger (measured on the
+ * two hand-checked clips, ticket tracking-upgrade phase 1); 640 px tiles
+ * stay for people only.
+ */
+const BALL_TILE = 480;
 
 /** Start positions of `size`-long windows covering `total` with at least `minOverlap` between neighbours. */
 const spread = (total: number, size: number, minOverlap: number): number[] => {
@@ -50,7 +58,7 @@ const spread = (total: number, size: number, minOverlap: number): number[] => {
   return Array.from({ length: count }, (_, index) => Math.round(((total - size) * index) / (count - 1)));
 };
 
-export const tileLayout = (width: number, height: number): { native: Tile[]; far: Tile[] } => {
+export const tileLayout = (width: number, height: number): { native: Tile[]; far: Tile[]; ball: Tile[] } => {
   const nativeSize = Math.min(INPUT, width, height);
   const native: Tile[] = [];
   for (const y of spread(height, nativeSize, nativeSize / 3)) for (const x of spread(width, nativeSize, nativeSize / 3)) native.push({ x, y, size: nativeSize });
@@ -61,7 +69,10 @@ export const tileLayout = (width: number, height: number): { native: Tile[]; far
   if (size < height && size < width) {
     for (const y of spread(bottom - top, size, size / 6)) for (const x of spread(width, size, size / 6)) far.push({ x, y: top + y, size });
   }
-  return { native, far };
+  const ball: Tile[] = [];
+  const ballSize = Math.min(BALL_TILE, width, height);
+  for (const y of spread(height, ballSize, ballSize / 3)) for (const x of spread(width, ballSize, ballSize / 3)) ball.push({ x, y, size: ballSize });
+  return { native, far, ball };
 };
 
 /** Fills `out` (planar RGB, 640x640) from a square of the RGB24 frame, bilinear when it is scaled. */
@@ -266,7 +277,7 @@ export const createDetector = async (posePath: string | null, ballPath: string):
 
   const detectBalls = async (rgb: Buffer, width: number, height: number): Promise<BallCandidate[]> => {
     const rawBalls: BallCandidate[] = [];
-    for (const tile of tileLayout(width, height).native) await runBall(rgb, width, height, tile, rawBalls);
+    for (const tile of tileLayout(width, height).ball) await runBall(rgb, width, height, tile, rawBalls);
     rawBalls.sort((a, b) => b.score - a.score);
     const balls: BallCandidate[] = [];
     for (const candidate of rawBalls) {
@@ -306,7 +317,7 @@ export const createDetector = async (posePath: string | null, ballPath: string):
     release,
     tilesPerFrame: (width, height) => {
       const layout = tileLayout(width, height);
-      return layout.native.length * 2 + layout.far.length;
+      return layout.native.length * 2 + layout.far.length + layout.ball.length;
     },
   };
 };

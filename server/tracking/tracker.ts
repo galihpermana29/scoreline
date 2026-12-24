@@ -123,19 +123,84 @@ const medianLab = (colours: Lab[]): Lab | null => {
   return [mid(colours.map((c) => c[0])), mid(colours.map((c) => c[1])), mid(colours.map((c) => c[2]))];
 };
 
-/** Greedy best-first pairing of scored track-detection pairs. */
-const pick = (pairs: { track: Live; detection: Detection; similarity: number }[]): [Live, Detection][] => {
-  pairs.sort((a, b) => b.similarity - a.similarity);
-  const usedTracks = new Set<Live>();
-  const usedDetections = new Set<Detection>();
-  const out: [Live, Detection][] = [];
-  for (const pair of pairs) {
-    if (usedTracks.has(pair.track) || usedDetections.has(pair.detection)) continue;
-    usedTracks.add(pair.track);
-    usedDetections.add(pair.detection);
-    out.push([pair.track, pair.detection]);
+/**
+ * Maximum-weight assignment (Hungarian) over an n x m weight matrix of
+ * non-negative similarities; pairs with weight <= 0 are left unmatched.
+ */
+const assignMax = (weights: number[][]): { row: number; col: number; weight: number }[] => {
+  const rows = weights.length;
+  if (rows === 0) return [];
+  const cols = weights[0]!.length;
+  if (cols === 0) return [];
+  const size = Math.max(rows, cols);
+  let top = 0;
+  for (let i = 0; i < rows; i += 1) for (let j = 0; j < cols; j += 1) top = Math.max(top, weights[i]![j]!);
+  const weight = (i: number, j: number): number => (i < rows && j < cols ? weights[i]![j]! : 0);
+  const u = new Array<number>(size + 1).fill(0);
+  const v = new Array<number>(size + 1).fill(0);
+  const p = new Array<number>(size + 1).fill(0);
+  const way = new Array<number>(size + 1).fill(0);
+  for (let i = 1; i <= size; i += 1) {
+    p[0] = i;
+    let j0 = 0;
+    const minv = new Array<number>(size + 1).fill(Number.POSITIVE_INFINITY);
+    const used = new Array<boolean>(size + 1).fill(false);
+    do {
+      used[j0] = true;
+      const i0 = p[j0]!;
+      let delta = Number.POSITIVE_INFINITY;
+      let j1 = 0;
+      for (let j = 1; j <= size; j += 1) {
+        if (used[j]) continue;
+        const cur = top - weight(i0 - 1, j - 1) - u[i0]! - v[j]!;
+        if (cur < minv[j]!) {
+          minv[j] = cur;
+          way[j] = j0;
+        }
+        if (minv[j]! < delta) {
+          delta = minv[j]!;
+          j1 = j;
+        }
+      }
+      for (let j = 0; j <= size; j += 1) {
+        if (used[j]) {
+          u[p[j]!] = (u[p[j]!] ?? 0) + delta;
+          v[j] = (v[j] ?? 0) - delta;
+        } else {
+          minv[j] = (minv[j] ?? Infinity) - delta;
+        }
+      }
+      j0 = j1;
+    } while (p[j0]! !== 0);
+    do {
+      const j1 = way[j0]!;
+      p[j0] = p[j1]!;
+      j0 = j1;
+    } while (j0 !== 0);
+  }
+  const out: { row: number; col: number; weight: number }[] = [];
+  for (let j = 1; j <= size; j += 1) {
+    const i = p[j]!;
+    if (i >= 1 && i <= rows && j <= cols) {
+      const w = weights[i - 1]![j - 1]!;
+      if (w > 0) out.push({ row: i - 1, col: j - 1, weight: w });
+    }
   }
   return out;
+};
+
+/** Globally optimal assignment of scored track-detection pairs (once greedily best-first, now Hungarian). */
+const pick = (pairs: { track: Live; detection: Detection; similarity: number }[]): [Live, Detection][] => {
+  if (pairs.length === 0) return [];
+  const tracks = [...new Set(pairs.map((pair) => pair.track))];
+  const detections = [...new Set(pairs.map((pair) => pair.detection))];
+  const weights = tracks.map(() => new Array<number>(detections.length).fill(0));
+  for (const pair of pairs) {
+    const r = tracks.indexOf(pair.track);
+    const c = detections.indexOf(pair.detection);
+    weights[r]![c] = Math.max(weights[r]![c]!, pair.similarity);
+  }
+  return assignMax(weights).map(({ row, col }) => [tracks[row]!, detections[col]!] as [Live, Detection]);
 };
 
 /**
@@ -352,10 +417,13 @@ export type JoinInput = {
   width: number;
   height: number;
   fps: number;
+  /** Optional shirt colour per track: a join refuses two tracks whose colours are far apart. */
+  colourOf?: (track: RawTrack) => Lab | null;
 };
 
 /** The longest gap (seconds) between a track's end and another's start that can still be one person. */
-const JOIN_SECONDS = LOST_SECONDS;
+const JOIN_SECONDS = 5;
+const JOIN_COLOUR = 35;
 /** How far (metres) a person can have gone in a gap: this much plus JOIN_SPEED per second, beyond their own run carried for at most JOIN_CARRY seconds. */
 const JOIN_BASE = 1.5;
 const JOIN_SPEED = 3;
@@ -398,6 +466,11 @@ export const joinTracks = (input: JoinInput): { tracks: RawTrack[]; roles: strin
       for (let b = 0; b < tracks.length; b += 1) {
         const tb = tracks[b]!;
         if (a === b || ta.shot !== tb.shot || roles[a] !== roles[b] || roles[a] === "unknown") continue;
+        if (input.colourOf) {
+          const colourA = input.colourOf(ta);
+          const colourB = input.colourOf(tb);
+          if (colourA !== null && colourB !== null && labDistance(colourA, colourB) > JOIN_COLOUR) continue;
+        }
         const firstB = tb.samples[0]!.frame;
         const gap = firstB - lastA;
         if (gap < 1 || gap > JOIN_SECONDS * input.fps) continue;

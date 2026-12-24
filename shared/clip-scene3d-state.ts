@@ -198,8 +198,11 @@ export type Figure = {
     number: string | null;
     facing: number;
     gait: GaitWeights;
-    /** Where each gait loop is (0..1), the loops kept in step; the idle loop's own seconds. */
-    loops: { walk: number; jog: number; sprint: number; idle: number };
+    /** Where each gait loop is (0..1), the loops kept in step; the idle and crouch-idle loops are their own clocks. */
+    loops: { walk: number; jog: number; sprint: number; crouchFwd: number; idle: number; crouchIdle: number };
+    /** Small root lean (forward/back) and bank (sideways) in radians from acceleration, speed and turning. */
+    lean: number;
+    bank: number;
     /** The kick swinging now: seconds from the ball leaving the foot, and the striking leg; or null. */
     kick: { s: number; leg: Leg } | null;
   };
@@ -419,7 +422,7 @@ export const prepareMoment = (input: MomentInput): Prepared => {
         focus,
         bySample,
         kit: kitOf(role, tracks, id, entry, tracking),
-        motion: { first, fps, at: [], speed: [], facing: [], phase: [] },
+        motion: { first, fps, at: [], speed: [], vx: [], vy: [], facing: [], phase: [], jockey: [], accel: [], turn: [] },
         kicks: [] as KickPlan[],
       };
     });
@@ -1048,6 +1051,12 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
     const body = kickBody(person.kicks, t, moving?.at ?? at2, moving?.facing ?? 0);
     const phase = moving?.phase ?? 0;
     const loop = (cycles: number) => ((cycles % 1) + 1) % 1;
+    const kick = kickAt(person.kicks, t);
+    const speed = moving?.speed ?? 0;
+    const accel = moving?.accel ?? 0;
+    const turn = moving?.turn ?? 0;
+    const lean = Math.min(0.20, Math.max(-0.11, 0.017 * Math.min(speed, 7.5) + accel * 0.014));
+    const bank = Math.min(0.22, Math.max(-0.22, -turn * (0.020 + 0.013 * Math.min(speed, 8))));
     figures.push({
       id: person.id,
       colour: person.colour,
@@ -1062,9 +1071,18 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
         kit: person.kit,
         number: person.number,
         facing: body.facing,
-        gait: gaitWeights(moving?.speed ?? 0),
-        loops: { walk: loop(phase + GAITS.walk.lead), jog: loop(phase + GAITS.jog.lead), sprint: loop(phase + GAITS.sprint.lead), idle: t + person.id * 0.37 },
-        kick: kickAt(person.kicks, t),
+        gait: gaitWeights(speed, kick !== null ? 0 : (moving?.jockey ?? 0)),
+        loops: {
+          walk: loop(phase + GAITS.walk.lead),
+          jog: loop(phase + GAITS.jog.lead),
+          sprint: loop(phase + GAITS.sprint.lead),
+          crouchFwd: loop(phase + GAITS.crouch.lead),
+          idle: t + person.id * 0.37,
+          crouchIdle: loop(t / 2.92 + person.id * 0.31),
+        },
+        lean,
+        bank,
+        kick,
       },
     });
   }
