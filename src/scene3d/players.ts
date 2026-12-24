@@ -18,10 +18,15 @@ import { LIGHT_FROM } from "./grass-world";
  * The rig is Quaternius's Universal Animation Library mannequin (CC0 1.0,
  * public/scene3d/LICENSE.md), packed with its idle, walk, jog, sprint and
  * crouch-idle / crouch-forward loops by scripts/player-model/pack.mjs. The
- * kit is painted by cutting the mesh into skin, hair, shirt, shorts, socks
- * and boots by bone and height in the bind pose (the rig's one material is a
- * plain colour), so each region takes a plain material; the shirt number is
- * a small textured card on the upper back, riding the chest bone.
+ * kit is painted by a MeshStandardMaterial whose fragment shader reads
+ * per-vertex region weights (skin, hair, shirt, shorts, socks, boots)
+ * computed once from the bind pose, and layers trim collars, sleeve cuffs,
+ * shorts side stripes, sock hoops, a woven shirt texture and shaded skin,
+ * hair and soles; appearance (skin, hair, boots, height) is deterministic
+ * from the scene's shirt number + kit when identified, else the track id.
+ * The shirt number is a small textured card on the upper back, riding the
+ * chest bone. The ball of a solid-player frame is a 3D sphere with a panel
+ * texture, depth-tested with the players instead of a 2D disc.
  *
  * Poses are set, never stepped: every loop's time is written from the
  * state, so a frame drawn twice is the same frame. The view adds the
@@ -40,12 +45,111 @@ export const PLAYER_MODEL_URL = "/scene3d/player.glb";
 /** The rig's height in the bind pose (metres), measured. */
 const RIG_HEIGHT = 1.83;
 
-const REGIONS = ["skin", "hair", "shirt", "shorts", "socks", "boots"] as const;
-type Region = (typeof REGIONS)[number];
+const SKIN_TONES = ["#c98d68", "#8d5a3c", "#e0ac8a", "#5e3b28", "#b47b58", "#d7a07f", "#6d4530"];
+const HAIR = ["#22180f", "#3b2618", "#0f0d0c", "#6b4a2b", "#a67b52", "#4b4038"];
+const BOOTS = ["#141414", "#141414", "#f2f2f2", "#141414", "#f2f2f2", "#d7a928", "#3a63d8", "#d83a4a"];
 
-const SKIN_TONES = ["#c98d68", "#8d5a3c", "#e0ac8a", "#5e3b28", "#b47b58"];
-const HAIR = ["#22180f", "#3b2618", "#0f0d0c", "#6b4a2b"];
-const BOOTS = "#141414";
+/** One player's colours for the kit shader. */
+type KitPalette = { shirt: string; shorts: string; socks: string; trim: string; skin: string; hair: string; boots: string };
+
+/** Smooth 0..1 ramp with a soft S curve. */
+const ramp = (from: number, to: number, value: number): number => {
+  const t = Math.min(1, Math.max(0, (value - from) / (to - from)));
+  return t * t * (3 - 2 * t);
+};
+
+/**
+ * Per-vertex region weights in the bind pose (0..1 each, summing to 1) for a
+ * vertex owned by `bone` at bind position (x, y, z): shirt, shorts, socks,
+ * skin, hair, boots. Smooth ramps at the sleeve, waist, shorts, knee and
+ * sock edges let the fragment shader blend seams instead of cutting whole
+ * triangles into ragged steps.
+ */
+const regionWeights = (bone: string, x: number, y: number, z: number): [number, number, number, number, number, number] => {
+  const ax = Math.abs(x);
+  const shirt = (weight = 1) => [weight, 0, 0, 1 - weight, 0, 0] as [number, number, number, number, number, number];
+  const shorts = (weight = 1) => [0, weight, 0, 1 - weight, 0, 0] as [number, number, number, number, number, number];
+  const socks = (weight = 1) => [0, 0, weight, 1 - weight, 0, 0] as [number, number, number, number, number, number];
+  if (bone.startsWith("DEF-head")) {
+    const top = ramp(1.715, 1.755, y);
+    const back = (1 - ramp(-0.055, -0.015, z)) * ramp(1.615, 1.665, y);
+    const hair = Math.min(1, Math.max(top, back));
+    return [0, 0, 0, 1 - hair, hair, 0];
+  }
+  if (bone.startsWith("DEF-neck")) return shirt(ramp(1.495, 1.535, y));
+  if (/DEF-(forearm|hand|thumb|f_)/.test(bone)) return [0, 0, 0, 1, 0, 0];
+  if (bone.startsWith("DEF-upper_arm")) return shirt(1 - ramp(0.285, 0.335, ax));
+  if (bone.startsWith("DEF-shoulder") || bone.startsWith("DEF-spine")) return [1, 0, 0, 0, 0, 0];
+  if (bone.startsWith("DEF-hips")) return shirt(ramp(0.94, 0.985, y));
+  if (bone.startsWith("DEF-thigh")) return shorts(ramp(0.555, 0.605, y));
+  if (bone.startsWith("DEF-shin")) return socks(1 - ramp(0.445, 0.495, y));
+  if (bone.startsWith("DEF-foot") || bone.startsWith("DEF-toe")) return [0, 0, 0, 0, 0, 1];
+  return shirt(ramp(0.94, 0.985, y));
+};
+
+/** Adds the kit region attributes to a skinned mesh's geometry (once, in the template). */
+const paintRegions = (mesh: THREE.SkinnedMesh): void => {
+  const geometry = mesh.geometry;
+  geometry.clearGroups();
+  const position = geometry.attributes["position"] as THREE.BufferAttribute;
+  const skinIndex = geometry.attributes["skinIndex"] as THREE.BufferAttribute;
+  const skinWeight = geometry.attributes["skinWeight"] as THREE.BufferAttribute;
+  const count = position.count;
+  const regionA = new Float32Array(count * 4);
+  const regionB = new Float32Array(count * 2);
+  for (let index = 0; index < count; index += 1) {
+    let bone = 0;
+    let weight = -1;
+    for (let k = 0; k < 4; k += 1) {
+      const w = skinWeight.getComponent(index, k);
+      if (w > weight) {
+        weight = w;
+        bone = skinIndex.getComponent(index, k);
+      }
+    }
+    const name = mesh.skeleton.bones[bone]?.name ?? "";
+    const [shirt, shorts, socks, skin, hair, boots] = regionWeights(name, position.getX(index), position.getY(index), position.getZ(index));
+    const sum = shirt + shorts + socks + skin + hair + boots || 1;
+    regionA[index * 4] = shirt / sum;
+    regionA[index * 4 + 1] = shorts / sum;
+    regionA[index * 4 + 2] = socks / sum;
+    regionA[index * 4 + 3] = skin / sum;
+    regionB[index * 2] = hair / sum;
+    regionB[index * 2 + 1] = boots / sum;
+  }
+  geometry.setAttribute("aRegionA", new THREE.BufferAttribute(regionA, 4));
+  geometry.setAttribute("aRegionB", new THREE.BufferAttribute(regionB, 2));
+};
+
+/** Fragment logic injected after #include <color_fragment>; all colours arrive linear from THREE.Color uniforms. */
+const KIT_FRAGMENT = /* glsl */ `
+  vec3 kitColour = vec3(0.0);
+  // Skin: a little lighter on limbs and face, darker in creases of the bind shading.
+  vec3 kitSkin = uSkin * (0.92 + 0.08 * smoothstep(-0.1, 0.45, vBindPos.y));
+  // Hair: darker at the back/lower hairline, slightly lighter on top.
+  vec3 kitHair = uHair * (0.84 + 0.16 * smoothstep(1.62, 1.82, vBindPos.y));
+  // Shirt: base, darker side panels, subtle woven pinstripe, trim collar and sleeve cuffs.
+  vec3 kitShirt = uShirt;
+  float sidePanel = smoothstep(0.09, 0.16, abs(vBindPos.x)) * smoothstep(0.97, 1.01, vBindPos.y) * (1.0 - smoothstep(1.36, 1.42, vBindPos.y));
+  kitShirt *= 1.0 - 0.11 * sidePanel;
+  kitShirt *= 1.0 + 0.025 * sin(vBindPos.x * 150.0) * sin(vBindPos.y * 150.0);
+  float collar = (1.0 - smoothstep(0.055, 0.095, abs(vBindPos.x))) * smoothstep(1.43, 1.46, vBindPos.y) * (1.0 - smoothstep(1.49, 1.53, vBindPos.y));
+  kitShirt = mix(kitShirt, uTrim, 0.88 * collar);
+  float cuff = smoothstep(0.235, 0.262, abs(vBindPos.x)) * (1.0 - smoothstep(0.295, 0.325, abs(vBindPos.x))) * smoothstep(1.33, 1.39, vBindPos.y);
+  kitShirt = mix(kitShirt, uTrim, 0.88 * cuff);
+  // Shorts: base with an outer side stripe in the trim colour.
+  vec3 kitShorts = uShorts;
+  float shortStripe = smoothstep(0.118, 0.138, abs(vBindPos.x)) * (1.0 - smoothstep(0.158, 0.178, abs(vBindPos.x)));
+  kitShorts = mix(kitShorts, uTrim, 0.62 * shortStripe);
+  // Socks: base with a top hoop in the trim colour.
+  vec3 kitSocks = uSocks;
+  float sockHoop = smoothstep(0.418, 0.434, vBindPos.y) * (1.0 - smoothstep(0.458, 0.478, vBindPos.y));
+  kitSocks = mix(kitSocks, uTrim, 0.9 * sockHoop);
+  // Boots: darker sole.
+  vec3 kitBoots = uBoots * (1.0 - 0.28 * (1.0 - smoothstep(0.028, 0.05, vBindPos.y)));
+  kitColour = kitSkin * vRegionA.w + kitHair * vRegionB.x + kitShirt * vRegionA.x + kitShorts * vRegionA.y + kitSocks * vRegionA.z + kitBoots * vRegionB.y;
+  diffuseColor.rgb = kitColour;
+`;
 
 type Model = {
   template: THREE.Group;
@@ -88,65 +192,6 @@ const PROCEDURAL_BONES = [
 let model: Model | null = null;
 let loading: Promise<void> | null = null;
 
-/** Which region a vertex of the bind pose belongs to (rig facing +z, 1.83 m tall, T-pose). */
-const regionOf = (bone: string, x: number, y: number, z: number): Region => {
-  const ax = Math.abs(x);
-  if (bone.startsWith("DEF-head")) return y > 1.74 || (y > 1.63 && z < -0.03) ? "hair" : "skin";
-  if (bone.startsWith("DEF-neck")) return y > 1.52 ? "skin" : "shirt";
-  if (/DEF-(forearm|hand|thumb|f_)/.test(bone)) return "skin";
-  if (bone.startsWith("DEF-upper_arm")) return ax < 0.33 ? "shirt" : "skin";
-  if (bone.startsWith("DEF-shoulder") || bone.startsWith("DEF-spine")) return "shirt";
-  if (bone.startsWith("DEF-hips")) return y > 0.96 ? "shirt" : "shorts";
-  if (bone.startsWith("DEF-thigh")) return y > 0.58 ? "shorts" : "skin";
-  if (bone.startsWith("DEF-shin")) return y > 0.47 ? "skin" : "socks";
-  if (bone.startsWith("DEF-foot") || bone.startsWith("DEF-toe")) return "boots";
-  return y > 0.96 ? "shirt" : "shorts";
-};
-
-/** The mesh's triangles regrouped by region (one draw group per region, in REGIONS order). */
-const splitByRegion = (mesh: THREE.SkinnedMesh): void => {
-  const geometry = mesh.geometry.clone();
-  const position = geometry.attributes["position"] as THREE.BufferAttribute;
-  const skinIndex = geometry.attributes["skinIndex"] as THREE.BufferAttribute;
-  const skinWeight = geometry.attributes["skinWeight"] as THREE.BufferAttribute;
-  const region = new Uint8Array(position.count);
-  for (let index = 0; index < position.count; index += 1) {
-    let bone = 0;
-    let weight = -1;
-    for (let k = 0; k < 4; k += 1) {
-      const w = skinWeight.getComponent(index, k);
-      if (w > weight) {
-        weight = w;
-        bone = skinIndex.getComponent(index, k);
-      }
-    }
-    const name = mesh.skeleton.bones[bone]?.name ?? "";
-    region[index] = REGIONS.indexOf(regionOf(name, position.getX(index), position.getY(index), position.getZ(index)));
-  }
-  const source = geometry.index;
-  const corners = source === null ? Array.from({ length: position.count }, (_, index) => index) : Array.from(source.array as ArrayLike<number>);
-  const buckets: number[][] = REGIONS.map(() => []);
-  for (let index = 0; index + 2 < corners.length; index += 3) {
-    const a = corners[index]!;
-    const b = corners[index + 1]!;
-    const c = corners[index + 2]!;
-    // The triangle goes where two of its corners are (else its first corner's region).
-    const ra = region[a]!;
-    const rb = region[b]!;
-    const rc = region[c]!;
-    const r = rb === rc ? rb : ra;
-    buckets[r]!.push(a, b, c);
-  }
-  const indices: number[] = [];
-  geometry.clearGroups();
-  buckets.forEach((bucket, index) => {
-    if (bucket.length > 0) geometry.addGroup(indices.length, bucket.length, index);
-    for (const corner of bucket) indices.push(corner);
-  });
-  geometry.setIndex(indices);
-  mesh.geometry = geometry;
-};
-
 const load = async (): Promise<void> => {
   const gltf = await new GLTFLoader().loadAsync(PLAYER_MODEL_URL);
   const clip = (name: string): THREE.AnimationClip => {
@@ -159,7 +204,7 @@ const load = async (): Promise<void> => {
   template.traverse((object) => {
     const mesh = object as THREE.SkinnedMesh;
     if (!mesh.isSkinnedMesh) return;
-    splitByRegion(mesh);
+    paintRegions(mesh);
     const position = mesh.geometry.attributes["position"] as THREE.BufferAttribute;
     for (let index = 0; index < position.count; index += 1) {
       if (Math.abs(position.getX(index)) < 0.05 && Math.abs(position.getY(index) - 1.3) < 0.05) chestBack = Math.min(chestBack, position.getZ(index));
@@ -236,6 +281,8 @@ type Instance = {
   gaitPose: THREE.Quaternion[];
   card: THREE.Mesh;
   dress: string;
+  /** PERSON_HEIGHT / RIG_HEIGHT; the pose multiplies this by the player's own build factor. */
+  baseScale: number;
 };
 
 const scratch = { rig: new THREE.Quaternion(), parent: new THREE.Quaternion(), target: new THREE.Quaternion(), turn: new THREE.Quaternion(), axis: new THREE.Vector3(1, 0, 0) };
@@ -359,21 +406,49 @@ const hash = (id: number, salt: number): number => {
   return x - Math.floor(x);
 };
 
+/** A stable numeric seed from a shirt number + kit key, so an identified player keeps their look across tracks and cuts. */
+const textSeed = (text: string): number => {
+  let value = 2166136261;
+  for (let index = 0; index < text.length; index += 1) {
+    value ^= text.charCodeAt(index);
+    value = Math.imul(value, 16777619);
+  }
+  return Math.abs(value);
+};
+
+/**
+ * The look of a figure: deterministic from their shirt number + kit when the
+ * scene identifies them, else from the tracking id. Returns the kit palette
+ * plus a height factor (0.965..1.035, all players are no longer 1.80 m tall).
+ */
+const lookOf = (figure: Figure): { palette: KitPalette; height: number; key: string } => {
+  const { kit, number } = figure.body;
+  const seed = number !== null ? textSeed(`${kit.shirt}|${kit.shorts}|${kit.socks}|${number}`) : figure.id * 7919 + textSeed(`${kit.shirt}|${kit.shorts}`);
+  const skin = SKIN_TONES[Math.floor(hash(seed, 1) * SKIN_TONES.length)]!;
+  const hair = HAIR[Math.floor(hash(seed, 2) * HAIR.length)]!;
+  const boots = BOOTS[Math.floor(hash(seed, 3) * BOOTS.length)]!;
+  const height = 0.965 + 0.07 * hash(seed, 4);
+  const palette: KitPalette = { shirt: kit.shirt, shorts: kit.shorts, socks: kit.socks, trim: kit.number, skin, hair, boots };
+  return { palette, height, key: `${palette.shirt}|${palette.shorts}|${palette.socks}|${palette.trim}|${skin}|${hair}|${boots}|${height.toFixed(3)}` };
+};
+
 // ---------- the crowd ----------
 
 /**
  * Every player of a frame, drawn into its own transparent canvas so the
  * view can lay it between the graphics on the grass (under the players)
- * and the labels (over them).
+ * and the labels (over them), together with the 3D ball.
  */
 export class PlayerCrowd {
   readonly canvas: HTMLCanvasElement;
   private readonly gl: THREE.WebGLRenderer;
   private readonly scene = new THREE.Scene();
   private readonly instances = new Map<number, Instance>();
-  private readonly materials = new Map<string, THREE.MeshLambertMaterial>();
-  private readonly cards = new Map<string, THREE.MeshLambertMaterial>();
+  private readonly materials = new Map<string, THREE.MeshStandardMaterial>();
+  private readonly cards = new Map<string, THREE.MeshStandardMaterial>();
   private readonly cardGeometry = new THREE.PlaneGeometry(0.2, 0.24);
+  private readonly ballMesh: THREE.Mesh;
+  private readonly ballGeometry = new THREE.SphereGeometry(0.11, 24, 16);
 
   constructor(width: number, height: number) {
     this.canvas = document.createElement("canvas");
@@ -386,6 +461,80 @@ export class PlayerCrowd {
     this.scene.add(this.hemisphere);
     this.sun.position.set(LIGHT_FROM[0] * 100, LIGHT_FROM[1] * 100, LIGHT_FROM[2] * 100);
     this.scene.add(this.sun);
+    this.ballMesh = new THREE.Mesh(this.ballGeometry, this.ballMaterial());
+    this.ballMesh.visible = false;
+    this.scene.add(this.ballMesh);
+  }
+
+  /** The ball: a white sphere mapped with dark panel patches (equirectangular canvas texture). */
+  private ballMaterial(): THREE.MeshStandardMaterial {
+    const canvas = document.createElement("canvas");
+    canvas.width = 256;
+    canvas.height = 128;
+    const ctx = canvas.getContext("2d")!;
+    ctx.fillStyle = "#f3f3ee";
+    ctx.fillRect(0, 0, 256, 128);
+    const patch = (cx: number, cy: number, radius: number, sides = 5, spin = 0) => {
+      ctx.beginPath();
+      for (let i = 0; i < sides; i += 1) {
+        const a = spin + (i / sides) * Math.PI * 2;
+        const x = cx + Math.cos(a) * radius;
+        const y = cy + Math.sin(a) * radius;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.closePath();
+      ctx.fillStyle = "#181818";
+      ctx.fill();
+    };
+    // Rows of pentagons, staggered; each row wraps horizontally so the sphere's seam has no gap.
+    for (let row = 0; row < 4; row += 1) {
+      const y = 18 + row * 31;
+      const offset = row % 2 === 0 ? 0 : 32;
+      for (let col = 0; col < 5; col += 1) {
+        const x = offset + col * 64;
+        for (const wrap of [-256, 0, 256]) patch(x + wrap, y, 11, 5, row * 0.4 + col * 0.3);
+      }
+    }
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.wrapS = THREE.RepeatWrapping;
+    return new THREE.MeshStandardMaterial({ map: texture, roughness: 0.55, metalness: 0 });
+  }
+
+  /** One kit material per distinct palette, painted by the bind-position fragment shader. */
+  private kitMaterial(palette: KitPalette, key: string): THREE.MeshStandardMaterial {
+    let material = this.materials.get(key);
+    if (material === undefined) {
+      material = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.82, metalness: 0 });
+      material.onBeforeCompile = (shader) => {
+        const colors: [string, string][] = [
+          ["uShirt", palette.shirt],
+          ["uShorts", palette.shorts],
+          ["uSocks", palette.socks],
+          ["uTrim", palette.trim],
+          ["uSkin", palette.skin],
+          ["uHair", palette.hair],
+          ["uBoots", palette.boots],
+        ];
+        for (const [uniform, value] of colors) shader.uniforms[uniform] = { value: new THREE.Color(value) };
+        shader.vertexShader = shader.vertexShader
+          .replace(
+            "#include <common>",
+            "#include <common>\nattribute vec4 aRegionA;\nattribute vec2 aRegionB;\nvarying vec4 vRegionA;\nvarying vec2 vRegionB;\nvarying vec3 vBindPos;",
+          )
+          .replace("#include <begin_vertex>", "#include <begin_vertex>\nvRegionA = aRegionA;\nvRegionB = aRegionB;\nvBindPos = position;");
+        shader.fragmentShader = shader.fragmentShader
+          .replace(
+            "#include <common>",
+            "#include <common>\nvarying vec4 vRegionA;\nvarying vec2 vRegionB;\nvarying vec3 vBindPos;\nuniform vec3 uShirt;\nuniform vec3 uShorts;\nuniform vec3 uSocks;\nuniform vec3 uTrim;\nuniform vec3 uSkin;\nuniform vec3 uHair;\nuniform vec3 uBoots;",
+          )
+          .replace("#include <color_fragment>", `#include <color_fragment>\n${KIT_FRAGMENT}`);
+      };
+      material.customProgramCacheKey = () => "scoreline-kit-v1";
+      this.materials.set(key, material);
+    }
+    return material;
   }
 
   private readonly hemisphere = new THREE.HemisphereLight("#f3eee4", "#4a6a40", 2.3);
@@ -414,20 +563,13 @@ export class PlayerCrowd {
       material.dispose();
     }
     this.cardGeometry.dispose();
+    (this.ballMesh.material as THREE.Material).dispose();
+    this.ballGeometry.dispose();
     this.gl.dispose();
   }
 
-  private material(colour: string): THREE.MeshLambertMaterial {
-    let material = this.materials.get(colour);
-    if (material === undefined) {
-      material = new THREE.MeshLambertMaterial({ color: new THREE.Color(colour) });
-      this.materials.set(colour, material);
-    }
-    return material;
-  }
-
   /** The number on the back: the kit's number colour on a transparent card, a thin outline in the shirt's colour. */
-  private cardMaterial(number: string, colour: string, shirt: string): THREE.MeshLambertMaterial {
+  private cardMaterial(number: string, colour: string, shirt: string): THREE.MeshStandardMaterial {
     // A card drawn before the font arrived is redrawn once it has (the key changes).
     const key = `${number}|${colour}|${shirt}|${fontReady()}`;
     let material = this.cards.get(key);
@@ -447,7 +589,7 @@ export class PlayerCrowd {
       ctx.fillText(number, 50, 64);
       const texture = new THREE.CanvasTexture(canvas);
       texture.colorSpace = THREE.SRGBColorSpace;
-      material = new THREE.MeshLambertMaterial({ map: texture, transparent: true, alphaTest: 0.4, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 });
+      material = new THREE.MeshStandardMaterial({ map: texture, transparent: true, alphaTest: 0.4, roughness: 0.8, metalness: 0, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 });
       this.cards.set(key, material);
     }
     return material;
@@ -508,7 +650,7 @@ export class PlayerCrowd {
     chest.add(card);
     const gaitPose = procedural.map((bone) => bone.quaternion.clone());
     root.rotation.order = "YXZ";
-    const made: Instance = { root, rig, mixer, actions, meshes, bones, legs, procedural, gaitPose, card, dress: "" };
+    const made: Instance = { root, rig, mixer, actions, meshes, bones, legs, procedural, gaitPose, card, dress: "", baseScale: scale };
     this.scene.add(root);
     this.instances.set(id, made);
     return made;
@@ -526,6 +668,13 @@ export class PlayerCrowd {
       }
     }
     for (const [id, instance] of this.instances) instance.root.visible = shown.has(id);
+    if (ball === null) this.ballMesh.visible = false;
+    else {
+      this.ballMesh.visible = true;
+      this.ballMesh.position.set(ball[0], ball[1], ball[2]);
+      // Roll the panels as the ball travels (a deterministic function of its position, no accumulated state).
+      this.ballMesh.rotation.set(ball[2] * 3.1, ball[0] * 2.4, 0.2);
+    }
     this.gl.clear();
     this.gl.render(this.scene, camera);
   }
@@ -559,14 +708,13 @@ export class PlayerCrowd {
     if (body.kick !== null) poseKick(instance, body.kick.leg, body.kick.s);
     poseLook(instance, body, ball);
 
+    const look = lookOf(figure);
+    instance.rig.scale.setScalar(instance.baseScale * look.height);
     const kit = body.kit;
-    const skin = SKIN_TONES[Math.floor(hash(figure.id, 1) * SKIN_TONES.length)]!;
-    const hair = HAIR[Math.floor(hash(figure.id, 2) * HAIR.length)]!;
-    const dress = `${kit.shirt}|${kit.shorts}|${kit.socks}|${kit.number}|${body.number ?? ""}|${fontReady()}`;
+    const dress = `${look.key}|${body.number ?? ""}|${fontReady()}`;
     if (dress !== instance.dress) {
-      const colours: Record<Region, string> = { skin, hair, shirt: kit.shirt, shorts: kit.shorts, socks: kit.socks, boots: BOOTS };
-      const materials = REGIONS.map((region) => this.material(colours[region]));
-      for (const mesh of instance.meshes) mesh.material = materials;
+      const material = this.kitMaterial(look.palette, look.key);
+      for (const mesh of instance.meshes) mesh.material = material;
       if (body.number !== null) {
         instance.card.material = this.cardMaterial(body.number, kit.number, kit.shirt);
         instance.card.visible = true;

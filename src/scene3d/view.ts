@@ -655,7 +655,8 @@ class Overlay {
     const chips = callouts.map((layout) => layout.box);
     for (const figure of figures) this.figure(figure, chips);
 
-    if (state.ball !== null) {
+    // Solid players' pass draws the ball as a 3D sphere alongside them; stick figures keep the 2D disc.
+    if (state.ball !== null && !this.solid) {
       const at = this.px(state.ball);
       if (at !== null) {
         const r = Math.max(3.5 * this.k, this.personPx([state.ball[0], 0, state.ball[2]]) * 0.065);
