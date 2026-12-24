@@ -297,7 +297,19 @@ export const trackClip = async (options: TrackOptions): Promise<ClipTracking> =>
       return last < first ? [] : trackShot(index, first, last, kept, motion, width, height, fps, labOf, () => (ids += 1));
     });
     const firstVote = assignTeams(tracked.map((track) => ({ colours: coloursOf(track), positions: track.samples.map(pitchOfSample).filter((p): p is [number, number] => p !== null) })));
-    const joined = joinTracks({ tracks: tracked, roles: firstVote.roles.map((role) => role.role), pitchOf: pitchOfSample, toImage: (f) => toImage[f] ?? null, width, height, fps });
+    // Median CIELAB torso colour of a track, for the join's colour gate.
+    const trackColour = (track: RawTrack): Lab | null => {
+      const labs: Lab[] = [];
+      for (const sample of track.samples) {
+        if (sample.detection === null) continue;
+        const lab = labOf(sample.detection);
+        if (lab !== null) labs.push(lab);
+      }
+      if (labs.length < 3) return null;
+      const median = (values: number[]) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]!;
+      return [median(labs.map((lab) => lab[0])), median(labs.map((lab) => lab[1])), median(labs.map((lab) => lab[2]))];
+    };
+    const joined = joinTracks({ tracks: tracked, roles: firstVote.roles.map((role) => role.role), pitchOf: pitchOfSample, toImage: (f) => toImage[f] ?? null, width, height, fps, colourOf: trackColour });
     if (!quiet) for (const join of joined.joins) log(`joined track ${join.joined} into ${join.kept} (gap ${join.gap} frames, ${join.metres} m off)`);
     return joined.tracks;
   };
@@ -356,16 +368,12 @@ export const trackClip = async (options: TrackOptions): Promise<ClipTracking> =>
 
   // ---- ball ----
   progress(0.97, "ball");
-  const ballOnPitch = balls.map((list, f) =>
-    list.filter((b) => {
-      const m = toPitch[f];
-      if (m === null || m === undefined) return true;
-      const at = project(m, [b.x / width, b.y / height]);
-      return at !== null && at[0] > -5 && at[0] < 110 && at[1] > -5 && at[1] < 73;
-    }),
-  );
+  // No on-pitch filter for ball candidates: a lofted ball's ground projection leaves the pitch
+  // (measured: 79 of 194 hand-checked frames of the c0ca lob were beyond the touchline, which
+  // the old -5..110 / -5..73 filter dropped). The beam linker above rejects stray detections by
+  // trajectory; every candidate here is raw full-frame detector output.
   const ballSamples: BallSample[] = shots.flatMap((shot) =>
-    trackBall(ballOnPitch, shot.firstFrame, shot.lastFrame, motion, width, height, toImage, toPitch).map((point) => {
+    trackBall(balls, shot.firstFrame, shot.lastFrame, motion, width, height, toImage, toPitch).map((point) => {
       const m = toPitch[point.frame];
       const pitch = m === null || m === undefined ? null : project(m, point.image);
       return {
