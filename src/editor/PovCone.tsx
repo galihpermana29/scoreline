@@ -111,6 +111,7 @@ export const PovCone = ({
   aspect,
   focus,
   onChange,
+  onStart,
 }: {
   /** The POV's camera and who stands where when it has arrived; null while the moment is not ready. */
   plan: PovPlan | null;
@@ -123,6 +124,8 @@ export const PovCone = ({
   focus: number | null;
   /** A gesture moved the camera: `done` on the gesture's end (save), else a live step (preview). */
   onChange: (view: ShotView, done: boolean) => void;
+  /** A gesture is about to change the camera (the panel brings the preview to this POV's arrival). */
+  onStart?: () => void;
 }) => {
   const svgRef = useRef<SVGSVGElement>(null);
   const grab = useRef<Grab | null>(null);
@@ -159,6 +162,7 @@ export const PovCone = ({
     if (event.button !== 0 || shown === null) return;
     event.preventDefault();
     event.stopPropagation();
+    onStart?.();
     grab.current = { kind, start: shown, pointerId: event.pointerId };
     svgRef.current?.setPointerCapture(event.pointerId);
   };
@@ -278,6 +282,10 @@ export const PovCone = ({
                 max={1}
                 step={0.001}
                 value={sliderOf(shown.height)}
+                onPointerDown={() => onStart?.()}
+                onKeyDown={(event) => {
+                  if (event.key.startsWith("Arrow") || event.key === "Home" || event.key === "End") onStart?.();
+                }}
                 onChange={(event) => {
                   const next = limitView({ ...shown, height: heightOf(Number(event.target.value)) });
                   grab.current = null;

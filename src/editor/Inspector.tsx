@@ -135,6 +135,8 @@ export type PovApi = {
   write: (moment: number, shots: CameraShot[], options: { persist: boolean; select?: number | null }) => Promise<string | null>;
   /** Selects a POV and puts the playhead where its camera has arrived. */
   open: (moment: number, index: number) => void;
+  /** Puts the playhead where a POV's camera has arrived, without changing the selection. */
+  align: (moment: number, index: number) => void;
   /** Adds a POV at the playhead (inside the 3D moment under it). */
   add: () => void;
   remove: (moment: number, index: number) => void;
@@ -340,6 +342,7 @@ const PovInspector = (props: Props & { moment: number; index: number; shots: Cam
         write={(next, options) => povs.write(moment, next, options)}
         open={(at) => povs.open(moment, at)}
         seek={seek}
+        align={() => povs.align(moment, index)}
         freeCamera={freeCamera}
       />
     </div>
