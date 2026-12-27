@@ -948,6 +948,7 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
   const mismatch = entry !== undefined && !styleOnlyEntry(entry) && !entrySpansMoment(entry, effect);
   const look = entry?.look ?? "grey";
   const players = entry?.players ?? "solid";
+  const overlays = entry?.overlays ?? {};
   const style = (next: MomentStyle) => {
     setStyleError(null);
     void styleMoment({ from: effect.from, to: effect.to }, next).then(setStyleError);
@@ -972,6 +973,19 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
       <Field label="Players">
         <Segmented<PlayerStyle> value={players} options={PLAYER_OPTIONS} onChange={(value) => style({ players: value })} />
       </Field>
+      <h3 className="ce-subhead">3D overlays</h3>
+      <Field label="Ball trail">
+        <Toggle label="Ball trail" on={overlays.ballTrail === true} onChange={(on) => style({ overlays: { ...overlays, ballTrail: on } })} />
+      </Field>
+      <Field label="Player trails">
+        <Toggle label="Player trails" on={overlays.playerTrails === true} onChange={(on) => style({ overlays: { ...overlays, playerTrails: on } })} />
+      </Field>
+      <Field label="Agent marks">
+        <Toggle label="Agent marks" on={overlays.annotations === true} onChange={(on) => style({ overlays: { ...overlays, annotations: on } })} />
+      </Field>
+      <p className="ce-help">
+        Your drawings always show. The ball's trail, the tracked player run lines and the scene's agent marks, rings and measurements stay hidden until switched on.
+      </p>
       {styleError !== null ? (
         <p className="ce-help is-error" role="alert">
           {styleError}

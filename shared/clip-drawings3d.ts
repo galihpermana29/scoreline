@@ -51,8 +51,10 @@ export type GroundDrawing = {
   to: number;
   /** The freeze moment it is attached to in the clip edit (from = to = a freeze's `at`), else null. */
   attached: number | null;
-  /** Pitch metres per keyframe. arrow: tail, [bend,] tip; line: the stroke; area: the outline; circle: [centre]; label: [where it points]. */
+  /** Pitch metres per keyframe. arrow: tail, [bend,] tip (or the whole sampled path when `sampled`); line: the stroke; area: the outline; circle: [centre]; label: [where it points]. */
   keys: GroundKey[];
+  /** arrow: `keys[].points` is the complete curved path sampled in the picture's own plane (a screen-plane curved arrow); draw it as it is instead of rebuilding a quadratic on the ground. */
+  sampled: boolean;
   /** circle: radius in metres. */
   radius: number | null;
   /** chain: markers at its points. */
@@ -82,6 +84,7 @@ export type SkippedDrawing = { id: string; kind: ItemKind; from: number; to: num
 const OFF_PITCH = 15;
 const PEN_POINTS = 120;
 const ELLIPSE_POINTS = 48;
+const ARROW_POINTS = 40;
 const SPOTLIGHT_RADIUS = 0.035;
 
 /** A mapping picture -> pitch metres for the frame at a time, or null when nothing maps that frame. */
@@ -129,7 +132,7 @@ const groundScale = (toPitch: Mat3, image: Point): number | null => {
 const onPitch = (point: Vec2): boolean =>
   point[0] >= -OFF_PITCH && point[0] <= 105 + OFF_PITCH && point[1] >= -OFF_PITCH && point[1] <= 68 + OFF_PITCH;
 
-type Converted = { points: Vec2[]; radius: number | null } | { reason: string };
+type Converted = { points: Vec2[]; radius: number | null; sampled?: boolean } | { reason: string };
 
 /** One keyframe's picture points -> what its shape needs on the pitch. */
 const convertKey = (item: EditItem, image: Point[], toPitch: Mat3): Converted => {
@@ -176,6 +179,25 @@ const convertKey = (item: EditItem, image: Point[], toPitch: Mat3): Converted =>
     }
     case "pen": {
       const ground = all(thin(image, PEN_POINTS));
+      return ground === null ? off : { points: ground, radius: null };
+    }
+    case "arrow": {
+      // A screen-plane curved arrow is drawn as a picture-space quadratic (shared/clip-scene.ts drawItem). Sampling
+      // it in the picture and carrying every sample down keeps that exact curve on the grass; rebuilding the
+      // quadratic from the three ground points would bend differently under the broadcast camera's perspective.
+      if (item.plane === "screen" && image.length >= 3) {
+        const [a, b, c] = image as [Point, Point, Point];
+        const control: Point = [2 * b[0] - (a[0] + c[0]) / 2, 2 * b[1] - (a[1] + c[1]) / 2];
+        const samples: Point[] = [];
+        for (let step = 0; step <= ARROW_POINTS; step += 1) {
+          const t = step / ARROW_POINTS;
+          const u = 1 - t;
+          samples.push([u * u * a[0] + 2 * u * t * control[0] + t * t * c[0], u * u * a[1] + 2 * u * t * control[1] + t * t * c[1]]);
+        }
+        const ground = all(samples);
+        return ground === null ? off : { points: ground, radius: null, sampled: true };
+      }
+      const ground = all(image);
       return ground === null ? off : { points: ground, radius: null };
     }
     default: {
@@ -230,6 +252,7 @@ export const groundDrawings = (
     }
     const keys: GroundKey[] = [];
     let radius: number | null = null;
+    let sampled = false;
     let problem: string | null = null;
     for (const key of [...item.keyframes].sort((a, b) => a.t - b.t)) {
       // The picture the person drew on: the frame at the keyframe, inside the drawing's own span.
@@ -245,6 +268,7 @@ export const groundDrawings = (
         break;
       }
       radius ??= converted.radius;
+      if (converted.sampled === true) sampled = true;
       keys.push({ t: key.t, points: converted.points, ease: key.ease });
     }
     if (problem !== null || keys.length === 0) {
@@ -261,6 +285,7 @@ export const groundDrawings = (
       to: item.to,
       attached: attachedAt(edit, item),
       keys,
+      sampled,
       radius,
       markers: item.kind === "chain",
       colour: item.style.color,

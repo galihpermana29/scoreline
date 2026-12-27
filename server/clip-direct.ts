@@ -388,7 +388,7 @@ export const describeDrawings = (edit: ClipEdit, scene: Scene3d, range: DirectRa
   };
   return {
     about:
-      "The person's drawings inside this 3D moment, carried onto the pitch exactly as the 3D draws them (pitch metres on 105 x 68, x from the left goal line, y from the far touchline; times in source seconds). shape: arrow (points tail, [bend,] tip), line, area (outline), circle (centre + radius m), label (where it points). Drawings with no pitch place are listed under skipped with the reason. note: the person's own note on that shape, an instruction to you about it (who, what, what to prove); noteOnScreen: true when it also shows on screen beside the shape.",
+      "The person's drawings inside this 3D moment, carried onto the pitch exactly as the 3D draws them (pitch metres on 105 x 68, x from the left goal line, y from the far touchline; times in source seconds). shape: arrow (points tail, [bend,] tip; when `sampled` is true, all points are the sampled curve on the pitch), line, area (outline), circle (centre + radius m), label (where it points). Drawings with no pitch place are listed under skipped with the reason. note: the person's own note on that shape, an instruction to you about it (who, what, what to prove); noteOnScreen: true when it also shows on screen beside the shape.",
     drawings: drawings.map((drawing) => {
       const single = drawing.to - drawing.from <= 0.0015;
       const appear = clamp(drawing.from, range.from, range.to);
@@ -432,8 +432,8 @@ const drawingLines = (brief: DrawingsBrief): string[] => {
   const lines = [
     "## The person's drawings inside this moment",
     "",
-    "They show what the person meant to point at; the 3D already draws each one on the grass at these places (see `drawings.json` for every point).",
-    "Use them with the notes: tie an arrow to the run or pass it marks (a `run` measurement, a `pass` event, a ring on the player), or leave one out (hideDrawings) and say why in your summary when the footage disagrees. Write no words of your own into the 3D (see \"No words in the 3D\" below).",
+    "They show what the person meant to point at; the 3D always draws each one on the grass at these places (see `drawings.json` for every point).",
+    "Use them with the notes: tie an arrow to the run or pass it marks with the camera, events and pacing, and add a mark only where it helps (a mark's `drawing` only tags it; it never replaces or hides the person's drawing). Leave a drawing out with `hideDrawings` only when the footage truly disagrees, and say why in your summary. The person's overlays for the ball trail, run lines and your marks/rings/measurements are off by default. Write no words of your own into the 3D (see \"No words in the 3D\" below).",
     ...(brief.drawings.some((drawing) => drawing.note !== null) || brief.skipped.some((drawing) => drawing.note !== null)
       ? [
           "A drawing's **note** is the person's instruction about that shape (who, what, what to prove): do what it asks in the entry, and answer each one in your summary (done, or why not).",
@@ -599,7 +599,7 @@ export const writeBrief = (args: {
     "",
     "- The 3D shows no words but the person's own (their notes shown on screen, their tag and text shapes). Write no `title`, `header` or `callouts`, no `label` marks, no `text` on a mark, and no `label` on a measurement, a metric or a pace: the save refuses them (422). Identity labels and event labels are fine: they are data, never drawn.",
     "- Numbers are allowed only where a note of the person's asks for that measurement (\"show his speed\", \"how far\"): then a `speed` or `distance` measurement shows the measured number alone. Without such a note, add no measurement boxes.",
-    "- Everything else stays: the camera, the ball, rings, run lines, wordless marks (arrows, lines, zones, circles), events (they drive kicks and the ball's trail), corrections.",
+    "- Everything else stays: the camera, the ball, rings, run lines, wordless marks (arrows, lines, zones, circles), events (they drive kicks and, with the ball-trail overlay, the ball's trail), corrections. Marks, rings, measurements and run lines are optional overlays, hidden unless the person switches them on.",
     "",
     "## The info card",
     "",
