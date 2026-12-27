@@ -225,14 +225,11 @@ export const buildEditedNotes = (args: {
       const { entry, prepared: moment } = prepared.get(piece.index)!;
       const carried = moment.drawings.find((drawing) => drawing.id === item.id);
       if (carried === undefined) {
-        const replaced = (entry?.marks ?? []).some((mark) => mark.drawing === item.id);
         const hidden = (entry?.hideDrawings ?? []).includes(item.id);
         const skipped = groundDrawings(edit, piece, toPitchFor(edit, prepared.get(piece.index)!.slice)).skipped.find((entry2) => entry2.id === item.id);
-        const reason = replaced
-          ? "the 3D scene draws a mark in its place (see the moment's marks)"
-          : hidden
-            ? "the 3D scene hides it (hideDrawings)"
-            : (skipped?.reason ?? "it does not show inside this moment");
+        const reason = hidden
+          ? "the 3D scene hides it (hideDrawings)"
+          : (skipped?.reason ?? "it does not show inside this moment");
         threeD.push({ moment: piece.index, shown: false, reason });
         continue;
       }
@@ -374,6 +371,13 @@ export const buildEditedNotes = (args: {
       header: null,
       panel: { value: entry?.panel === true, author: entry?.panel === undefined ? ("default" as const) : ("agent" as const) },
       inset: { value: entry?.inset !== false, author: entry?.inset === undefined ? ("default" as const) : ("agent" as const) },
+      // Which optional 3D overlays were on: the agent's rings, measurements and marks only draw when `annotations` is true,
+      // tracked run lines when `playerTrails` is true, and the ball's trail when `ballTrail` is true.
+      overlays: {
+        ballTrail: entry?.overlays?.ballTrail === true,
+        playerTrails: entry?.overlays?.playerTrails === true,
+        annotations: entry?.overlays?.annotations === true,
+      },
       teams: entry?.teams === undefined ? null : { author: "agent" as const, ...entry.teams },
       identities: agent(entry?.identities, () => ({})),
       camera: {

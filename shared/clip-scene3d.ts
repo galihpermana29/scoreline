@@ -288,8 +288,14 @@ export type MomentScene = {
   pacing?: Pace[];
   /** Shapes on the grass: arrows, lines, zones, circles, labels. */
   marks?: Mark[];
-  /** Clip-edit drawings (item ids) not to draw inside this moment (the footage disagrees, or a mark replaces them). */
+  /** Clip-edit drawings (item ids) not to draw inside this moment (the footage disagrees). */
   hideDrawings?: string[];
+  /**
+   * Optional 3D overlays a person switches on for this moment; left out
+   * means all off (a clean picture: only the person's drawings and the
+   * players, with no tracked ball trail, run lines or agent marks).
+   */
+  overlays?: MomentOverlays;
   /** The original footage as a small inset; default true. */
   inset?: boolean;
   /**
@@ -331,8 +337,27 @@ export type GrassOverride = { base?: string; stripe?: string; axis?: StripeAxis;
 
 export type Scene3d = { version: typeof SCENE3D_VERSION; clipId: string; moments: MomentScene[] };
 
-/** How a person styles one 3D moment from the editor: its world and how its players are drawn. */
-export type MomentStyle = { look?: SceneLook; players?: PlayerStyle; shots?: CameraShot[] };
+/** Optional 3D overlays (the editor's 3D overlays switches); all off when left out. */
+export type MomentOverlays = {
+  /** The ball's tracked trail on the grass (default off). */
+  ballTrail?: boolean;
+  /** Dashed lines along the tracked players' runs (`run` measurements, default off). */
+  playerTrails?: boolean;
+  /** The scene entry's marks, rings and other measurements (default off). */
+  annotations?: boolean;
+};
+
+/** How a person styles one 3D moment from the editor: its world, how its players are drawn, its overlays or its shots. */
+export type MomentStyle = { look?: SceneLook; players?: PlayerStyle; shots?: CameraShot[]; overlays?: MomentOverlays };
+
+/** The overlays that are switched on, with off fields dropped (an empty object means none). */
+const onOverlays = (overlays: MomentOverlays): MomentOverlays => {
+  const out: MomentOverlays = {};
+  if (overlays.ballTrail === true) out.ballTrail = true;
+  if (overlays.playerTrails === true) out.playerTrails = true;
+  if (overlays.annotations === true) out.annotations = true;
+  return out;
+};
 
 /**
  * The scene with one 3D moment's look and players set (the editor's Look
@@ -344,6 +369,11 @@ export const withMomentStyle = (scene: Scene3d, moment: Pick<Moment3d, "from" | 
   const entry = sceneFor(scene, moment);
   if (entry !== undefined) {
     const next: MomentScene = { ...entry, ...style };
+    if (style.overlays !== undefined) {
+      const kept = onOverlays(style.overlays);
+      if (Object.keys(kept).length === 0) delete next.overlays;
+      else next.overlays = kept;
+    }
     if (style.shots !== undefined) {
       // A person's shot list replaces the camera: raw keys go, and the entry grows to hold every shot (an entry directed
       // before the moment was widened would otherwise refuse a shot in the new part).
@@ -362,11 +392,16 @@ export const withMomentStyle = (scene: Scene3d, moment: Pick<Moment3d, "from" | 
   }
   const created: MomentScene = { from: moment.from, to: moment.to, ...style, ...(style.shots !== undefined && style.shots.length > 0 ? { shotsBy: "person" as const } : {}) };
   if (created.shots?.length === 0) delete created.shots;
+  if (created.overlays !== undefined) {
+    const kept = onOverlays(created.overlays);
+    if (Object.keys(kept).length === 0) delete created.overlays;
+    else created.overlays = kept;
+  }
   return { ...scene, moments: [...scene.moments, created].sort((a, b) => a.from - b.from) };
 };
 
-/** The fields of an entry that only style the moment (the editor's pickers and POV lane write an entry holding nothing else). */
-export const STYLE_ONLY_FIELDS: ReadonlySet<string> = new Set(["from", "to", "look", "players", "grass", "shots", "shotsBy", "ballBy"]);
+/** The fields of an entry that only style the moment (the editor's pickers, overlays and POV lane write an entry holding nothing else). */
+export const STYLE_ONLY_FIELDS: ReadonlySet<string> = new Set(["from", "to", "look", "players", "grass", "shots", "shotsBy", "ballBy", "overlays"]);
 
 /** The correction fields the editor's Ball mode writes. */
 const BALL_FIELDS = ["ball", "ballWith", "ballAir"] as const;
@@ -1017,7 +1052,7 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
     ctx,
     value,
     path,
-    ["from", "to", "title", "header", "teams", "identities", "corrections", "events", "callouts", "rings", "measurements", "metrics", "camera", "shots", "shotsBy", "ballBy", "pacing", "marks", "hideDrawings", "inset", "panel", "look", "players", "grass", "transition", "summary"],
+    ["from", "to", "title", "header", "teams", "identities", "corrections", "events", "callouts", "rings", "measurements", "metrics", "camera", "shots", "shotsBy", "ballBy", "pacing", "marks", "hideDrawings", "overlays", "inset", "panel", "look", "players", "grass", "transition", "summary"],
     "a 3D moment",
   );
   const from = time(ctx, value["from"], `${path}.from`);
@@ -1343,6 +1378,18 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
   list(ctx, value["hideDrawings"] ?? [], `${path}.hideDrawings`, 400)?.forEach((id, index) => {
     if (typeof id !== "string" || id.trim() === "") ctx.problems.push({ path: `${path}.hideDrawings[${index}]`, message: "must be the id of a clip-edit drawing" });
   });
+
+  const overlays = value["overlays"];
+  if (overlays !== undefined) {
+    const overlaysPath = `${path}.overlays`;
+    if (!isObject(overlays)) ctx.problems.push({ path: overlaysPath, message: "must be an object {ballTrail, playerTrails, annotations}" });
+    else {
+      only(ctx, overlays, overlaysPath, ["ballTrail", "playerTrails", "annotations"], "the 3D overlays");
+      for (const key of ["ballTrail", "playerTrails", "annotations"] as const) {
+        if (overlays[key] !== undefined && typeof overlays[key] !== "boolean") ctx.problems.push({ path: `${overlaysPath}.${key}`, message: "must be true or false" });
+      }
+    }
+  }
 
   const transition = value["transition"];
   if (transition !== undefined) {

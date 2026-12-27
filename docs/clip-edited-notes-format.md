@@ -78,7 +78,7 @@ One entry per clip-edit drawing, in document order (later ones are drawn on top)
 - `footage`: each stretch it is drawn on the footage, `{from, to, points}`, where `points` lists its picture points at the stretch's first frame, at each of its keyframes inside the stretch and at its last frame: `{t, source, points}`.
   These are the drawing's own control points (for a pitch-plane shape, the points the person placed; the video draws the perspective shape through them).
   A drawing inside a 3D moment shows on the footage only during the cross-fades.
-- `threeD`: for each 3D moment its window overlaps, either `{moment, shown: true, from, to, pitch}` - a stretch it is drawn on the 3D pitch, with `pitch` its points in metres per keyframe (`{t, source, points}`); the 3D camera may frame only part of it, or none while it looks elsewhere - or `{moment, shown: false, reason}`: the 3D scene hides it (`hideDrawings`), a mark replaces it, or it could not be carried onto the grass (off the pitch in the picture, a magnifier, no calibration).
+- `threeD`: for each 3D moment its window overlaps, either `{moment, shown: true, from, to, pitch}` - a stretch it is drawn on the 3D pitch, with `pitch` its points in metres per keyframe (`{t, source, points}`); the 3D camera may frame only part of it, or none while it looks elsewhere (a screen-plane curved arrow's `points` is its sampled curve, not only its three control points) - or `{moment, shown: false, reason}`: the 3D scene hides it (`hideDrawings`), or it could not be carried onto the grass (off the pitch in the picture, a magnifier, no calibration).
 
 An empty `footage` and `threeD` means the drawing is not in the video (outside the trim).
 
@@ -107,11 +107,12 @@ One entry per 3D moment the video plays, in time order (`index` is the order; `d
   - `transition`: the entry's fade and fly overrides (agent), or null.
   - `default`: set when the moment has no shots or keys (the 3D holds the broadcast camera's angle).
 - `title`, `header`: always null since the 3D stopped drawing the agent's words (ticket scl-7rb.18, `docs/clip-scene3d-format.md` "Words in the 3D"): the 3D shows its own default captions. `panel` and `inset`: `{value, author}` (the info card and the footage inset).
+- `overlays`: `{ballTrail, playerTrails, annotations}` booleans: which optional 3D overlays were switched on for this moment (all false when left out); the agent's rings, measurements and marks only drew when `annotations` was true, tracked run lines when `playerTrails` was true, and the ball trail when `ballTrail` was true.
 - `teams`, `identities`: who is who (agent): team names and kit colours, track ids with shirt numbers and labels.
 - `events`: `{author, kind, by, to, label, tone, foot, t, times, source}`: `t` is the first moment the 3D reaches it, `times` every one (a replay shows it again).
 - `callouts`: always empty (no name chips are drawn, ticket scl-7rb.18).
 - `rings`, `measurements`, `metrics`, `marks`: the scene's items with their own fields; `from` and `to` are where they show in the video (while the 3D is on screen and its clock is inside their stretch), `shows` the stretches one by one (a replay shows them again), `source` their stretch in clip seconds.
-  Their words are data, not on screen: a mark's `text`, a measurement's or a metric's `label` and an event's or identity's `label` are never drawn (a distance or speed shows its measured number, a metric only its number on the info card); a mark that replaces one of the person's drawings shows that drawing's own words and on-screen note.
+  Their words are data, not on screen: a mark's `text`, a measurement's or a metric's `label` and an event's or identity's `label` are never drawn (a distance or speed shows its measured number, a metric only its number on the info card). Rings, measurements and marks are listed even when `overlays.annotations` was false and they were not drawn (run measurements follow `overlays.playerTrails`).
   Track ids refer to the clip's tracking (`<id>.tracking.json`), which does not travel with the zip; `identities` names the ones that matter.
 - `pacing`: the scene's own slow stretches, freezes and replays: `{author, kind, rate | hold, source, label, from, to, shows}`.
 - `hideDrawings`: the clip-edit drawings the agent left out of this moment (`{author, ids}`), or null; `corrections`: the agent's track `merge`s and `hide`s, or null.

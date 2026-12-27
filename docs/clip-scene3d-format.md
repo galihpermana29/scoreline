@@ -84,7 +84,7 @@ Entries must not overlap each other.
 | `teams` | `{"team-a": {name, colour, shorts, socks, number}, "team-b": {...}}` | Names and kits of the two teams (below). |
 | `identities` | list | Who the tracked people are (below). |
 | `corrections` | object | Fixes to the tracking for this moment (below). |
-| `events` | list | The players' kicks, the ball's trail and the timeline ticks on the info card (below). |
+| `events` | list | The players' kicks, the ball's trail (when `overlays.ballTrail` is on) and the timeline ticks on the info card (below). |
 | `callouts` | list | Not drawn (see "Words in the 3D"); kept valid for older entries; the agent may not write any. |
 | `rings` | list | Rings on the grass around players (below). |
 | `measurements` | list | Distances, speeds and runs (below). |
@@ -96,6 +96,7 @@ Entries must not overlap each other.
 | `pacing` | list | Slow motion, freezes and replays inside the 3D play (below). |
 | `marks` | list | Arrows, lines, zones and circles on the grass, without words (below). |
 | `hideDrawings` | list of ids | Clip-edit drawings (their item `id`) not to draw inside this moment (below). |
+| `overlays` | object | Optional 3D overlays switched on for this moment: `{"ballTrail": true, "playerTrails": true, "annotations": true}`. Each is off when left out (or false). `ballTrail` draws the ball's tracked trail, `playerTrails` the dashed run lines of tracked players (`run` measurements), `annotations` the scene's rings, marks and other measurements. Written by the editor's 3D overlays switches; the person's own drawings always show. |
 | `inset` | true or false | The original footage as a small picture-in-picture bottom left. Default true. |
 | `panel` | true or false | The info card at the bottom: the clock with its timeline and speed, and the headline number. Default false: hidden, a clean 3D picture. `true` brings it back exactly as it was. There is no editor control; the director agent turns it on only when a note inside the moment asks for it. `events` and `metrics` are written either way: events still drive the kicks and the ball's trail. |
 | `look` | `"grey"`, `"grass"` or `"studio"` | The 3D world (below). Default `"grey"`: a dark-grey analysis pitch. `"grass"`: the pitch in the clip's own grass. `"studio"`: the earlier dark-navy dashboard world. The editor's Look picker on each 3D moment writes it. |
@@ -228,7 +229,7 @@ Not drawn since ticket scl-7rb.18 (see "Words in the 3D"): an older entry's call
 { "from": 19.4, "to": 21, "track": 12, "tone": "attack" }
 ```
 
-A ring on the grass under the player: `attack` (green, default), `mistake` (red) or `focus` (cyan).
+A ring on the grass under the player: `attack` (green, default), `mistake` (red) or `focus` (cyan). Rings are agent annotations and show only when `overlays.annotations` is true.
 
 ### Measurements
 
@@ -243,6 +244,8 @@ A ring on the grass under the player: `attack` (green, default), `mistake` (red)
 | `distance` | A dashed line on the grass between `a` and `b` (each a place, see "Places" below) with a box reading the live distance ("7.3 m"). |
 | `speed` | A box at the player's feet with their measured speed ("24 km/h", from the tracked pitch positions over 0.6 s). |
 | `run` | The player's path from `from` to `to` as a dashed line on the grass. |
+
+`overlays.playerTrails` draws `run` measurements (the tracked player's path as a dashed line); `overlays.annotations` draws the other measurements (`distance`, `speed`). Both are off by default.
 
 `label` is not drawn (see "Words in the 3D"): a box shows its measured number only.
 `tone: "mistake"` draws a measurement red; default green.
@@ -277,27 +280,27 @@ Shapes lying on the grass under the players, the 3D form of what a person draws 
 | `circle` | `at`: one place, `radius` in metres (0.3 to 30) | A translucent circle on the grass. |
 | `label` | `at`: one place, `text` (required) | Older entries only: draws nothing (it is only words), unless it replaces a person's tag or text drawing, which then keeps its own words. |
 
-`text` stays valid on any mark but is not drawn (see "Words in the 3D"); a mark that replaces a person's drawing (`drawing`) shows that drawing's own words and on-screen note instead.
+`text` stays valid on any mark but is not drawn (see "Words in the 3D"). Marks are agent annotations and show only when `overlays.annotations` is true.
 
 Every mark shows while the scene clock is between its `from` and `to`.
 `tone` colours it: `normal` (green, default), `mistake` (red) or `focus` (cyan); `colour` (`"#ffd60a"`) overrides the tone.
 `dashed: true` dashes its line.
 A place that follows a track moves the mark with the player; a mark whose track is not seen at that time is not drawn.
-`drawing` names the clip-edit drawing (its item `id`, listed in the director's `drawings.json`) the mark replaces: that drawing is then not drawn on its own inside this moment, so a refined mark never doubles the person's original.
+`drawing` names the clip-edit drawing (its item `id`, listed in the director's `drawings.json`) a mark relates to; it no longer hides the person's drawing, so the person's own shape always shows and the mark is an optional extra when `overlays.annotations` is on.
 
 ### The person's drawings in 3D
 
 Every drawing of the clip edit that is on screen inside the 3D moment's stretch is drawn on the 3D grass at the same place and for the same times, without any entry:
 
 - its picture points are carried onto the pitch through the camera of the frame each keyframe was drawn on, whatever its plane (each keyframe at its own time, clamped into the drawing's span, so a camera pan never moves it on the grass): a calibration set on that very frame, else the tracking's measured camera of that frame (the camera the 3D players stand through), else - only where the tracking has no camera for that time - the clip edit's calibration in force then, which is true only near the frame it was set on, so a shape drawn on a frame the camera has panned to since lands off its players; track the moment to fix it;
-- arrows keep their bend and get a head, lines and pen strokes stay lines, chains keep their markers (a closed chain is an area), zones, rectangles and ellipses become translucent areas, spotlights become circles of the same size on the ground, tags and text become chips at the point they point at, each in its own colour, width, dash and opacity;
+- arrows keep their bend and get a head (a screen-plane curved arrow is sampled in the picture's own space and every sample carried to the pitch, so its curve matches the footage; a pitch-plane curve keeps its ground-space quadratic), lines and pen strokes stay lines, chains keep their markers (a closed chain is an area), zones, rectangles and ellipses become translucent areas, spotlights become circles of the same size on the ground, tags and text become chips at the point they point at, each in its own colour, width, dash and opacity;
 - a drawing of a single moment (attached to a freeze in the clip edit, or zero-length) shows while the 3D play holds that moment - a `pacing` freeze, or a clip-edit freeze inside the moment - or, with nothing holding it, for one second of the play from it;
 - a drawing attached to a clip-edit freeze exactly at the moment's `from` ("freeze into 3D") stays on the grass at full opacity through the fade in and the fly in (the scene clock is held at that frozen instant), and leaves as the play starts running;
 - each drawing fades in and out over its own `style.fade` (0 = it pops), in the scene's seconds, except where it begins or ends on a 3D freeze or at the moment's edges, where the whole 3D fades;
 - magnifiers are left out (they enlarge the footage, which the 3D replaces), and so is a drawing with a point off the grass (above the touchline, in the stands) or drawn on a picture with no pitch calibration.
-- a drawing whose `note` is shown on screen (`noteOnScreen`, `docs/clip-edit-format.md` "Notes on a shape") carries it as a chip beside its label point, with the drawing's opacity and fade; a mark whose `drawing` replaces it keeps that chip, and `hideDrawings` hides both.
+- a drawing whose `note` is shown on screen (`noteOnScreen`, `docs/clip-edit-format.md` "Notes on a shape") carries it as a chip beside its label point, with the drawing's opacity and fade; `hideDrawings` hides it (and any related mark hides too when annotations are on).
 
-`hideDrawings` lists drawings not to draw inside this moment, by their item `id`: for when the footage disagrees with one, or a mark replaces it (a mark's `drawing` hides its drawing by itself).
+`hideDrawings` lists drawings not to draw inside this moment, by their item `id`: for when the footage disagrees with one. An agent mark's `drawing` field does not hide the drawing.
 
 ### Metrics
 

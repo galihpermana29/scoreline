@@ -433,8 +433,9 @@ export const prepareMoment = (input: MomentInput): Prepared => {
   const broadcastOut = broadcastAt(input, range.to);
 
   const ball = ballModelOf(input);
-  // The person's drawings inside the moment, unless the entry hides them or one of its marks replaces them.
-  const hiddenDrawings = new Set([...(entry?.hideDrawings ?? []), ...(entry?.marks ?? []).flatMap((mark) => (mark.drawing === undefined ? [] : [mark.drawing]))]);
+  // The person's drawings inside the moment, unless the entry explicitly hides them. An agent mark naming a
+  // drawing (`mark.drawing`) no longer replaces it: the person's shape is always what the 3D draws.
+  const hiddenDrawings = new Set(entry?.hideDrawings ?? []);
   const shotDrawings = groundDrawings(input.edit, range, toPitchFor(input.edit, tracking)).drawings;
   const drawings = shotDrawings.filter((drawing) => !hiddenDrawings.has(drawing.id));
   const prepared: Prepared = {
@@ -1093,8 +1094,12 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
   const ballHeight = prepared.ball.height(t);
   const ball = ballPitch === null ? null : pitchToWorld(ballPitch, 0.11 + ballHeight);
   const ballShadow = ballPitch === null || ballHeight < 0.05 ? null : pitchToWorld(ballPitch, 0.01);
+  const overlays = entry?.overlays;
+  const showBallTrail = overlays?.ballTrail === true;
+  const showPlayerTrails = overlays?.playerTrails === true;
+  const showAnnotations = overlays?.annotations === true;
   const trails: DrawnTrail[] = [];
-  if (ballPitch !== null) {
+  if (showBallTrail && ballPitch !== null) {
     const points: { at: Vec2; t: number; h: number }[] = [];
     const step = 1 / prepared.analysisFps;
     for (let s = t - 1.2; s <= t + 1e-6; s += step) {
@@ -1123,17 +1128,21 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
   const active = <T extends { from: number; to: number }>(list: readonly T[] | undefined): T[] => (list ?? []).filter((item) => t >= item.from - 1e-6 && t <= item.to + 1e-6);
 
   const rings: DrawnRing[] = [];
-  for (const ring of active(entry?.rings)) {
-    const person = prepared.personOf.get(ring.track);
-    const p = person === undefined ? null : positionAt(prepared, person, t);
-    if (p !== null) rings.push({ centre: pitchToWorld(p, 0.02), radius: 1.3, colour: toneColour(ring.tone) });
+  if (showAnnotations) {
+    for (const ring of active(entry?.rings)) {
+      const person = prepared.personOf.get(ring.track);
+      const p = person === undefined ? null : positionAt(prepared, person, t);
+      if (p !== null) rings.push({ centre: pitchToWorld(p, 0.02), radius: 1.3, colour: toneColour(ring.tone) });
+    }
   }
 
   // The agent writes no words into the 3D (ticket scl-7rb.18): an entry's callout chips are never drawn.
   const callouts: DrawnCallout[] = [];
 
   const measures: DrawnMeasure[] = [];
-  for (const measurement of active(entry?.measurements)) {
+  if (showAnnotations || showPlayerTrails) for (const measurement of active(entry?.measurements)) {
+    // Run lines trace a tracked player's path (player trails); the rest are agent measurements.
+    if (measurement.kind === "run" ? !showPlayerTrails : !showAnnotations) continue;
     const colour = measurement.tone === "mistake" ? STYLE.red : STYLE.green;
     if (measurement.kind === "distance") {
       const a = refAt(prepared, measurement.a, t);
@@ -1181,12 +1190,13 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
       fillOpacity: drawing.fillOpacity,
       opacity: drawing.opacity * opacity,
       markers: drawing.markers,
+      sampled: drawing.sampled,
       text: drawing.text,
       note: drawing.noteOnScreen ? drawing.note : null,
     });
     if (mark !== null) marks.push(mark);
   }
-  for (const mark of active(entry?.marks)) {
+  if (showAnnotations) for (const mark of active(entry?.marks)) {
     const drawn = markAt(prepared, mark, t);
     if (drawn !== null) marks.push(drawn);
   }
@@ -1231,7 +1241,7 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
 
 // ---------- shapes on the grass ----------
 
-type ShapeLook = { colour: string; width: number; dashed: boolean; fill: string | null; fillOpacity: number; opacity: number; markers: boolean; text: string | null; note?: string | null };
+type ShapeLook = { colour: string; width: number; dashed: boolean; fill: string | null; fillOpacity: number; opacity: number; markers: boolean; sampled?: boolean; text: string | null; note?: string | null };
 
 const circleOutline = (centre: Vec2, radius: number, segments = 48): Vec2[] => {
   const out: Vec2[] = [];
@@ -1248,7 +1258,9 @@ const drawnShape = (shape: GroundShape, points: Vec2[], radius: number | null, l
   const base = { shape, colour: look.colour, width: look.width, dashed: look.dashed, opacity: look.opacity, label: look.text, note: look.note ?? null };
   switch (shape) {
     case "arrow": {
-      const path = arrowPath(points);
+      // A sampled screen-plane arrow already carries its whole curve on the grass; a control-point arrow is rebuilt
+      // here as the ground quadratic (the 2D overlay's own rule for arrows drawn on the pitch).
+      const path = look.sampled === true ? points : arrowPath(points);
       if (path.length < 2) return null;
       return { ...base, points: world(path), fill: null, fillOpacity: 0, markers: [], labelAt: pitchToWorld(path[path.length - 1]!, 0.03) };
     }
