@@ -80,6 +80,7 @@ type Drag =
   | { type: "orbit"; mode: "turn" | "pan"; last: [number, number] }
   | { type: "ball-key"; index: number; moved: boolean; last: Point }
   | { type: "view-pan"; last: [number, number]; moved: boolean }
+  | { type: "note"; id: string; start: Point; base: Point; key: string }
   | { type: "crop"; start: Point; base: Point; key: string }
   | { type: "draw"; points: Point[] }
   | { type: "pen"; points: Point[] };
@@ -190,6 +191,7 @@ export const Stage = ({
   crop,
 }: Props) => {
   const threeRef = useRef<HTMLDivElement>(null);
+  const threeView = useRef<Scene3dView | null>(null);
   const zoomRef = useRef<HTMLDivElement>(null);
   const cropShadeRef = useRef<SVGPathElement>(null);
   const cropEdgeRef = useRef<SVGRectElement>(null);
@@ -293,6 +295,7 @@ export const Stage = ({
         if (holder.style.left !== place.left || holder.style.top !== place.top || holder.style.width !== place.width || holder.style.height !== place.height) Object.assign(holder.style, place);
         if (three === null) {
           three = new Scene3dView(width, height);
+          threeView.current = three;
           holder.replaceChildren(three.canvas);
         } else three.resize(width, height);
         three.render(state, video.current);
@@ -310,6 +313,7 @@ export const Stage = ({
     frame = requestAnimationFrame(loop);
     return () => {
       cancelAnimationFrame(frame);
+      if (threeView.current === three) threeView.current = null;
       three?.dispose();
     };
   }, [clock, freeCamera]);
@@ -317,6 +321,10 @@ export const Stage = ({
   // The 3D picture covers the stage: nothing on it is editable in 2D.
   const threeShown = inThree && !footageIn3d;
   const editing = !threeShown;
+  // A note hover cursor belongs to the 3D picture only.
+  useEffect(() => {
+    if ((!threeShown || tool.gesture !== "none") && drag.current === null && stageRef.current !== null) stageRef.current.style.cursor = "";
+  }, [threeShown, tool.gesture]);
   const selectedItem = selection?.kind === "item" ? (doc.items.find((item) => item.id === selection.id) ?? null) : null;
   // The calibration being lined up (only while it can be edited: paused, on the footage).
   const calibrating = editing && selection?.kind === "pitch" ? (calibrationOf(doc, selection.ref) ?? null) : null;
@@ -339,6 +347,38 @@ export const Stage = ({
   /** A stage pixel (unzoomed) to the screen's stage pixel through the view zoom. */
   const zoomPx = ([x, y]: Point): Point => [(x - zoom.x) * zoom.k, (y - zoom.y) * zoom.k];
   const toPx = ([x, y]: Point): Point => zoomPx([((x - view.x) / view.w) * size.width, ((y - view.y) / view.h) * size.height]);
+  /** The visible output window on the stage (the crop frame's rectangle, or the whole stage), in stage pixels. */
+  const windowRect = (): { x: number; y: number; w: number; h: number } => {
+    const source = clock.moment().source;
+    const cropFrame = fullFrame ? null : (crop?.at(source) ?? null);
+    if (cropFrame === null) return { x: 0, y: 0, w: size.width, h: size.height };
+    const shown = cameraAt(doc, source);
+    return {
+      x: ((cropFrame.x - shown.x) / shown.w) * size.width,
+      y: ((cropFrame.y - shown.y) / shown.h) * size.height,
+      w: (cropFrame.w / shown.w) * size.width,
+      h: (cropFrame.h / shown.h) * size.height,
+    };
+  };
+  /** A pointer position as a fraction of the visible output window (where notes are placed). */
+  const toWindowUnit = (event: { clientX: number; clientY: number }): Point => {
+    const [u, v] = toUnit(event);
+    const win = windowRect();
+    return [(u * size.width - win.x) / win.w, (v * size.height - win.y) / win.h];
+  };
+  /** The 3D picture's note chip under a window point, with its current centre (window fraction). */
+  const threeNoteAt = (point: Point): { id: string; base: Point } | null => {
+    const boxes = threeView.current?.noteBoxes;
+    if (boxes === undefined) return null;
+    const pad = 0.006;
+    for (let index = boxes.length - 1; index >= 0; index -= 1) {
+      const note = boxes[index]!;
+      if (point[0] >= note.x - pad && point[0] <= note.x + note.w + pad && point[1] >= note.y - pad && point[1] <= note.y + note.h + pad) {
+        return { id: note.id, base: [note.x + note.w / 2, note.y + note.h / 2] };
+      }
+    }
+    return null;
+  };
 
   const finishMulti = (points: Point[], closed: boolean) => {
     setMulti(null);
@@ -381,6 +421,19 @@ export const Stage = ({
       drag.current = { type: "orbit", mode: event.shiftKey ? "pan" : "turn", last: [event.clientX, event.clientY] };
       stageRef.current?.setPointerCapture(event.pointerId);
       return;
+    }
+    if (threeShown && event.button === 0 && tool.gesture === "none") {
+      // A person dragging an on-screen note chip on the 3D picture.
+      const unit = toWindowUnit(event);
+      const found = threeNoteAt(unit);
+      if (found !== null && doc.items.some((item) => item.id === found.id)) {
+        clock.pause();
+        select({ kind: "item", id: found.id });
+        drag.current = { type: "note", id: found.id, start: unit, base: found.base, key: `drag-${++dragSerial}` };
+        stageRef.current?.setPointerCapture(event.pointerId);
+        if (stageRef.current !== null) stageRef.current.style.cursor = "grabbing";
+        return;
+      }
     }
     if (!editing || event.button !== 0) return;
     clock.pause();
@@ -455,6 +508,26 @@ export const Stage = ({
     }
 
     if (tool.gesture === "none") {
+      // A shown note chip drags on its own instead of moving the drawing it belongs to.
+      const noteEl = target.closest("[data-note]");
+      if (noteEl !== null) {
+        const itemId = noteEl.closest("[data-item]")?.getAttribute("data-item") ?? null;
+        const item = itemId === null ? null : doc.items.find((candidate) => candidate.id === itemId);
+        const box = noteEl.querySelector("[data-note-box]");
+        if (item !== undefined && item !== null && item.noteOnScreen === true && box !== null) {
+          const bx = Number(box.getAttribute("x"));
+          const by = Number(box.getAttribute("y"));
+          const bw = Number(box.getAttribute("width"));
+          const bh = Number(box.getAttribute("height"));
+          const win = windowRect();
+          const base: Point = [(bx + bw / 2 - win.x) / win.w, (by + bh / 2 - win.y) / win.h];
+          const start = toWindowUnit(event);
+          select({ kind: "item", id: item.id });
+          drag.current = { type: "note", id: item.id, start, base, key };
+          capture();
+          return;
+        }
+      }
       const hit = target.closest("[data-item]")?.getAttribute("data-item") ?? null;
       const item = hit === null ? null : doc.items.find((candidate) => candidate.id === hit);
       if (item === undefined || item === null) {
@@ -530,12 +603,25 @@ export const Stage = ({
       else freeCamera.set(turn(view, (-dx / size.width) * 180, (dy / size.height) * 90));
       return;
     }
+    const current = drag.current;
+    if (current?.type === "note") {
+      const unit = toWindowUnit(event);
+      const x = round4(Math.min(1, Math.max(0, current.base[0] + unit[0] - current.start[0])));
+      const y = round4(Math.min(1, Math.max(0, current.base[1] + unit[1] - current.start[1])));
+      change(updateItem(doc, current.id, (item) => ({ ...item, noteAt: [x, y] })), { coalesce: current.key });
+      return;
+    }
+    if (stageRef.current !== null) {
+      // A hand over a note chip on the 3D picture: show it can be dragged (the canvas itself takes no pointer events).
+      const hoverNote = threeShown && current === null && tool.gesture === "none" && threeNoteAt(toWindowUnit(event)) !== null;
+      const cursor = hoverNote ? "grab" : "";
+      if (stageRef.current.style.cursor !== cursor) stageRef.current.style.cursor = cursor;
+    }
     if (!editing) return;
     const now = clock.moment().source;
     const point = toFrame(event);
     if (multi !== null) setMulti({ ...multi, hover: point });
     if (pointers.current.has(event.pointerId)) pointers.current.set(event.pointerId, point);
-    const current = drag.current;
     if (current === null) return;
     if (current.type === "ball-key") {
       if (!current.moved && Math.hypot(point[0] - current.last[0], (point[1] - current.last[1]) / aspect) < 0.002) return;
@@ -640,6 +726,7 @@ export const Stage = ({
     }
     if (pointers.current.size > 0 && current?.type.startsWith("cal-")) return;
     drag.current = null;
+    if (current?.type === "note" && stageRef.current !== null) stageRef.current.style.cursor = "";
     if (current === null || current.type === "orbit") return;
     if (current.type === "view-pan") {
       if (current.moved) panned.current = true;
@@ -898,6 +985,9 @@ export const Stage = ({
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerUp}
+      onPointerLeave={() => {
+        if (drag.current === null && stageRef.current !== null) stageRef.current.style.cursor = "";
+      }}
     >
       <div
         ref={zoomRef}

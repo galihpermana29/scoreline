@@ -291,6 +291,13 @@ export type MomentScene = {
   /** Clip-edit drawings (item ids) not to draw inside this moment (the footage disagrees). */
   hideDrawings?: string[];
   /**
+   * Clip-edit drawing ids (curved arrows) whose 3D look is the raised lofted 3D arc: the director agent lists a curved
+   * arrow here when the footage shows the ball in the air along it (a chipped, lofted or aerial pass, a cross, a long
+   * ball). Left out, a curved arrow also becomes an arc from its own note/label, a nearby event label or an
+   * overlapping ballAir/air correction, and stays a ground ribbon otherwise.
+   */
+  loftedDrawings?: string[];
+  /**
    * Optional 3D overlays a person switches on for this moment; left out
    * means all off (a clean picture: only the person's drawings and the
    * players, with no tracked ball trail, run lines or agent marks).
@@ -1052,7 +1059,7 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
     ctx,
     value,
     path,
-    ["from", "to", "title", "header", "teams", "identities", "corrections", "events", "callouts", "rings", "measurements", "metrics", "camera", "shots", "shotsBy", "ballBy", "pacing", "marks", "hideDrawings", "overlays", "inset", "panel", "look", "players", "grass", "transition", "summary"],
+    ["from", "to", "title", "header", "teams", "identities", "corrections", "events", "callouts", "rings", "measurements", "metrics", "camera", "shots", "shotsBy", "ballBy", "pacing", "marks", "hideDrawings", "loftedDrawings", "overlays", "inset", "panel", "look", "players", "grass", "transition", "summary"],
     "a 3D moment",
   );
   const from = time(ctx, value["from"], `${path}.from`);
@@ -1377,6 +1384,10 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
 
   list(ctx, value["hideDrawings"] ?? [], `${path}.hideDrawings`, 400)?.forEach((id, index) => {
     if (typeof id !== "string" || id.trim() === "") ctx.problems.push({ path: `${path}.hideDrawings[${index}]`, message: "must be the id of a clip-edit drawing" });
+  });
+
+  list(ctx, value["loftedDrawings"] ?? [], `${path}.loftedDrawings`, 400)?.forEach((id, index) => {
+    if (typeof id !== "string" || id.trim() === "") ctx.problems.push({ path: `${path}.loftedDrawings[${index}]`, message: "must be the id of a clip-edit drawing" });
   });
 
   const overlays = value["overlays"];

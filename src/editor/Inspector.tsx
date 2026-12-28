@@ -485,7 +485,16 @@ const ItemPanel = ({ doc, item, now, duration, focusText, change, select, seal, 
               onBlur={seal}
             />
           </Field>
-          <Field label="On screen" hint={item.noteOnScreen === true ? "The note shows as a label beside the shape, on the footage and in the 3D." : "The note stays for the agent only."}>
+          <Field
+            label="On screen"
+            hint={
+              item.noteOnScreen === true
+                ? item.noteAt !== undefined
+                  ? "The note shows where you dragged it, on the footage and in the 3D."
+                  : "The note shows as a label beside the shape, on the footage and in the 3D. Drag the note on the picture to move it."
+                : "The note stays for the agent only."
+            }
+          >
             <Toggle
               label="Show note on screen"
               on={item.noteOnScreen === true}
@@ -499,6 +508,23 @@ const ItemPanel = ({ doc, item, now, duration, focusText, change, select, seal, 
                 )
               }
             />
+            {item.noteOnScreen === true && item.noteAt !== undefined ? (
+              <button
+                type="button"
+                className="ce-mini"
+                title="Back to automatic placement beside the shape"
+                onClick={() =>
+                  change(
+                    updateItem(doc, item.id, (current) => {
+                      const { noteAt: _drop, ...rest } = current;
+                      return rest;
+                    }),
+                  )
+                }
+              >
+                Reset note position
+              </button>
+            ) : null}
           </Field>
         </>
       ) : null}
@@ -1242,6 +1268,7 @@ const NotePanel = ({ doc, index, duration, focusText, change, seal, actions }: P
  */
 const PitchPanel = ({ doc, calibration, calRef, now, change, select, seek, aspect, calibrationUi, setCalibrationUi }: Props & { calibration: PitchCalibration; calRef: number }) => {
   const onPitch = doc.items.filter((item) => item.plane === "pitch").length;
+  const offPitch = doc.items.filter((item) => item.plane === "screen" && PITCH_KINDS.has(item.kind)).length;
   const all = calibrationRefs(doc);
   const position = all.findIndex((entry) => entry.ref === calRef) + 1;
   const previous = position >= 2 ? all[position - 2]!.calibration : null;
@@ -1400,8 +1427,22 @@ const PitchPanel = ({ doc, calibration, calRef, now, change, select, seek, aspec
         Reset to the {STARTING_VIEW_LABEL[lastStart].toLowerCase()} view
       </button>
       <p className="ce-stat">
-        {onPitch === 0 ? "No drawing is on the pitch yet: select one and switch On pitch." : `${onPitch} drawing${onPitch === 1 ? "" : "s"} on the pitch.`}
+        {onPitch === 0 ? "No drawing is on the pitch yet: new shapes default to On pitch." : `${onPitch} drawing${onPitch === 1 ? "" : "s"} on the pitch.`}
       </p>
+      {offPitch > 0 ? (
+        <button
+          type="button"
+          className="ce-wide"
+          onClick={() =>
+            change({
+              ...doc,
+              items: doc.items.map((item) => (item.plane === "screen" && PITCH_KINDS.has(item.kind) ? { ...item, plane: "pitch" as const } : item)),
+            })
+          }
+        >
+          Put {offPitch} screen shape{offPitch === 1 ? "" : "s"} on pitch
+        </button>
+      ) : null}
     </div>
   );
 };

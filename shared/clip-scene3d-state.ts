@@ -45,7 +45,7 @@ import {
   type Quat,
   type Vec3,
 } from "./clip-camera3d.js";
-import { arrowPath, groundDrawingOpacity, groundDrawings, groundPointsAt, toPitchFor, type DrawingTimes, type GroundDrawing, type GroundShape } from "./clip-drawings3d.js";
+import { arrowPath, groundControlsAt, groundDrawingOpacity, groundDrawings, groundPointsAt, toPitchFor, type DrawingTimes, type GroundDrawing, type GroundShape } from "./clip-drawings3d.js";
 import {
   beatAt,
   cameraKeyAt,
@@ -219,6 +219,8 @@ export type DrawnTrail = { points: Vec3[]; dashed: boolean };
  * anchor.
  */
 export type DrawnMark = {
+  /** The clip-edit drawing's id (null for a scene mark with no related drawing), for the editor's note dragging. */
+  id: string | null;
   shape: GroundShape;
   points: Vec3[];
   colour: string;
@@ -230,10 +232,18 @@ export type DrawnMark = {
   opacity: number;
   /** Chain markers, on the ground. */
   markers: Vec3[];
+  /** A freehand pen stroke keeps the production screen-space stroke instead of a ground ribbon. */
+  screenStroke?: boolean;
+  /** A curved arrow's three control places (tail, bend, tip) in world space, for a raised 3D lofted arc. */
+  curve?: Vec3[];
+  /** Curved arrows: `arc` is the raised lofted-pass arc, `ribbon` (default) the grounded ribbon. */
+  curve3d?: "ribbon" | "arc";
   label: string | null;
   labelAt: Vec3 | null;
   /** The person's note shown on screen (ticket scl-7rb.13), as a chip beside `labelAt`; null when it has none or keeps it for the agent. */
   note: string | null;
+  /** The dragged note chip's centre as a fraction of the visible frame, or null beside the shape. */
+  noteAt?: Vec2 | null;
 };
 
 /**
@@ -1183,6 +1193,7 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
     const opacity = groundDrawingOpacity(drawing, at, prepared.drawingTimes);
     if (opacity <= 0) continue;
     const mark = drawnShape(drawing.shape, groundPointsAt(drawing, t), drawing.radius, {
+      id: drawing.id,
       colour: drawing.colour,
       width: drawing.width,
       dashed: drawing.dashed,
@@ -1191,8 +1202,12 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
       opacity: drawing.opacity * opacity,
       markers: drawing.markers,
       sampled: drawing.sampled,
+      screenStroke: drawing.kind === "pen",
+      curve: drawing.shape === "arrow" ? groundControlsAt(drawing, t) : null,
+      curve3d: drawing.shape === "arrow" && drawing.keys.some((key) => key.controls !== undefined) ? curveKindOf(drawing, entry) : undefined,
       text: drawing.text,
       note: drawing.noteOnScreen ? drawing.note : null,
+      noteAt: drawing.noteAt,
     });
     if (mark !== null) marks.push(mark);
   }
@@ -1241,7 +1256,29 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
 
 // ---------- shapes on the grass ----------
 
-type ShapeLook = { colour: string; width: number; dashed: boolean; fill: string | null; fillOpacity: number; opacity: number; markers: boolean; sampled?: boolean; text: string | null; note?: string | null };
+type ShapeLook = { id?: string | null; colour: string; width: number; dashed: boolean; fill: string | null; fillOpacity: number; opacity: number; markers: boolean; sampled?: boolean; screenStroke?: boolean; curve?: readonly Vec2[] | null; curve3d?: "ribbon" | "arc"; text: string | null; note?: string | null; noteAt?: Vec2 | null };
+
+/** Words that mark a pass or shot as an aerial, lofted action rather than a ground one. */
+const LOFTED_WORDS = /\b(chipp?ed|chip|loft(?:ed)?|aerial|over the top|long ball|high ball|hoof(?:ed)?|flight(?:ed)?|fly(?:ing)?|cross(?:ed|es|ing)?)\b/i;
+
+/**
+ * Whether a curved arrow describes a lofted/aerial pass in this moment: the scene's `loftedDrawings`
+ * lists it (the director agent saw the ball in the air), or its own note or label says so, a
+ * ball-in-the-air correction overlaps its time, or a nearby scene event says so. Otherwise it stays the
+ * grounded ribbon.
+ */
+const curveKindOf = (drawing: GroundDrawing, entry: MomentScene | undefined): "ribbon" | "arc" => {
+  if (drawing.kind !== "arrow") return "ribbon";
+  if (entry?.loftedDrawings?.includes(drawing.id)) return "arc";
+  if (LOFTED_WORDS.test(`${drawing.text ?? ""} ${drawing.note ?? ""}`)) return "arc";
+  const from = drawing.from;
+  const to = drawing.to;
+  const near = (t: number, slack = 0.35) => t >= from - slack && t <= to + slack;
+  if (entry?.corrections?.ballAir?.some((stretch) => stretch.to >= from - 0.35 && stretch.from <= to + 0.35)) return "arc";
+  if (entry?.corrections?.ball?.some((key) => key.air === true && near(key.t, 0.5))) return "arc";
+  if (entry?.events?.some((event) => near(event.t) && LOFTED_WORDS.test(`${event.label ?? ""} ${event.kind}`))) return "arc";
+  return "ribbon";
+};
 
 const circleOutline = (centre: Vec2, radius: number, segments = 48): Vec2[] => {
   const out: Vec2[] = [];
@@ -1255,14 +1292,23 @@ const circleOutline = (centre: Vec2, radius: number, segments = 48): Vec2[] => {
 /** A shape's ground points (pitch metres) -> what the view draws; null when it has too few points. */
 const drawnShape = (shape: GroundShape, points: Vec2[], radius: number | null, look: ShapeLook): DrawnMark | null => {
   const world = (list: Vec2[], lift = 0.03) => list.map((point) => pitchToWorld(point, lift));
-  const base = { shape, colour: look.colour, width: look.width, dashed: look.dashed, opacity: look.opacity, label: look.text, note: look.note ?? null };
+  const base = { id: look.id ?? null, shape, colour: look.colour, width: look.width, dashed: look.dashed, opacity: look.opacity, screenStroke: look.screenStroke, curve3d: look.curve3d, label: look.text, note: look.note ?? null, noteAt: look.noteAt ?? null };
   switch (shape) {
     case "arrow": {
       // A sampled screen-plane arrow already carries its whole curve on the grass; a control-point arrow is rebuilt
       // here as the ground quadratic (the 2D overlay's own rule for arrows drawn on the pitch).
       const path = look.sampled === true ? points : arrowPath(points);
       if (path.length < 2) return null;
-      return { ...base, points: world(path), fill: null, fillOpacity: 0, markers: [], labelAt: pitchToWorld(path[path.length - 1]!, 0.03) };
+      const controls = look.curve === undefined || look.curve === null ? null : look.curve;
+      return {
+        ...base,
+        points: world(path),
+        fill: null,
+        fillOpacity: 0,
+        markers: [],
+        ...(controls !== null && controls.length >= 3 ? { curve: world(controls.slice(0, 3)) } : {}),
+        labelAt: pitchToWorld(path[path.length - 1]!, 0.03),
+      };
     }
     case "line": {
       if (points.length < 2) return null;
@@ -1314,10 +1360,13 @@ const markAt = (prepared: Prepared, mark: Mark, t: number): DrawnMark | null => 
     fillOpacity: 0.2,
     opacity: 1,
     markers: false,
+    curve: shape === "arrow" && places.length >= 3 ? places : null,
     // No words of the agent's (ticket scl-7rb.18): a mark that replaces a person's drawing keeps that drawing's own words (a tag's or a text's),
     // and the note they chose to show on it (ticket scl-7rb.13); any other mark is drawn without words, and a label mark not at all.
     text: replaced?.text ?? null,
     note: replaced !== undefined && replaced.noteOnScreen ? replaced.note : null,
+    id: replaced?.id ?? null,
+    noteAt: replaced?.noteAt ?? null,
   });
 };
 

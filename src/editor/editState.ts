@@ -6,6 +6,7 @@ import {
   freezesAt,
   holdAt,
   ON_FREEZE_SECONDS,
+  PITCH_KINDS,
   pointsAt,
   round3,
   round4,
@@ -202,7 +203,8 @@ export const createItem = (doc: ClipEdit, kind: ItemKind, points: Point[], at: n
     from,
     to: freeze !== undefined ? freeze.at : round3(Math.min(duration, from + NEW_ITEM_SECONDS)),
     style: defaultStyle(kind),
-    plane: "screen",
+    // Shapes that can lie on the grass default to it once the pitch is calibrated; labels and lenses always face the viewer.
+    plane: (doc.pitch !== undefined || (doc.pitches?.length ?? 0) > 0) && PITCH_KINDS.has(kind) ? "pitch" : "screen",
     keyframes: [{ t: from, points: points.map(roundPoint), ease: "ease" }],
     ...extra,
   };

@@ -33,7 +33,8 @@
 
 import { cameraAt, clamp, FULL_FRAME, pointsAt, type CameraRect, type ClipEdit, type EditItem, type Point } from "./clip-edit.js";
 import { groundMappingAt, type GroundTracking } from "./clip-ground.js";
-import { groundCircle, groundEllipse, groundScaleAt, project, type PitchMapping } from "./clip-pitch.js";
+import { inkArrow, inkCircle, inkEllipse, inkFrame, inkStroke, type InkPolygon, type InkWidth } from "./clip-ink.js";
+import { groundCircle, groundScaleAt, project, type PitchMapping } from "./clip-pitch.js";
 import { leaderEnd, leaderStart, NOTE_MAX_WIDTH, NOTE_SIZE, placeNote, shownNote, wrapNote, type NoteBox } from "./clip-note.js";
 import { outputAtSource, type Moment, type Timeline } from "./clip-timeline.js";
 
@@ -251,7 +252,7 @@ const lowest = (points: readonly Point[]): Point => points.reduce((best, point) 
  * shape's colour down its left edge, beside the shape and joined to it by a
  * leader (placement in shared/clip-note.ts, the 3D's own rule).
  */
-const noteChip = (note: string, color: string, spot: NoteSpot, others: readonly NoteBox[], ctx: Ctx): { svg: string; box: NoteBox | null } => {
+const noteChip = (note: string, color: string, spot: NoteSpot, others: readonly NoteBox[], ctx: Ctx, noteAt?: Point | null): { svg: string; box: NoteBox | null } => {
   const size = NOTE_SIZE * ctx.u;
   const lines = wrapNote(note, NOTE_MAX_WIDTH * ctx.u, (text) => measureText(text, size));
   if (lines.length === 0) return { svg: "", box: null };
@@ -264,11 +265,13 @@ const noteChip = (note: string, color: string, spot: NoteSpot, others: readonly 
   // Placed inside the window, in the window's own coordinates.
   const { x: ox, y: oy } = ctx.window;
   const shift = ([x, y]: Point): Point => [x - ox, y - oy];
+  const center: Point | undefined = noteAt == null ? undefined : [noteAt[0] * ctx.window.w, noteAt[1] * ctx.window.h];
   const local = placeNote(shift(spot.anchor), { w, h }, { width: ctx.window.w, height: ctx.window.h }, {
     gap: 26 * ctx.u,
     margin: 8 * ctx.u,
     ends: spot.ends.map(shift),
     avoid: [...spot.avoid, ...others].map((other) => ({ ...other, x: other.x - ox, y: other.y - oy })),
+    ...(center === undefined ? {} : { center }),
   });
   if (local === null) return { svg: "", box: null };
   const box: NoteBox = { ...local, x: local.x + ox, y: local.y + oy };
@@ -279,7 +282,7 @@ const noteChip = (note: string, color: string, spot: NoteSpot, others: readonly 
     `<g data-note="1">` +
     `<path d="${leader}" fill="none" stroke="#000000" stroke-opacity="0.35" stroke-width="${f(5 * ctx.u)}" stroke-linecap="round"/>` +
     `<path d="${leader}" fill="none" stroke="${color}" stroke-width="${f(2 * ctx.u)}" stroke-linecap="round"/>` +
-    `<rect x="${f(box.x)}" y="${f(box.y)}" width="${f(box.w)}" height="${f(box.h)}" rx="${f(size * 0.25)}" fill="#0c0c0e" fill-opacity="0.86" stroke="#000000" stroke-opacity="0.3" stroke-width="${f(ctx.u)}"/>` +
+    `<rect data-note-box="1" x="${f(box.x)}" y="${f(box.y)}" width="${f(box.w)}" height="${f(box.h)}" rx="${f(size * 0.25)}" fill="#0c0c0e" fill-opacity="0.86" stroke="#000000" stroke-opacity="0.3" stroke-width="${f(ctx.u)}"/>` +
     `<rect x="${f(box.x)}" y="${f(box.y)}" width="${f(accent)}" height="${f(box.h)}" fill="${color}"/>` +
     lines
       .map(
@@ -308,16 +311,6 @@ const metresPerPixel = (ctx: Ctx, image: Point): number | null => {
   return perFrame === null ? null : (perFrame * ctx.camera.w) / ctx.width;
 };
 
-const allScreen = (ctx: Ctx, points: readonly Point[]): Point[] | null => {
-  const out: Point[] = [];
-  for (const point of points) {
-    const screen = groundToScreen(ctx, point);
-    if (screen === null) return null;
-    out.push(screen);
-  }
-  return out;
-};
-
 const imagePolygonToScreen = (ctx: Ctx, points: readonly Point[]): Point[] => points.map((point) => toScreen(ctx, point));
 
 const smoothClosed = (points: readonly Point[]): string => polyline([...points], true);
@@ -327,89 +320,260 @@ const smoothClosed = (points: readonly Point[]): string => polyline([...points],
  * the horizon, a kind whose strokes are already ground-true) - the caller
  * then draws it on the screen plane.
  */
+type InkMetrics = {
+  /** The nominal width in metres at the path's middle. */
+  widthM: number;
+  /** Per-point widths in metres: true ground perspective, clamped so a stroke never gets too thin to read or too fat up close. */
+  widthAt: InkWidth;
+  haloAt: InkWidth;
+  headM: number;
+  headHalfM: number;
+  dashM: number;
+  gapM: number;
+};
+
+/** A shape's style width (in 720-height pixels) converted to ground metres across the path at its middle. */
+const inkMetrics = (ctx: Ctx, item: EditItem, path: readonly Point[]): InkMetrics | null => {
+  const frame = inkFrame(path);
+  if (frame === null) return null;
+  const nx = -frame.tangent[1];
+  const ny = frame.tangent[0];
+  const a = groundToScreen(ctx, frame.at);
+  const across = groundToScreen(ctx, [frame.at[0] + nx * 0.5, frame.at[1] + ny * 0.5]);
+  const along = groundToScreen(ctx, [frame.at[0] + frame.tangent[0] * 0.5, frame.at[1] + frame.tangent[1] * 0.5]);
+  if (a === null || across === null || along === null) return null;
+  const pxAcross = Math.hypot(across[0] - a[0], across[1] - a[1]) / 0.5;
+  const pxAlong = Math.hypot(along[0] - a[0], along[1] - a[1]) / 0.5;
+  if (!(pxAcross > 1e-6) || !(pxAlong > 1e-6)) return null;
+  const mppAcross = 1 / pxAcross;
+  const mppAlong = 1 / pxAlong;
+  const widthPx = item.style.width * ctx.u;
+  const headPx = Math.max(item.style.width * 3.6, 14) * ctx.u;
+  const widthM = widthPx * mppAcross;
+  if (!(widthM > 0)) return null;
+  const minPx = Math.max(widthPx * 0.75, 1.25 * ctx.u);
+  const maxPx = Math.max(minPx, widthPx * 1.35);
+  const mppAt = (point: Point, tangent: Point): number => {
+    const px = -tangent[1];
+    const py = tangent[0];
+    const p0 = groundToScreen(ctx, point);
+    const p1 = groundToScreen(ctx, [point[0] + px * 0.5, point[1] + py * 0.5]);
+    if (p0 === null || p1 === null) return mppAcross;
+    const scale = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) / 0.5;
+    return scale > 1e-6 ? 1 / scale : mppAcross;
+  };
+  const widthAt: InkWidth = (point, tangent) => {
+    const mpp = mppAt(point, tangent);
+    return Math.min(maxPx * mpp, Math.max(minPx * mpp, widthM));
+  };
+  const haloAt: InkWidth = (point, tangent) => widthAt(point, tangent) + 3 * ctx.u * mppAt(point, tangent);
+  return {
+    widthM,
+    widthAt,
+    haloAt,
+    headM: headPx * mppAlong,
+    headHalfM: headPx * 0.55 * mppAcross,
+    dashM: widthPx * 2.4 * mppAlong,
+    gapM: widthPx * 1.8 * mppAlong,
+  };
+};
+
+/** Ground polygons projected to one SVG path string (polygons past the horizon are skipped). */
+const inkPath = (ctx: Ctx, polygons: readonly InkPolygon[]): string => {
+  let d = "";
+  for (const polygon of polygons) {
+    if (polygon.length < 3) continue;
+    const screen: Point[] = [];
+    let ok = true;
+    for (const point of polygon) {
+      const projected = groundToScreen(ctx, point);
+      if (projected === null) {
+        ok = false;
+        break;
+      }
+      screen.push(projected);
+    }
+    if (ok) d += `${polyline(screen, true)} `;
+  }
+  return d.trim();
+};
+
+/** A ground polygon's outline in screen pixels, or null past the horizon. */
+const groundPolyScreen = (ctx: Ctx, points: readonly Point[]): Point[] | null => {
+  const out: Point[] = [];
+  for (const point of points) {
+    const screen = groundToScreen(ctx, point);
+    if (screen === null) return null;
+    out.push(screen);
+  }
+  return out;
+};
+
 const drawOnPitch = (item: EditItem, points: Point[], ctx: Ctx): Drawn | null => {
   const ground = ctx.ground;
   if (ground === null) return null;
   const sw = item.style.width * ctx.u;
   const label = item.text;
+  const toGround = (list: readonly Point[]): Point[] | null => {
+    const out: Point[] = [];
+    for (const point of list) {
+      const p = onGround(ctx, point);
+      if (p === null) return null;
+      out.push(p);
+    }
+    return out;
+  };
+  const strokeBody = (path: readonly Point[], closed = false): { body: string; metrics: InkMetrics } | null => {
+    const metrics = inkMetrics(ctx, item, path);
+    if (metrics === null) return null;
+    const dash = item.style.dash ? { dash: metrics.dashM, gap: metrics.gapM } : {};
+    const halo = inkPath(ctx, inkStroke(path, metrics.haloAt, { closed, ...dash }));
+    const colour = inkPath(ctx, inkStroke(path, metrics.widthAt, { closed, ...dash }));
+    if (colour === "") return null;
+    return {
+      body: `${halo !== "" ? `<path d="${halo}" fill="#000000" fill-opacity="0.35"/>` : ""}<path d="${colour}" fill="${item.style.color}"/>`,
+      metrics,
+    };
+  };
   switch (item.kind) {
     case "arrow": {
-      const feet = points.map((point) => onGround(ctx, point));
-      if (feet.some((point) => point === null) || feet.length < 2) return null;
-      const [a, b, c] = feet as Point[];
-      let path: Point[];
-      if (c === undefined) path = [a!, b!];
-      else {
-        // The bend handle is a point the curve passes through, on the ground.
-        const control: Point = [2 * b![0] - (a![0] + c[0]) / 2, 2 * b![1] - (a![1] + c[1]) / 2];
-        path = [];
+      const feet = toGround(points);
+      if (feet === null || feet.length < 2) return null;
+      const [a, b, c] = feet as [Point, Point, Point?];
+      if (c !== undefined) {
+        // Curved arrows keep the production look: the ground-space bend projected to the screen, with the
+        // original screen-space stroke, dashes and head. A ground ribbon distorted the curve's clean shape.
+        const control: Point = [2 * b[0] - (a[0] + c[0]) / 2, 2 * b[1] - (a[1] + c[1]) / 2];
+        const path: Point[] = [];
         for (let step = 0; step <= 40; step += 1) {
           const t = step / 40;
           const u = 1 - t;
-          path.push([u * u * a![0] + 2 * u * t * control[0] + t * t * c[0], u * u * a![1] + 2 * u * t * control[1] + t * t * c[1]]);
+          path.push([u * u * a[0] + 2 * u * t * control[0] + t * t * c[0], u * u * a[1] + 2 * u * t * control[1] + t * t * c[1]]);
         }
+        const screenPath = groundPolyScreen(ctx, path);
+        if (screenPath === null || screenPath.length < 2) return null;
+        const tipImage = points[points.length - 1]!;
+        const tip = screenPath[screenPath.length - 1]!;
+        const length = Math.max(sw * 3.6, 14 * ctx.u);
+        let back = screenPath.length - 2;
+        while (back > 0 && Math.hypot(tip[0] - screenPath[back]![0], tip[1] - screenPath[back]![1]) < length) back -= 1;
+        const { head: headPath, base } = arrowHead(tip, screenPath[Math.max(0, back)]!, item, ctx);
+        const cut = length * 0.75;
+        const bodyScreen = screenPath.filter((point) => Math.hypot(tip[0] - point[0], tip[1] - point[1]) > cut);
+        bodyScreen.push(base);
+        const d = polyline(bodyScreen);
+        const end = toScreen(ctx, tipImage);
+        return {
+          body: halo(d, item, ctx) + `<path d="${d}" fill="none" ${strokeAttrs(item, ctx)}/>` + headPath + hit(d, ctx) + labelBelow(label, end[0], end[1] - sw * 3, item, ctx),
+          lens: null,
+          spot: { anchor: tip, ends: [screenPath[0]!, tip], avoid: labelBoxes(label, end[0], end[1] - sw * 3, ctx) },
+        };
       }
-      const tipImage = points[points.length - 1]!;
-      const screenPath = allScreen(ctx, path);
+      const path: Point[] = [a, b];
+      const metrics = inkMetrics(ctx, item, path);
+      if (metrics === null) return null;
+      const arrow = inkArrow(path, metrics.widthAt, {
+        haloWidth: metrics.haloAt,
+        headLength: metrics.headM,
+        headWidth: metrics.headHalfM,
+        ...(item.style.dash ? { dash: metrics.dashM, gap: metrics.gapM } : {}),
+      });
+      if (arrow === null) return null;
+      const colour = inkPath(ctx, [...arrow.shaft, arrow.head]);
+      if (colour === "") return null;
+      const haloPath = inkPath(ctx, [...arrow.shaftHalo, arrow.headHalo]);
+      const head = inkPath(ctx, [arrow.head]);
+      const screenPath = groundPolyScreen(ctx, path);
       if (screenPath === null || screenPath.length < 2) return null;
-      // The head keeps its screen size (a head flattened by perspective would vanish on a far
-      // touchline) and points along the end of the ground path.
       const tip = screenPath[screenPath.length - 1]!;
-      const length = Math.max(sw * 3.6, 14 * ctx.u);
-      let back = screenPath.length - 2;
-      while (back > 0 && Math.hypot(tip[0] - screenPath[back]![0], tip[1] - screenPath[back]![1]) < length) back -= 1;
-      const { head: headPath, base } = arrowHead(tip, screenPath[Math.max(0, back)]!, item, ctx);
-      const cut = length * 0.75;
-      const bodyScreen = screenPath.filter((point) => Math.hypot(tip[0] - point[0], tip[1] - point[1]) > cut);
-      bodyScreen.push(base);
-      const d = polyline(bodyScreen);
-      const end = toScreen(ctx, tipImage);
+      const start = screenPath[0]!;
+      const d = polyline(screenPath);
+      const avoid = labelBoxes(label, tip[0], tip[1] - sw * 3, ctx);
       return {
-        body: halo(d, item, ctx) + `<path d="${d}" fill="none" ${strokeAttrs(item, ctx)}/>` + headPath + hit(d, ctx) + labelBelow(label, end[0], end[1] - sw * 3, item, ctx),
+        body:
+          (haloPath !== "" ? `<path d="${haloPath}" fill="#000000" fill-opacity="0.35"/>` : "") +
+          `<path d="${colour}" fill="${item.style.color}"/>` +
+          (head !== ""
+            ? `<path d="${head}" fill="${item.style.color}" stroke="#000000" stroke-opacity="0.35" stroke-width="${f(ctx.u * 1.5)}" stroke-linejoin="round"/>`
+            : "") +
+          hit(d, ctx) +
+          labelBelow(label, tip[0], tip[1] - sw * 3, item, ctx),
         lens: null,
-        spot: { anchor: tip, ends: [screenPath[0]!, tip], avoid: labelBoxes(label, end[0], end[1] - sw * 3, ctx) },
+        spot: { anchor: tip, ends: [start, tip], avoid },
       };
     }
+    case "line": {
+      const path = toGround(points);
+      if (path === null || path.length < 2) return null;
+      const ink = strokeBody(path);
+      const screen = groundPolyScreen(ctx, path);
+      if (ink === null || screen === null || screen.length < 2) return null;
+      const last = screen[screen.length - 1]!;
+      const first = screen[0]!;
+      return {
+        body: ink.body + hit(polyline(screen), ctx) + labelBelow(label, last[0], last[1] - sw * 2, item, ctx),
+        lens: null,
+        spot: { anchor: last, ends: [first, last], avoid: labelBoxes(label, last[0], last[1] - sw * 2, ctx) },
+      };
+    }
+    case "pen":
+      // Freehand pen curves keep the production screen-space stroke: a ribbon distorted their clean look.
+      return null;
     case "chain": {
-      const screen = imagePolygonToScreen(ctx, points);
-      const closed = item.closed === true && screen.length >= 3;
-      const d = polyline(screen, closed);
-      const fill = closed ? `<path d="${d}" ${fillOf(item, true)} stroke="none"/>` : "";
+      const path = toGround(points);
+      if (path === null || path.length < 2) return null;
+      const closed = item.closed === true && path.length >= 3;
+      const screen = groundPolyScreen(ctx, path);
+      const ink = strokeBody(path, closed);
+      if (screen === null || ink === null) return null;
+      let body = "";
+      if (closed) body += `<path d="${polyline(screen, true)}" ${fillOf(item, true)}/>`;
+      body += ink.body;
       const markerPx = Math.max(sw * 1.6, 7 * ctx.u);
-      let markers = "";
       for (const point of points) {
         const foot = onGround(ctx, point);
         const mpp = metresPerPixel(ctx, point);
         if (foot === null || mpp === null) return null;
         const ring = groundCircle(ground, foot, markerPx * mpp, 32);
         if (ring.length < 8) return null;
-        markers += `<path d="${smoothClosed(imagePolygonToScreen(ctx, ring))}" fill="${item.style.color}" stroke="#000000" stroke-opacity="0.45" stroke-width="${f(ctx.u * 1.5)}"/>`;
+        body += `<path d="${smoothClosed(imagePolygonToScreen(ctx, ring))}" fill="${item.style.color}" stroke="#000000" stroke-opacity="0.45" stroke-width="${f(ctx.u * 1.5)}"/>`;
       }
-      const lastPoint = screen[screen.length - 1] ?? [0, 0];
+      const lastPoint = screen[screen.length - 1]!;
       return {
-        body: fill + halo(d, item, ctx) + `<path d="${d}" fill="none" ${strokeAttrs(item, ctx)}/>` + markers + hit(d, ctx) + labelBelow(label, lastPoint[0], lastPoint[1] - sw * 3, item, ctx),
+        body: body + hit(polyline(screen, closed), ctx) + labelBelow(label, lastPoint[0], lastPoint[1] - sw * 3, item, ctx),
         lens: null,
         spot: { anchor: lastPoint, ends: [screen[0] ?? lastPoint, lastPoint], avoid: labelBoxes(label, lastPoint[0], lastPoint[1] - sw * 3, ctx) },
       };
     }
     case "ellipse":
     case "rect": {
-      const [a, b] = points.map((point) => onGround(ctx, point));
-      if (a === null || b === null || a === undefined || b === undefined) return null;
-      const outline =
-        item.kind === "rect"
-          ? allScreen(ctx, [a, [b[0], a[1]], b, [a[0], b[1]]])
-          : (() => {
-              const ring = groundEllipse(ground, a, b);
-              return ring.length < 12 ? null : imagePolygonToScreen(ctx, ring);
-            })();
-      if (outline === null) return null;
-      const d = smoothClosed(outline);
-      const top = outline.reduce((best, point) => (point[1] < best[1] ? point : best), outline[0]!);
+      const corners = toGround(points);
+      if (corners === null || corners.length < 2) return null;
+      const [a, b] = corners as [Point, Point];
+      const outline = item.kind === "rect" ? [a, [b[0], a[1]] as Point, b, [a[0], b[1]] as Point] : inkEllipse(a, b, 72);
+      const screen = groundPolyScreen(ctx, outline);
+      const ink = strokeBody(outline, true);
+      if (screen === null || ink === null) return null;
+      const d = polyline(screen, true);
+      const top = screen.reduce((best, point) => (point[1] < best[1] ? point : best), screen[0]!);
       return {
-        body: halo(d, item, ctx) + `<path d="${d}" ${fillOf(item)} ${strokeAttrs(item, ctx)}/>` + hit(d, ctx) + labelBelow(label, top[0], top[1] - sw, item, ctx),
+        body: `<path d="${d}" ${fillOf(item)}/>` + ink.body + hit(d, ctx) + labelBelow(label, top[0], top[1] - sw, item, ctx),
         lens: null,
-        spot: { anchor: lowest(outline), ends: [], avoid: labelBoxes(label, top[0], top[1] - sw, ctx) },
+        spot: { anchor: lowest(screen), ends: [], avoid: labelBoxes(label, top[0], top[1] - sw, ctx) },
+      };
+    }
+    case "zone": {
+      const path = toGround(points);
+      if (path === null || path.length < 3) return null;
+      const screen = groundPolyScreen(ctx, path);
+      const ink = strokeBody(path, true);
+      if (screen === null || ink === null) return null;
+      const d = polyline(screen, true);
+      const top = screen.reduce((best, point) => (point[1] < best[1] ? point : best), screen[0]!);
+      return {
+        body: `<path d="${d}" ${fillOf(item, true)}/>` + ink.body + hit(d, ctx) + labelBelow(label, top[0], top[1] - sw, item, ctx),
+        lens: null,
+        spot: { anchor: lowest(screen), ends: [], avoid: labelBoxes(label, top[0], top[1] - sw, ctx) },
       };
     }
     case "spotlight": {
@@ -418,9 +582,10 @@ const drawOnPitch = (item: EditItem, points: Point[], ctx: Ctx): Drawn | null =>
       const feet = onGround(ctx, feetImage);
       const perFrame = groundScaleAt(ground, feetImage);
       if (feet === null || perFrame === null) return null;
-      const ringImage = groundCircle(ground, feet, (item.radius ?? 0.035) * perFrame);
-      if (ringImage.length < 24) return null;
-      const ringScreen = imagePolygonToScreen(ctx, ringImage);
+      const ringPitch = inkCircle(feet, (item.radius ?? 0.035) * perFrame, 64);
+      const ringScreen = groundPolyScreen(ctx, ringPitch);
+      const ink = strokeBody(ringPitch, true);
+      if (ringScreen === null || ringScreen.length < 24 || ink === null) return null;
       const [cx, cy] = toScreen(ctx, feetImage);
       const xs = ringScreen.map(([x]) => x);
       const left = Math.min(...xs);
@@ -443,16 +608,19 @@ const drawOnPitch = (item: EditItem, points: Point[], ctx: Ctx): Drawn | null =>
         const height = rx * 5;
         body += `<path d="M${f(left)} ${f(cy)} L${f(cx - rx * 0.8)} ${f(cy - height)} L${f(cx + rx * 0.8)} ${f(cy - height)} L${f(right)} ${f(cy)} Z" fill="url(#${gradientId})"/>`;
       }
-      const ring = smoothClosed(ringScreen);
+      const ring = polyline(ringScreen, true);
       body +=
-        halo(ring, item, ctx) +
-        `<path d="${ring}" fill="${item.style.fill ?? item.style.color}" fill-opacity="${f(item.style.fill === null ? 0.22 : item.style.fillOpacity)}" ${strokeAttrs(item, ctx)}/>` +
+        `<path d="${ring}" fill="${item.style.fill ?? item.style.color}" fill-opacity="${f(item.style.fill === null ? 0.22 : item.style.fillOpacity)}"/>` +
+        ink.body +
         hit(ring, ctx) +
         labelBelow(label, cx, cy - (item.beam === true ? rx * 5 : rx * 3.4), item, ctx);
-      return { body, lens: null, spot: { anchor: lowest(ringScreen), ends: [], avoid: labelBoxes(label, cx, cy - (item.beam === true ? rx * 5 : rx * 3.4), ctx) } };
+      return {
+        body,
+        lens: null,
+        spot: { anchor: lowest(ringScreen), ends: [], avoid: labelBoxes(label, cx, cy - (item.beam === true ? rx * 5 : rx * 3.4), ctx) },
+      };
     }
     default:
-      // line, pen, zone: straight strokes between ground points are already ground-true.
       return null;
   }
 };
@@ -680,7 +848,7 @@ export const renderScene = (edit: ClipEdit, timeline: Timeline, moment: Moment, 
     const note = item.kind === "magnifier" ? null : shownNote(item);
     let body = drawn.body;
     if (note !== null && drawn.spot !== undefined) {
-      const chip = noteChip(note, item.style.color, drawn.spot, taken, ctx);
+      const chip = noteChip(note, item.style.color, drawn.spot, taken, ctx, item.noteAt);
       body += chip.svg;
       if (chip.box !== null) taken.push(chip.box);
     }

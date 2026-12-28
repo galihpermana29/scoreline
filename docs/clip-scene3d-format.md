@@ -96,6 +96,7 @@ Entries must not overlap each other.
 | `pacing` | list | Slow motion, freezes and replays inside the 3D play (below). |
 | `marks` | list | Arrows, lines, zones and circles on the grass, without words (below). |
 | `hideDrawings` | list of ids | Clip-edit drawings (their item `id`) not to draw inside this moment (below). |
+| `loftedDrawings` | list of ids | Curved-arrow drawing ids whose 3D look is the raised 3D lofted arc. The director agent lists a curved arrow here when the footage shows the ball in the air along it (chipped, lofted or aerial pass, cross, long ball); left out, a curved arrow is still an arc when its own note/label, a nearby event label or an overlapping `ballAir`/air key says so, and a ground ribbon otherwise. Straight arrows stay on the ground. |
 | `overlays` | object | Optional 3D overlays switched on for this moment: `{"ballTrail": true, "playerTrails": true, "annotations": true}`. Each is off when left out (or false). `ballTrail` draws the ball's tracked trail, `playerTrails` the dashed run lines of tracked players (`run` measurements), `annotations` the scene's rings, marks and other measurements. Written by the editor's 3D overlays switches; the person's own drawings always show. |
 | `inset` | true or false | The original footage as a small picture-in-picture bottom left. Default true. |
 | `panel` | true or false | The info card at the bottom: the clock with its timeline and speed, and the headline number. Default false: hidden, a clean 3D picture. `true` brings it back exactly as it was. There is no editor control; the director agent turns it on only when a note inside the moment asks for it. `events` and `metrics` are written either way: events still drive the kicks and the ball's trail. |
@@ -294,11 +295,12 @@ Every drawing of the clip edit that is on screen inside the 3D moment's stretch 
 
 - its picture points are carried onto the pitch through the camera of the frame each keyframe was drawn on, whatever its plane (each keyframe at its own time, clamped into the drawing's span, so a camera pan never moves it on the grass): a calibration set on that very frame, else the tracking's measured camera of that frame (the camera the 3D players stand through), else - only where the tracking has no camera for that time - the clip edit's calibration in force then, which is true only near the frame it was set on, so a shape drawn on a frame the camera has panned to since lands off its players; track the moment to fix it;
 - arrows keep their bend and get a head (a screen-plane curved arrow is sampled in the picture's own space and every sample carried to the pitch, so its curve matches the footage; a pitch-plane curve keeps its ground-space quadratic), lines and pen strokes stay lines, chains keep their markers (a closed chain is an area), zones, rectangles and ellipses become translucent areas, spotlights become circles of the same size on the ground, tags and text become chips at the point they point at, each in its own colour, width, dash and opacity;
+- a curved arrow becomes a raised lofted 3D arc when the scene says it is an aerial action (`loftedDrawings` names its drawing, or its own note/label, a nearby event label or an overlapping `ballAir`/air key says so; see `shared/clip-scene3d-state.ts` `curveKindOf`), otherwise it stays a ground ribbon;
 - a drawing of a single moment (attached to a freeze in the clip edit, or zero-length) shows while the 3D play holds that moment - a `pacing` freeze, or a clip-edit freeze inside the moment - or, with nothing holding it, for one second of the play from it;
 - a drawing attached to a clip-edit freeze exactly at the moment's `from` ("freeze into 3D") stays on the grass at full opacity through the fade in and the fly in (the scene clock is held at that frozen instant), and leaves as the play starts running;
 - each drawing fades in and out over its own `style.fade` (0 = it pops), in the scene's seconds, except where it begins or ends on a 3D freeze or at the moment's edges, where the whole 3D fades;
 - magnifiers are left out (they enlarge the footage, which the 3D replaces), and so is a drawing with a point off the grass (above the touchline, in the stands) or drawn on a picture with no pitch calibration.
-- a drawing whose `note` is shown on screen (`noteOnScreen`, `docs/clip-edit-format.md` "Notes on a shape") carries it as a chip beside its label point, with the drawing's opacity and fade; `hideDrawings` hides it (and any related mark hides too when annotations are on).
+- a drawing whose `note` is shown on screen (`noteOnScreen`, `docs/clip-edit-format.md` "Notes on a shape") carries it as a chip beside its label point, at the person's dragged `noteAt` position when set, with the drawing's opacity and fade; `hideDrawings` hides it (and any related mark hides too when annotations are on).
 
 `hideDrawings` lists drawings not to draw inside this moment, by their item `id`: for when the footage disagrees with one. An agent mark's `drawing` field does not hide the drawing.
 
@@ -482,7 +484,7 @@ A square wave fitted to the samples' brightness along the pitch's length and acr
 | `phase` | metres, 0 to 30 | Where a light stripe starts, from the pitch's origin corner along the axis. |
 
 The painted lines are 12 cm white ribbons on the ground (true width), the goals have round posts and nets, and plain dark stands surround the pitch.
-Arrows, zones, rings, measurements and the person's labels keep their bright colours and gain a thin dark outline and a soft ground shadow.
+Arrows, zones, rings, measurements and the person's labels keep their bright colours and gain a thin dark outline and a soft ground shadow. Drawn strokes, dashes and arrowheads are ground ribbons in pitch metres (`shared/clip-ink.ts`), so they foreshorten and thin with distance instead of keeping a screen-space width.
 The overlay is lighter than the studio's: a shaded strip for the header, and (with `panel: true` only) one translucent card beside the inset for the clock, the timeline and the headline number, so a figure behind it is dimmed instead of running through the words.
 
 ## How a 3D moment plays

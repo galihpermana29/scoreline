@@ -2,7 +2,8 @@ import * as THREE from "three";
 import { LineMaterial } from "three/examples/jsm/lines/LineMaterial.js";
 import { LineSegments2 } from "three/examples/jsm/lines/LineSegments2.js";
 import { LineSegmentsGeometry } from "three/examples/jsm/lines/LineSegmentsGeometry.js";
-import { HALF_LENGTH, HALF_WIDTH, pitchToWorld, projectPoint, type CameraPose, type Vec3 } from "../../shared/clip-camera3d";
+import { HALF_LENGTH, HALF_WIDTH, pitchToWorld, projectPoint, worldToPitch, type CameraPose, type Vec3 } from "../../shared/clip-camera3d";
+import { inkArrow, inkDisc, inkFrame, inkStroke, type InkPolygon, type InkWidth } from "../../shared/clip-ink";
 import { pitchMarkings, PITCH_LENGTH, PITCH_WIDTH, type Vec2 } from "../../shared/clip-pitch";
 import { leaderEnd, leaderStart, NOTE_MAX_WIDTH, NOTE_SIZE, placeNote, wrapNote } from "../../shared/clip-note";
 import { CLIP_FONT_FAMILY, CLIP_FONT_FILE } from "../../shared/clip-scene";
@@ -48,8 +49,13 @@ const lineSegments = (lines: Vec3[][]): number[] => {
   return out;
 };
 
+/** Where the 3D picture drew an on-screen note chip, as a fraction of its width and height (the editor drags these). */
+export type NoteHit = { id: string; x: number; y: number; w: number; h: number };
+
 export class Scene3dView {
   readonly canvas: HTMLCanvasElement;
+  /** The person's note chips drawn in the last frame, for the editor's stage hit testing. */
+  noteBoxes: NoteHit[] = [];
   private readonly gl: THREE.WebGLRenderer;
   private readonly scene = new THREE.Scene();
   private readonly camera = new THREE.PerspectiveCamera(30, 16 / 9, 0.3, 3000);
@@ -273,6 +279,7 @@ export class Scene3dView {
       ctx.drawImage(this.crowd.canvas, 0, 0, this.width, this.height);
     }
     draw.above(state);
+    this.noteBoxes = draw.noteBoxes.map(({ id, box }) => ({ id, x: box.x / this.width, y: box.y / this.height, w: box.w / this.width, h: box.h / this.height }));
   }
 
   /**
@@ -346,6 +353,8 @@ const DAYLIGHT_TONES = {
 
 /** The 2D layer: the world's crisp parts through the camera, then the flat overlay. */
 class Overlay {
+  /** The note chips this layer drew and the drawing each belongs to (for the editor's drag hit test). */
+  readonly noteBoxes: { id: string; box: Box }[] = [];
   private readonly k: number;
   private readonly aspect: number;
   /** The grass and dark-grey looks share the lighter daylight overlay; the studio keeps its dashboard. */
@@ -635,8 +644,9 @@ class Overlay {
     for (const trail of state.trails) this.stroke(trail.points, trail.dashed ? "rgba(240, 246, 250, 0.9)" : STYLE.focus, 2, trail.dashed ? [6, 5] : []);
 
     // The person's drawings and the scene's marks lie on the grass: areas first, strokes over them, all under the players.
+    // Curved arrows are raised arcs in the air, drawn over the players in `above`.
     const marks = [...state.marks].sort((a, b) => Number(b.shape === "area" || b.shape === "circle") - Number(a.shape === "area" || a.shape === "circle"));
-    for (const mark of marks) this.mark(mark);
+    for (const mark of marks) if (!this.isRaisedArc(mark)) this.mark(mark);
 
     // A solid player in focus keeps their kit and stands in a ring of the focus colour.
     if (this.solid) for (const figure of figures) if (figure.focus) {
@@ -647,6 +657,7 @@ class Overlay {
 
   /** What stands or is written over the players: stick figures (or the solid players' labels), the ball, labels and callouts. */
   above(state: SceneState): void {
+    this.noteBoxes.length = 0;
     const ctx = this.ctx;
     const figures = this.sorted(state);
 
@@ -670,6 +681,9 @@ class Overlay {
       }
     }
 
+    // Curved arrows chosen as lofted passes are raised 3D arcs, drawn over the players in front of the grass.
+    for (const mark of state.marks) if (this.isRaisedArc(mark)) this.aerialArrow(mark, mark.curve!);
+
     for (const measure of state.measures) if (measure.label !== null && measure.labelAt !== null) this.measureLabel(measure.labelAt, measure.label, measure.colour);
     const labels: Box[] = [...chips, ...this.chrome(state)];
     for (const mark of state.marks) if (mark.label !== null && mark.labelAt !== null) {
@@ -679,57 +693,170 @@ class Overlay {
     // The person's notes shown on screen (ticket scl-7rb.13) keep clear of the shapes' labels and the callout chips.
     for (const mark of state.marks) if (mark.note !== null && mark.labelAt !== null) {
       const box = this.markNote(mark, labels);
-      if (box !== null) labels.push(box);
+      if (box !== null) {
+        labels.push(box);
+        if (mark.id !== null) this.noteBoxes.push({ id: mark.id, box });
+      }
     }
     for (const layout of callouts) this.callout(layout);
   }
 
-  /** The ground polygon of a shape filled, its outline or path stroked; an arrow gets a head the 2D overlay's size. */
-  private mark(mark: DrawnMark): void {
-    if (mark.shape === "label") return;
+  /** Clips a screen polygon to the picture (plus a small margin), so off-screen ribbon pieces cost nothing. */
+  private clipToPicture(points: Px[]): Px[] {
+    const clipEdge = (input: Px[], axis: 0 | 1, value: number, keep: (v: number) => boolean): Px[] => {
+      const out: Px[] = [];
+      for (let index = 0; index < input.length; index += 1) {
+        const a = input[index]!;
+        const b = input[(index + 1) % input.length]!;
+        const av = a[axis];
+        const bv = b[axis];
+        const ain = keep(av);
+        const bin = keep(bv);
+        if (ain) out.push(a);
+        if (ain !== bin) {
+          const t = (value - av) / (bv - av || 1);
+          out.push(axis === 0 ? [value, a[1] + (b[1] - a[1]) * t] : [a[0] + (b[0] - a[0]) * t, value]);
+        }
+      }
+      return out;
+    };
+    const margin = 2;
+    let out = clipEdge(points, 0, -margin, (v) => v >= -margin);
+    out = clipEdge(out, 0, this.width + margin, (v) => v <= this.width + margin);
+    out = clipEdge(out, 1, -margin, (v) => v >= -margin);
+    out = clipEdge(out, 1, this.height + margin, (v) => v <= this.height + margin);
+    return out;
+  }
+
+  /** Fills ground-plane polygons (pitch metres) projected through the camera, each clipped to the picture. */
+  private fillGround(polygons: readonly InkPolygon[], colour: string, lift = 0.03): void {
+    const ctx = this.ctx;
+    let any = false;
+    ctx.save();
+    ctx.fillStyle = colour;
+    ctx.beginPath();
+    for (const polygon of polygons) {
+      if (polygon.length < 3) continue;
+      const screen: Px[] = [];
+      let visible = true;
+      for (const point of polygon) {
+        const p = this.px(pitchToWorld(point, lift));
+        if (p === null) {
+          visible = false;
+          break;
+        }
+        screen.push(p);
+      }
+      if (!visible) continue;
+      const clipped = this.clipToPicture(screen);
+      if (clipped.length < 3) continue;
+      any = true;
+      clipped.forEach(([x, y], index) => (index === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
+      ctx.closePath();
+    }
+    if (any) ctx.fill();
+    ctx.restore();
+  }
+
+  /** Ground metres per output pixel across the path at a pitch point and tangent (for sizing ground-plane ink). */
+  private groundMetresPerPixel(point: Vec2, tangent: Vec2, lift = 0.03): number | null {
+    const nx = -tangent[1];
+    const ny = tangent[0];
+    const a = this.px(pitchToWorld(point, lift));
+    const b = this.px(pitchToWorld([point[0] + nx * 0.5, point[1] + ny * 0.5], lift));
+    if (a === null || b === null) return null;
+    const pixels = Math.hypot(b[0] - a[0], b[1] - a[1]) / 0.5;
+    return pixels > 1e-6 ? 1 / pixels : null;
+  }
+
+  /** The ground disc of a chain marker, sized from its centre. */
+  private markerMetresPerPixel(point: Vec2, lift = 0.03): number | null {
+    const a = this.px(pitchToWorld(point, lift));
+    if (a === null) return null;
+    for (const [dx, dy] of [[0.5, 0], [0, 0.5], [-0.5, 0], [0, -0.5]] as Vec2[]) {
+      const b = this.px(pitchToWorld([point[0] + dx, point[1] + dy], lift));
+      if (b === null) continue;
+      const pixels = Math.hypot(b[0] - a[0], b[1] - a[1]) / 0.5;
+      if (pixels > 1e-6) return 1 / pixels;
+    }
+    return null;
+  }
+
+  /** A curved arrow with its three control places, eligible for the raised-arc style. */
+  private isCurvedArrow(mark: DrawnMark): boolean {
+    return mark.shape === "arrow" && mark.curve !== undefined && mark.curve.length >= 3;
+  }
+
+  /** A curved arrow automatically chosen as a lofted pass (or explicitly styled arc). */
+  private isRaisedArc(mark: DrawnMark): boolean {
+    return this.isCurvedArrow(mark) && mark.curve3d === "arc";
+  }
+
+  /** The ground quadratic through an arrow's tail, bend and tip places (pitch metres). */
+  private arrowGroundPath(curve: readonly Vec3[], samples = 40): Vec2[] | null {
+    const controls = curve.slice(0, 3).map(worldToPitch);
+    const [a, b, c] = controls as [Vec2, Vec2, Vec2];
+    if (a === undefined || b === undefined || c === undefined) return null;
+    const control: Vec2 = [2 * b[0] - (a[0] + c[0]) / 2, 2 * b[1] - (a[1] + c[1]) / 2];
+    const path: Vec2[] = [];
+    for (let step = 0; step <= samples; step += 1) {
+      const t = step / samples;
+      const u = 1 - t;
+      path.push([u * u * a[0] + 2 * u * t * control[0] + t * t * c[0], u * u * a[1] + 2 * u * t * control[1] + t * t * c[1]]);
+    }
+    return path;
+  }
+
+  /** A ground quadratic lifted to a world height at each point and projected to screen runs (split where behind the camera). */
+  private liftedScreenPath(ground: readonly Vec2[], lift: (t: number) => number): Px[][] {
+    const runs: Px[][] = [];
+    let run: Px[] = [];
+    for (let index = 0; index < ground.length; index += 1) {
+      const t = ground.length <= 1 ? 0 : index / (ground.length - 1);
+      const screen = this.px(pitchToWorld(ground[index]!, lift(t)));
+      if (screen === null) {
+        if (run.length > 1) runs.push(run);
+        run = [];
+        continue;
+      }
+      run.push(screen);
+    }
+    if (run.length > 1) runs.push(run);
+    return runs;
+  }
+
+  /** The production screen-space arrow stroke, dashes and head along one or more projected runs. */
+  private strokeScreenArrow(mark: DrawnMark, path: Px[][]): void {
+    if (path.length === 0) return;
     const ctx = this.ctx;
     const k = this.k;
+    const width = Math.max(1.5, mark.width * 0.75);
+    let runs = path;
+    let head: Px[] | null = null;
+    const run = runs[runs.length - 1];
+    if (run !== undefined && run.length >= 2) {
+      const tip = run[run.length - 1]!;
+      const headLength = Math.max(width * 3.6, 14) * k;
+      let back = run.length - 2;
+      while (back > 0 && Math.hypot(tip[0] - run[back]![0], tip[1] - run[back]![1]) < headLength) back -= 1;
+      const from = run[Math.max(0, back)]!;
+      const norm = Math.hypot(tip[0] - from[0], tip[1] - from[1]) || 1;
+      const ux = (tip[0] - from[0]) / norm;
+      const uy = (tip[1] - from[1]) / norm;
+      const base: Px = [tip[0] - ux * headLength, tip[1] - uy * headLength];
+      const half = headLength * 0.55;
+      head = [tip, [base[0] - uy * half, base[1] + ux * half], [base[0] + uy * half, base[1] - ux * half]];
+      const cut = headLength * 0.75;
+      const body = run.filter((point) => Math.hypot(tip[0] - point[0], tip[1] - point[1]) > cut);
+      body.push([tip[0] - ux * cut, tip[1] - uy * cut]);
+      runs = [...runs.slice(0, -1), body];
+    }
+    const grass = this.daylight;
     ctx.save();
     ctx.globalAlpha *= mark.opacity;
-    const runs = this.polyline(mark.points);
-    if ((mark.shape === "area" || mark.shape === "circle") && mark.fill !== null && mark.fillOpacity > 0) {
-      ctx.fillStyle = withAlpha(mark.fill, mark.fillOpacity);
-      for (const run of runs) {
-        ctx.beginPath();
-        run.forEach(([x, y], index) => (index === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
-        ctx.closePath();
-        ctx.fill();
-      }
-    }
-    const width = Math.max(1.5, mark.width * 0.75);
-    let path = runs;
-    let head: Px[] | null = null;
-    if (mark.shape === "arrow") {
-      const run = runs[runs.length - 1];
-      if (run !== undefined && run.length >= 2) {
-        // The head keeps its screen size and points along the last stretch of the ground path.
-        const tip = run[run.length - 1]!;
-        const length = Math.max(width * 3.6, 14) * k;
-        let back = run.length - 2;
-        while (back > 0 && Math.hypot(tip[0] - run[back]![0], tip[1] - run[back]![1]) < length) back -= 1;
-        const from = run[Math.max(0, back)]!;
-        const norm = Math.hypot(tip[0] - from[0], tip[1] - from[1]) || 1;
-        const ux = (tip[0] - from[0]) / norm;
-        const uy = (tip[1] - from[1]) / norm;
-        const base: Px = [tip[0] - ux * length, tip[1] - uy * length];
-        const half = length * 0.55;
-        head = [tip, [base[0] - uy * half, base[1] + ux * half], [base[0] + uy * half, base[1] - ux * half]];
-        const cut = length * 0.75;
-        const body = run.filter((point) => Math.hypot(tip[0] - point[0], tip[1] - point[1]) > cut);
-        body.push([tip[0] - ux * cut, tip[1] - uy * cut]);
-        path = [...runs.slice(0, -1), body];
-      }
-    }
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
-    const grass = this.daylight;
     for (const pass of [
-      // On grass the outline is darker and thinner and casts a soft shadow on the ground.
       { colour: grass ? `rgba(${this.tone.ink}, 0.6)` : "rgba(0, 0, 0, 0.35)", w: width + (grass ? 2.4 : 3), dash: grass && mark.dashed, shadow: grass },
       { colour: mark.colour, w: width, dash: mark.dashed, shadow: false },
     ]) {
@@ -738,7 +865,7 @@ class Overlay {
       ctx.strokeStyle = pass.colour;
       ctx.lineWidth = pass.w * k;
       ctx.setLineDash(pass.dash ? [width * 2.4 * k, width * 1.8 * k] : []);
-      this.strokeClipped(path, Boolean(pass.dash));
+      this.strokeClipped(runs, Boolean(pass.dash));
       ctx.restore();
     }
     ctx.setLineDash([]);
@@ -755,15 +882,127 @@ class Overlay {
       ctx.stroke();
       ctx.restore();
     }
+    ctx.restore();
+  }
+
+  /**
+   * A curved arrow chosen as a lofted pass drawn as a true 3D raised arc: the ground quadratic lifted by a
+   * parabolic height (12 cm at the ends, peak 16% of its length clamped 0.8-5 m), projected over the players.
+   */
+  private aerialArrow(mark: DrawnMark, curve: readonly Vec3[]): void {
+    const ground = this.arrowGroundPath(curve);
+    if (ground === null) return;
+    let length = 0;
+    for (let index = 1; index < ground.length; index += 1) {
+      const p0 = ground[index - 1]!;
+      const p1 = ground[index]!;
+      length += Math.hypot(p1[0] - p0[0], p1[1] - p0[1]);
+    }
+    const peak = Math.max(0.8, Math.min(5, length * 0.16));
+    const arc = this.liftedScreenPath(ground, (t) => 0.12 + peak * Math.sin(Math.PI * t));
+    if (arc.length > 0) this.strokeScreenArrow(mark, arc);
+  }
+
+  /** The ground polygon of a shape filled, then its outline/arrow laid flat as ground ribbons. */
+  private mark(mark: DrawnMark): void {
+    if (mark.shape === "label") return;
+    const ctx = this.ctx;
+    const k = this.k;
+    ctx.save();
+    ctx.globalAlpha *= mark.opacity;
+    const runs = this.polyline(mark.points);
+    if ((mark.shape === "area" || mark.shape === "circle") && mark.fill !== null && mark.fillOpacity > 0) {
+      ctx.fillStyle = withAlpha(mark.fill, mark.fillOpacity);
+      for (const run of runs) {
+        ctx.beginPath();
+        run.forEach(([x, y], index) => (index === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+    // Everything stroked on the grass is built in pitch metres and projected, so width, dashes and
+    // arrowheads foreshorten with the pitch instead of keeping a fixed screen size. Freehand pen strokes
+    // keep the production screen-space stroke, where a ribbon distorted their clean look.
+    const raw = mark.points.map(worldToPitch);
+    if (mark.screenStroke) {
+      const width = Math.max(1.5, mark.width * 0.75);
+      const dash = mark.dashed ? [width * 2.4, width * 1.8] : [];
+      if (this.daylight) {
+        ctx.save();
+        this.shadow();
+        this.strokeRuns(mark.points, `rgba(${this.tone.ink}, 0.6)`, width + 2.4, dash);
+        ctx.restore();
+      } else {
+        this.strokeRuns(mark.points, "rgba(0, 0, 0, 0.35)", width + 3, []);
+      }
+      this.strokeRuns(mark.points, mark.colour, width, dash);
+    } else if (raw.length >= 2) {
+      let pitchPath = raw;
+      let closed = false;
+      if (mark.shape === "area" || mark.shape === "circle") {
+        const first = raw[0]!;
+        const last = raw[raw.length - 1]!;
+        if (Math.hypot(first[0] - last[0], first[1] - last[1]) <= 1e-4) {
+          pitchPath = raw.slice(0, -1);
+          closed = true;
+        }
+      }
+      const frame = inkFrame(pitchPath);
+      const width = Math.max(1.5, mark.width * 0.75);
+      const widthPx = width * k;
+      const extraPx = (this.daylight ? 2.4 : 3) * k;
+      const headPx = Math.max(width * 3.6, 14) * k;
+      const mppAcross = frame === null ? null : this.groundMetresPerPixel(frame.at, frame.tangent);
+      const mppAlong = frame === null ? null : this.groundMetresPerPixel(frame.at, [-frame.tangent[1], frame.tangent[0]]);
+      if (mppAcross !== null && mppAlong !== null && pitchPath.length >= 2) {
+        const widthM = widthPx * mppAcross;
+        const minPx = Math.max(widthPx * 0.75, 1.25 * k);
+        const maxPx = Math.max(minPx, widthPx * 1.35);
+        const mppAt = (point: Vec2, tangent: Vec2): number => this.groundMetresPerPixel(point, tangent) ?? mppAcross;
+        // True ground perspective, clamped so a line stays legible far away and never turns fat up close.
+        const widthAt: InkWidth = (point, tangent) => {
+          const mpp = mppAt(point, tangent);
+          return Math.min(maxPx * mpp, Math.max(minPx * mpp, widthM));
+        };
+        const haloAt: InkWidth = (point, tangent) => widthAt(point, tangent) + extraPx * mppAt(point, tangent);
+        const headM = headPx * mppAlong;
+        const headHalfM = headPx * 0.55 * mppAcross;
+        const dash = mark.dashed ? { dash: widthPx * 2.4 * mppAlong, gap: widthPx * 1.8 * mppAlong } : {};
+        const haloColour = this.daylight ? `rgba(${this.tone.ink}, 0.6)` : "rgba(0, 0, 0, 0.35)";
+        if (mark.shape === "arrow") {
+          const arrow = inkArrow(pitchPath, widthAt, { haloWidth: haloAt, headLength: headM, headWidth: headHalfM, ...dash });
+          if (arrow !== null) {
+            const halo = [...arrow.shaftHalo, arrow.headHalo];
+            const colour = [...arrow.shaft, arrow.head];
+            ctx.save();
+            this.shadow();
+            this.fillGround(halo, haloColour);
+            ctx.restore();
+            this.fillGround(colour, mark.colour);
+          }
+        } else {
+          const halo = inkStroke(pitchPath, haloAt, { closed, ...dash });
+          const colour = inkStroke(pitchPath, widthAt, { closed, ...dash });
+          ctx.save();
+          this.shadow();
+          this.fillGround(halo, haloColour);
+          ctx.restore();
+          this.fillGround(colour, mark.colour);
+        }
+      }
+    }
+    // Chain markers lie on the grass as well (ground discs, not screen circles).
+    const markerWidth = Math.max(1.5, mark.width * 0.75) * k;
+    const markerRadiusPx = Math.max(markerWidth * 1.2, 5 * k);
     for (const marker of mark.markers) {
-      const p = this.px(marker);
-      if (p === null) continue;
-      ctx.fillStyle = mark.colour;
-      ctx.strokeStyle = "rgba(0, 0, 0, 0.45)";
-      ctx.beginPath();
-      ctx.arc(p[0], p[1], Math.max(width * 1.2, 5) * k, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
+      const point = worldToPitch(marker);
+      const mpp = this.markerMetresPerPixel(point);
+      if (mpp === null) continue;
+      const radius = markerRadiusPx * mpp;
+      const halo = inkDisc(point, radius + 1.5 * k * mpp, 12);
+      const disc = inkDisc(point, radius, 12);
+      this.fillGround([halo], "rgba(0, 0, 0, 0.45)");
+      this.fillGround([disc], mark.colour);
     }
     ctx.restore();
   }
@@ -853,7 +1092,14 @@ class Overlay {
         if (p !== null) ends.push(p);
       }
     }
-    const box = placeNote(anchor, { w, h }, { width: this.width, height: this.height }, { gap: 26 * k, margin: 8 * k, ends, avoid });
+    const center = mark.noteAt == null ? undefined : ([mark.noteAt[0] * this.width, mark.noteAt[1] * this.height] as Px);
+    const box = placeNote(anchor, { w, h }, { width: this.width, height: this.height }, {
+      gap: 26 * k,
+      margin: 8 * k,
+      ends,
+      avoid,
+      ...(center === undefined ? {} : { center }),
+    });
     if (box === null) {
       ctx.restore();
       return null;

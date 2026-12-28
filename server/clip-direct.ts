@@ -335,6 +335,8 @@ type DrawingsBrief = {
   about: string;
   drawings: (Omit<GroundDrawing, "keys"> & {
     keys: { t: number; points: Vec2[] }[];
+    /** arrow with a bend: drawn as a raised lifted arc when listed in `loftedDrawings`, else a ground ribbon. */
+    curved: boolean;
     /** When it shows in the 3D play, in words (shared/clip-drawings3d.ts `describeShows`). */
     shows: string;
     /** The tracked people nearest its first point when it appears and its last point when it goes (arrow: tail and tip). */
@@ -388,7 +390,7 @@ export const describeDrawings = (edit: ClipEdit, scene: Scene3d, range: DirectRa
   };
   return {
     about:
-      "The person's drawings inside this 3D moment, carried onto the pitch exactly as the 3D draws them (pitch metres on 105 x 68, x from the left goal line, y from the far touchline; times in source seconds). shape: arrow (points tail, [bend,] tip; when `sampled` is true, all points are the sampled curve on the pitch), line, area (outline), circle (centre + radius m), label (where it points). Drawings with no pitch place are listed under skipped with the reason. note: the person's own note on that shape, an instruction to you about it (who, what, what to prove); noteOnScreen: true when it also shows on screen beside the shape.",
+      "The person's drawings inside this 3D moment, carried onto the pitch exactly as the 3D draws them (pitch metres on 105 x 68, x from the left goal line, y from the far touchline; times in source seconds). shape: arrow (points tail, [bend,] tip; when `sampled` is true, all points are the sampled curve on the pitch), line, area (outline), circle (centre + radius m), label (where it points). curved: true on an arrow with a bend; on the 3D pitch a curved arrow is a raised lofted 3D arc when the entry lists its id in `loftedDrawings` (or its own note or an air correction says so), otherwise a ground ribbon. Drawings with no pitch place are listed under skipped with the reason. note: the person's own note on that shape, an instruction to you about it (who, what, what to prove); noteOnScreen: true when it also shows on screen beside the shape.",
     drawings: drawings.map((drawing) => {
       const single = drawing.to - drawing.from <= 0.0015;
       const appear = clamp(drawing.from, range.from, range.to);
@@ -407,6 +409,7 @@ export const describeDrawings = (edit: ClipEdit, scene: Scene3d, range: DirectRa
         ...drawing,
         radius: drawing.radius === null ? null : round(drawing.radius, 1),
         keys: drawing.keys.map((key) => ({ t: key.t, points: key.points.map(pointRound) })),
+        curved: drawing.kind === "arrow" && (drawing.sampled || drawing.keys.some((key) => key.controls !== undefined)),
         shows: describeShows(drawing, times),
         start: startPoint === undefined || startPoint === null ? null : { at: pointRound(startPoint), t: round(appear), nearest: nearestTo(tracking, startPoint, appear) },
         end:
@@ -433,7 +436,7 @@ const drawingLines = (brief: DrawingsBrief): string[] => {
     "## The person's drawings inside this moment",
     "",
     "They show what the person meant to point at; the 3D always draws each one on the grass at these places (see `drawings.json` for every point).",
-    "Use them with the notes: tie an arrow to the run or pass it marks with the camera, events and pacing, and add a mark only where it helps (a mark's `drawing` only tags it; it never replaces or hides the person's drawing). Leave a drawing out with `hideDrawings` only when the footage truly disagrees, and say why in your summary. The person's overlays for the ball trail, run lines and your marks/rings/measurements are off by default. Write no words of your own into the 3D (see \"No words in the 3D\" below).",
+    "Use them with the notes: tie an arrow to the run or pass it marks with the camera, events and pacing, and add a mark only where it helps (a mark's `drawing` only tags it; it never replaces or hides the person's drawing). A curved arrow (`curved: true` in `drawings.json`): put its id in the entry's `loftedDrawings` when the footage shows the ball in the air along it (a chipped, lofted or aerial pass, a cross, a long ball), so the 3D draws it as a raised 3D arc; leave it out for a ground pass, carry, run or lane (a ground ribbon). Straight arrows always stay on the ground. Leave a drawing out with `hideDrawings` only when the footage truly disagrees, and say why in your summary. The person's overlays for the ball trail, run lines and your marks/rings/measurements are off by default. Write no words of your own into the 3D (see \"No words in the 3D\" below).",
     ...(brief.drawings.some((drawing) => drawing.note !== null) || brief.skipped.some((drawing) => drawing.note !== null)
       ? [
           "A drawing's **note** is the person's instruction about that shape (who, what, what to prove): do what it asks in the entry, and answer each one in your summary (done, or why not).",
@@ -453,8 +456,9 @@ const drawingLines = (brief: DrawingsBrief): string[] => {
           : drawing.shape === "label"
             ? `a label at (${key.points[0]!.join(", ")}) m, nearest ${nearWords(drawing.start?.nearest ?? [])}`
             : `from (${drawing.start?.at.join(", ")}) m at ${drawing.start?.t} s, nearest ${nearWords(drawing.start?.nearest ?? [])}, to (${drawing.end?.at.join(", ")}) m, nearest ${nearWords(drawing.end?.nearestWhenItAppears ?? [])} at ${drawing.start?.t} s and ${nearWords(drawing.end?.nearest ?? [])} at ${drawing.end?.t} s`;
+    const curved = drawing.kind === "arrow" ? (drawing.curved ? " (curved)" : " (straight)") : "";
     lines.push(
-      `- \`${drawing.id}\`: ${drawing.kind}${drawing.kind !== drawing.shape ? ` (drawn as ${drawing.shape === "area" ? "an area" : `a ${drawing.shape}`})` : ""}${words}, ${drawing.colour}${drawing.dashed ? " dashed" : ""}, ${drawing.plane === "pitch" ? "drawn on the pitch" : "drawn on the screen"}, shows ${drawing.shows}${drawing.keys.length > 1 ? `, moving over ${drawing.keys.length} keyframes` : ""}: ${where}.${noteWords(drawing.note, drawing.noteOnScreen)}`,
+      `- \`${drawing.id}\`: ${drawing.kind}${curved}${drawing.kind !== drawing.shape ? ` (drawn as ${drawing.shape === "area" ? "an area" : `a ${drawing.shape}`})` : ""}${words}, ${drawing.colour}${drawing.dashed ? " dashed" : ""}, ${drawing.plane === "pitch" ? "drawn on the pitch" : "drawn on the screen"}, shows ${drawing.shows}${drawing.keys.length > 1 ? `, moving over ${drawing.keys.length} keyframes` : ""}: ${where}.${noteWords(drawing.note, drawing.noteOnScreen)}`,
     );
   }
   if (brief.skipped.length > 0) {

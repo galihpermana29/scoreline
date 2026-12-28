@@ -99,7 +99,7 @@ No other top-level field is allowed.
 
 Before the first keyframe the camera holds the first keyframe; after the last it holds the last.
 To zoom in smoothly, add a whole-frame keyframe where the move starts and a zoomed one where it ends.
-Drawings follow the picture through a zoom (they stay on the same players) but keep their line widths and text sizes on screen.
+Drawings follow the picture through a zoom (they stay on the same players). Screen-plane drawings keep their line widths and text sizes on screen; pitch-plane strokes, dashes and arrowheads are built on the ground in metres ("The pitch" below), so they foreshorten with perspective.
 
 ### Time effects
 
@@ -175,6 +175,7 @@ The ball pass finds any ball, so a spare ball resting by the touchline can hold 
 
 
 A drawing with `"plane": "pitch"` lies on the grass: a spotlight ring is a circle on the ground seen in perspective, a rectangle follows the pitch's own lines, a curved arrow bends along the ground.
+When the document has a pitch calibration, new `arrow`, `line`, `pen`, `chain`, `ellipse`, `rect`, `zone` and `spotlight` drawings are created with `"plane": "pitch"` by default (`tag`, `text` and `magnifier` always face the viewer). A drawing can still be switched between `On pitch` and screen in the Inspector, and the pitch calibration panel can put all existing screen-plane shapes onto the pitch at once.
 For that the document needs a calibration: four points whose position is known both in the picture and on the pitch.
 The editor does not ask for those four points: the person lines the drawn pitch up on the footage (drag to move it, scroll or pinch to zoom, camera controls and optional pins for the last pixels), and the editor stores four points that camera sees, plus the camera itself (see "The camera" below).
 One calibration is one mapping, true for the frame it was set on; with a single calibration it is used for the whole clip, so calibrate on a moment where the markings are clearly visible and use pitch drawings around that moment.
@@ -245,11 +246,14 @@ What changes on the ground:
 
 | `kind` | On the pitch |
 |---|---|
-| `arrow` | The body (straight or bent) follows the ground; the head keeps its on-screen size and points along the end of the path, so a far arrow stays readable. |
-| `line`, `pen`, `zone` | Already straight on the ground; drawn as given. |
-| `chain` | The links are drawn as given; the markers are circles lying on the ground. |
-| `ellipse`, `rect` | The two points are opposite corners of a rectangle whose sides run along the pitch's length and width; the ellipse is the one inside that rectangle. |
-| `spotlight` | The ring is a circle on the ground around the feet. `radius` is still a fraction of the frame width, measured at the feet: it is converted to metres there, so the ring keeps that width across and is flattened by the perspective. The beam and the dim stay upright on screen. |
+| `arrow` | Straight arrows use the ground ribbon with a triangle head laid on the ground, so the head flattens with perspective. Curved arrows (the `Curve` tool's bend handle) keep the production picture-space stroke, dashes and head in 2D; on the 3D pitch the style is chosen automatically: a curved arrow is a raised 3D lofted arc when its own note/label or a nearby scene event says it is a lofted/aerial pass (chipped, lofted, aerial, over the top, long ball, high ball, cross, flight, fly, hoof) or a `ballAir` / air-ball correction overlaps its time; otherwise it is the grounded ground ribbon. |
+| `line`, `zone` | The path is carried through the pitch mapping as ground ribbons: round caps, perspective width and dashes measured along the ground. |
+| `pen` | Freehand curves keep the production screen-space stroke: the points lie through the pitch mapping, but the clean uniform stroke is not replaced by a ground ribbon. |
+| `chain` | The links are ground ribbons; the markers are circles lying on the ground. |
+| `ellipse`, `rect` | The two points are opposite corners of a rectangle whose sides run along the pitch's length and width; the ellipse is the one inside that rectangle, with a ground-ribbon outline. |
+| `spotlight` | The ring is a circle on the ground around the feet with a ground-ribbon outline. `radius` is still a fraction of the frame width, measured at the feet: it is converted to metres there, so the ring keeps that width across and is flattened by the perspective. The beam and the dim stay upright on screen. |
+
+All on-pitch strokes are built in pitch metres by `shared/clip-ink.ts` (ribbons, dashes in metres, ground arrowheads) for both the 2D overlay and the 3D grass view, so the two surfaces draw the same ink. Stroke width follows ground perspective, clamped between 0.75x and 1.35x the style width (with a minimum pixel floor) so far or steep edges stay clearly visible instead of fading out.
 
 Deleting the last calibration in the editor turns every pitch drawing back into a screen drawing; a document with pitch drawings and no `pitch` is rejected.
 
@@ -285,11 +289,12 @@ Every drawing has these fields:
 | `kind` | string | One of the kinds below. |
 | `from`, `to` | source seconds | When the drawing is on screen (`to` not before `from`). |
 | `style` | object | See "Style". All seven fields are required. |
-| `plane` | `"screen"` or `"pitch"` | `"screen"`: drawn flat on the picture. `"pitch"`: lies flat on the grass in perspective (needs the document's `pitch`; see "The pitch"). `tag`, `text` and `magnifier` always face the viewer and must stay `"screen"`. |
+| `plane` | `"screen"` or `"pitch"` | `"screen"`: drawn flat on the picture. `"pitch"`: lies flat on the grass in perspective (needs the document's `pitch`; see "The pitch"); the editor defaults pitch-capable kinds to `"pitch"` when the document is calibrated. `tag`, `text` and `magnifier` always face the viewer and must stay `"screen"`. |
 | `keyframes` | list | Where the drawing's points are over time. At least one; see "Keyframes". |
 | `text` | string, optional | The words of a `tag` or `text` (required there), an optional short label on every other kind. Up to 500 characters. |
 | `note` | string, optional | What the person means by this shape, up to 1000 characters: the director agent reads it as an instruction about this shape ("this is the winger's run, show his speed"). Every kind except `magnifier`. See "Notes on a shape". |
 | `noteOnScreen` | boolean, optional | `true` shows `note` on screen as a label beside the shape. Left out or `false`: the note is for the agent only. Not on `magnifier`. |
+| `noteAt` | `[x, y]`, optional | Where the shown note chip's centre sits, as a fraction of the visible output frame (0..1, relative to the crop when a format is active). Left out: placed automatically beside the shape; set by dragging the chip on the stage in Select mode, removed by the Inspector's Reset note position button. Ignored when the note is not shown. Not on `magnifier`. |
 
 Some kinds take extra fields, listed with the kind.
 
@@ -303,8 +308,9 @@ With `noteOnScreen: true` the note also shows on screen: a dark chip with the sh
 Its words wrap at 260 pixels a line and four lines at most (an ellipsis ends the last line when they go on); the line breaks typed in the note are kept.
 On the footage it shows on every frame the shape shows, with the shape's own fade and opacity, beside the shape's end (an arrow's tip, a line's or chain's last point), under an area (rectangle, ellipse, zone, spotlight ring), under a tag's pointer, or under a text box.
 It tries below right, below left, above right, above left, then each side (then the same six a longer leader away), and takes the first place inside the frame that keeps clear of the shape's end points, every label and the notes already placed; with no place clear the one covering the least label is pulled inside the frame, still off the end points where any place allows.
+`noteAt` overrides that automatic placement: the chip's centre sits at that fraction of the visible output frame (0..1, relative to the crop when a format is active), clamped inside the frame, with the leader still joining it to the shape's anchor. Drag a shown chip on the stage (Select tool) to set it; the Inspector's Reset note position button removes `noteAt` and returns to automatic placement. A custom position applies on the footage and in the 3D alike.
 When the point it attaches to is off the picture (the camera zoomed or turned away), the note is not drawn.
-Inside a 3D moment the same chip stands beside the shape on the grass, at the shape's label point (an arrow's tip, a line's end, an area's or a circle's middle, a tag's point), wherever the shape is carried into the 3D (see `docs/clip-scene3d-format.md`); a scene mark that replaces the drawing keeps its note.
+Inside a 3D moment the same chip stands beside the shape on the grass, at the shape's label point (an arrow's tip, a line's end, an area's or a circle's middle, a tag's point), wherever the shape is carried into the 3D (see `docs/clip-scene3d-format.md`); a scene mark that replaces the drawing keeps its note and position.
 An empty note or a note with `noteOnScreen` left out draws nothing extra.
 
 ### Keyframes
