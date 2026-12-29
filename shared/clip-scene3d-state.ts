@@ -67,6 +67,7 @@ import {
   type Beats,
   type CameraKey,
   type CameraShot,
+  type Identity,
   type Mark,
   type MomentScene,
   type Ref,
@@ -138,17 +139,48 @@ export type MomentInput = {
 type Person = {
   id: number;
   tracks: Track[];
-  role: TrackRole;
-  colour: string;
-  label: string | null;
-  number: string | null;
-  focus: boolean;
+  /** Timed and untimed identities for this track, sorted by start time. */
+  identities: Identity[];
+  /** Team/role from the tracking's own team vote, used whenever no identity covers a time. */
+  defaultRole: TrackRole;
   bySample: Map<number, TrackSample>;
-  kit: Kit;
   /** The person's smoothed path, facing and gait phase per analysis frame. */
   motion: Motion;
   /** Their kicks (passes, shots): when the ball leaves the foot, which leg, the turn and slide onto the ball. */
   kicks: KickPlan[];
+};
+
+/** The identity active for a track at source time t: a timed window wins over the untimed fallback. */
+export const identityAtTime = (identities: readonly Identity[] | undefined, t: number): Identity | undefined => {
+  if (identities === undefined || identities.length === 0) return undefined;
+  let fallback: Identity | undefined;
+  let timed: Identity | undefined;
+  for (const identity of identities) {
+    if (identity.from === undefined && identity.to === undefined) {
+      fallback = identity;
+      continue;
+    }
+    const from = identity.from ?? -Infinity;
+    const to = identity.to ?? Infinity;
+    if (t >= from - 1e-6 && t <= to + 1e-6) timed = identity;
+  }
+  return timed ?? fallback;
+};
+
+/** What a person wears and how the overlay draws them at source time t. */
+const personLookAt = (prepared: Prepared, person: Person, t: number): { role: TrackRole; colour: string; label: string | null; number: string | null; focus: boolean; kit: Kit } => {
+  const { entry, tracking } = prepared.input;
+  const identity = identityAtTime(person.identities, t);
+  const role = identity?.team ?? person.defaultRole;
+  const focus = identity?.focus === true;
+  return {
+    role,
+    colour: focus ? STYLE.focus : colourOf(role, entry),
+    label: identity?.label ?? null,
+    number: identity?.number ?? null,
+    focus,
+    kit: kitOf(role, person.tracks, person.id, entry, tracking),
+  };
 };
 
 export type Prepared = {
@@ -384,7 +416,15 @@ export const prepareMoment = (input: MomentInput): Prepared => {
   const first = Math.floor((range.from - 1) * fps);
   const last = Math.ceil((range.to + 1) * fps);
   const hidden = new Set(entry?.corrections?.hide ?? []);
-  const identities = new Map((entry?.identities ?? []).map((identity) => [identity.track, identity]));
+  const identities = new Map<number, Identity[]>();
+  for (const identity of entry?.identities ?? []) {
+    const list = identities.get(identity.track) ?? [];
+    list.push(identity);
+    identities.set(identity.track, list);
+  }
+  for (const list of identities.values()) {
+    list.sort((a, b) => (a.from ?? -Infinity) - (b.from ?? -Infinity) || (a.to ?? Infinity) - (b.to ?? Infinity));
+  }
   // Merged tracks: every id points at the id it keeps (chains resolved).
   const keep = new Map<number, number>();
   for (const [a, b] of entry?.corrections?.merge ?? []) keep.set(b, a);
@@ -404,24 +444,17 @@ export const prepareMoment = (input: MomentInput): Prepared => {
   const people: Person[] = [...groups.entries()]
     .sort((a, b) => a[0] - b[0])
     .map(([id, tracks]) => {
-      const identity = identities.get(id);
-      const role = identity?.team ?? tracks.find((track) => track.id === id)?.role ?? tracks[0]!.role;
       const bySample = new Map<number, TrackSample>();
       // The kept track wins a frame both tracks cover.
       for (const track of [...tracks].sort((a, b) => (a.id === id ? -1 : b.id === id ? 1 : a.id - b.id))) {
         for (const sample of track.samples) if (!bySample.has(sample.f)) bySample.set(sample.f, sample);
       }
-      const focus = identity?.focus === true;
       return {
         id,
         tracks,
-        role,
-        colour: focus ? STYLE.focus : colourOf(role, entry),
-        label: identity?.label ?? null,
-        number: identity?.number ?? null,
-        focus,
+        identities: identities.get(id) ?? [],
+        defaultRole: tracks.find((track) => track.id === id)?.role ?? tracks[0]!.role,
         bySample,
-        kit: kitOf(role, tracks, id, entry, tracking),
         motion: { first, fps, at: [], speed: [], vx: [], vy: [], facing: [], phase: [], jockey: [], accel: [], turn: [] },
         kicks: [] as KickPlan[],
       };
@@ -489,7 +522,7 @@ export const prepareMoment = (input: MomentInput): Prepared => {
   }
   planCamera(prepared);
   if (prepared.header.length === 0) {
-    const tracked = people.filter((person) => person.role !== "unknown").length || people.length;
+    const tracked = people.filter((person) => personLookAt(prepared, person, range.from).role !== "unknown").length || people.length;
     prepared.header = [`${tracked} TRACKED`, `${Math.round(input.fps)} FPS`, "1 CLIP"];
   }
   return prepared;
@@ -498,7 +531,7 @@ export const prepareMoment = (input: MomentInput): Prepared => {
 /** The middle of the players (referees left out) at source time t; the pitch's middle when nobody is seen. */
 const playersCentre = (prepared: Prepared, t: number): Vec2 => {
   const points = prepared.people
-    .filter((person) => person.role !== "referee")
+    .filter((person) => personLookAt(prepared, person, t).role !== "referee")
     .map((person) => positionAt(prepared, person, t))
     .filter((point): point is Vec2 => point !== null);
   if (points.length === 0) return [52.5, 34];
@@ -1058,19 +1091,20 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
     const turn = moving?.turn ?? 0;
     const lean = Math.min(0.20, Math.max(-0.11, 0.017 * Math.min(speed, 7.5) + accel * 0.014));
     const bank = Math.min(0.22, Math.max(-0.22, -turn * (0.020 + 0.013 * Math.min(speed, 8))));
+    const look = personLookAt(prepared, person, t);
     figures.push({
       id: person.id,
-      colour: person.colour,
+      colour: look.colour,
       joints,
       foot,
       head,
       // No head labels (ticket scl-7rb.18): the number is on the solid player's back, the names stay data.
       label: null,
-      focus: person.focus,
+      focus: look.focus,
       body: {
         at: pitchToWorld(body.at),
-        kit: person.kit,
-        number: person.number,
+        kit: look.kit,
+        number: look.number,
         facing: body.facing,
         gait: gaitWeights(speed, kick !== null ? 0 : (moving?.jockey ?? 0)),
         loops: {

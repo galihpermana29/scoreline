@@ -238,6 +238,15 @@ export const trackingIsFresh = (tracking: ClipTracking | null, edit: ClipEdit, r
   return wanted.length === used.length && wanted.every((at, index) => Math.abs(at - used[index]!) < 1e-3);
 };
 
+/** Whether the tracking actually has a measured pitch camera in this moment (not merely tracks in the picture). */
+export const trackingCalibratesMoment = (tracking: ClipTracking, range: DirectRange): boolean => {
+  const fps = tracking.analysis.fps;
+  return tracking.frames.some((frame) => {
+    const t = frame.i / fps;
+    return t >= range.from - 0.05 && t <= range.to + 0.05 && frame.toImage !== null && frame.toPitch !== null;
+  });
+};
+
 // ---------- the workspace ----------
 
 type Summary = {
@@ -820,6 +829,9 @@ export const createDirectorJobs = (config: DirectorConfig, library: DirectLibrar
       const found = await library.readEdit(id);
       const clip = await library.describe(id);
       if (found === null || clip === null) throw new Error("No such clip.");
+      if (calibrationsOf(found.edit).length === 0) {
+        throw new Error("This 3D moment has no pitch calibration. Open Clip edit, line the pitch up on the footage inside the moment (Pitch calibration), then ask the agent again: without one the tracker cannot place players on the pitch and the 3D shows no players.");
+      }
       // 1. Fresh tracking for the moment, measured first when missing.
       if (!trackingIsFresh(await readTracking(id), found.edit, range)) {
         set({ phase: "tracking", stage: "Tracking the moment first", progress: 0 });
@@ -828,6 +840,9 @@ export const createDirectorJobs = (config: DirectorConfig, library: DirectLibrar
       }
       const tracking = await readTracking(id);
       if (tracking === null) throw new Error("The moment has no tracking.");
+      if (!trackingCalibratesMoment(tracking, range)) {
+        throw new Error("The tracking of this moment has no pitch positions. Set a pitch calibration on the footage inside the moment (Clip edit · Pitch calibration), then track this moment again.");
+      }
       set({ phase: "directing", stage: "Preparing the brief", progress: null });
       // 2. The workspace.
       const stamp = startedAt.toISOString().replace(/[:.]/g, "-");

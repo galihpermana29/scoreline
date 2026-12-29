@@ -7,9 +7,11 @@ import {
   shotsAfterRangeChange,
   styleOnlyEntry,
   withMomentBall,
+  withMomentIdentities,
   withMomentShots,
   withMomentStyle,
   type CameraShot,
+  type Identity,
   type MomentBall,
   type MomentScene,
   type MomentStyle,
@@ -139,6 +141,11 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
   );
   const styleMoment = useCallback(
     (moment: { from: number; to: number }, style: MomentStyle): Promise<string | null> => updateScene((scene) => withMomentStyle(scene, moment, style)),
+    [updateScene],
+  );
+  const writeIdentities = useCallback(
+    (moment: { from: number; to: number }, update: (identities: Identity[]) => Identity[]): Promise<string | null> =>
+      updateScene((scene) => withMomentIdentities(scene, moment, update(sceneFor(scene, moment)?.identities ?? []))),
     [updateScene],
   );
   // Bumped whenever a moment's tracking slice arrives (the 3D / Footage default reads it).
@@ -1175,6 +1182,7 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
           onTracked={onTracked}
           onDirected={onDirected}
           styleMoment={styleMoment}
+          writeIdentities={writeIdentities}
           aspect={clipSize.width / clipSize.height}
           calibrationUi={calibrationUi}
           setCalibrationUi={setCalibrationUi}

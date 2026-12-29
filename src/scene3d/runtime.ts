@@ -1,12 +1,13 @@
 import type { ClipEdit } from "../../shared/clip-edit";
 import { beatAt, localAtScene, orbitSeconds, sceneFor, type CameraShot, type MomentBall, type Scene3d } from "../../shared/clip-scene3d";
-import { prepareMoment, sceneStateAt, shotArrival, shotCamera, type Prepared, type SceneState } from "../../shared/clip-scene3d-state";
+import { identityAtTime, prepareMoment, sceneStateAt, shotArrival, shotCamera, type Prepared, type SceneState } from "../../shared/clip-scene3d-state";
 import { pictureRay, pitchToWorld, projectPoint, windowPose, worldToPitch, type CameraPose, type PictureWindow } from "../../shared/clip-camera3d";
 import { project, type Mat3, type Vec2 } from "../../shared/clip-pitch";
 import { groundMappingAt } from "../../shared/clip-ground";
 import { BALL_LEAD, clampToSurround, framePose, type Arc, type FlightRefusal, type KeyState } from "../../shared/clip-ball";
 import type { GrassLook } from "../../shared/clip-grass";
-import type { ClipTracking } from "../../shared/clip-tracking";
+import type { ClipTracking, TrackRole } from "../../shared/clip-tracking";
+import type { Identity } from "../../shared/clip-scene3d";
 import type { Moment } from "../../shared/clip-timeline";
 
 /**
@@ -343,7 +344,7 @@ export class Moments3d {
         state.kind !== "air" || state.touch !== true
           ? {}
           : state.toucher !== undefined
-            ? { toucher: { label: this.personLabel(prepared, state.toucher.track), how: state.toucher.how, off: state.toucher.off } }
+            ? { toucher: { label: this.personLabel(prepared, state.toucher.track, key.t), how: state.toucher.how, off: state.toucher.off } }
             : { alone: true as const };
       return [{ index, t: key.t, image: key.image ?? seen(key.at, height), height, state: state.kind, ...extra, ...touch }];
 
@@ -380,14 +381,17 @@ export class Moments3d {
     const f = Math.round(t * prepared.analysisFps);
     return prepared.people.flatMap((person) => {
       const sample = person.bySample.get(f) ?? person.bySample.get(f - 1) ?? person.bySample.get(f + 1);
-      return sample === undefined ? [] : [{ track: person.id, box: sample.box, label: person.label ?? (person.number !== null ? `No. ${person.number}` : `#${person.id}`) }];
+      if (sample === undefined) return [];
+      const identity = identityAtTime(person.identities, t);
+      return [{ track: person.id, box: sample.box, label: identity?.label ?? (identity?.number != null ? `No. ${identity.number}` : `#${person.id}`) }];
     });
   }
 
-  /** A tracked person as the Ball mode names them: their scene label, else their shirt number, else the track id. */
-  private personLabel(prepared: Prepared, track: number): string {
+  /** A tracked person as the Ball mode names them at source time t: their active scene label, else number, else track id. */
+  private personLabel(prepared: Prepared, track: number, t: number): string {
     const person = prepared.personOf.get(track);
-    return person?.label ?? (person?.number != null ? `No. ${person.number}` : `#${track}`);
+    const identity = person === undefined ? undefined : identityAtTime(person.identities, t);
+    return identity?.label ?? (identity?.number != null ? `No. ${identity.number}` : `#${track}`);
   }
 
   /** Whether the moment's tracking is loaded and measured anything inside it (the editor's 3D / Footage default). */
@@ -398,12 +402,27 @@ export class Moments3d {
     return tracking.tracks.length > 0 && tracking.frames.some((frame) => frame.i / fps >= from - 1e-6 && frame.i / fps <= to + 1e-6);
   }
 
+  /** The tracked people of a moment with their identities and default roles, for the editor's Identity panel. */
+  identityTracks(from: number, to: number): { track: number; label: string; defaultRole: TrackRole; identities: Identity[] }[] {
+    const prepared = this.preparedFor(from, to);
+    if (prepared === null) return [];
+    return prepared.people
+      .map((person) => {
+        const labels = [...new Set(person.identities.map((identity) => identity.label).filter((label): label is string => label !== null && label !== undefined))];
+        return { track: person.id, label: labels.length === 0 ? `#${person.id}` : labels.join(" / "), defaultRole: person.defaultRole, identities: person.identities };
+      })
+      .sort((a, b) => a.track - b.track);
+  }
+
   /** Who and what a shot can frame inside a moment: its tracked people (their scene label, else the track id) and its drawings on the pitch. */
   shotTargets(from: number, to: number): { people: { track: number; label: string }[]; drawings: { id: string; kind: string; text: string | null }[] } {
     const prepared = this.preparedFor(from, to);
     if (prepared === null) return { people: [], drawings: [] };
     const people = prepared.people
-      .map((person) => ({ track: person.id, label: person.label ?? `#${person.id}`, named: person.label !== null }))
+      .map((person) => {
+        const labels = [...new Set(person.identities.map((identity) => identity.label).filter((label): label is string => label !== null && label !== undefined))];
+        return { track: person.id, label: labels.length === 0 ? `#${person.id}` : labels.join(" / "), named: labels.length > 0 };
+      })
       .sort((a, b) => Number(b.named) - Number(a.named) || a.track - b.track)
       .map(({ track, label }) => ({ track, label }));
     return { people, drawings: prepared.shotDrawings.map((drawing) => ({ id: drawing.id, kind: drawing.kind, text: drawing.text })) };

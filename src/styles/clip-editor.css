@@ -1523,6 +1523,91 @@ kbd {
   display: block;
 }
 
+/* ---------- player identities of a 3D moment ---------- */
+
+.ce-identities {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  min-width: 0;
+}
+
+.ce-identity-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ce-identity-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+  min-width: 0;
+  padding: 6px;
+  border-radius: 9px;
+  background: var(--fill);
+}
+
+.ce-identity-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ce-identity-range {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--label-2);
+  font: var(--style-footnote);
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ce-identity-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 60px;
+  gap: 4px;
+  align-items: center;
+  min-width: 0;
+}
+
+.ce-identity-fields.is-label {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.ce-identity-fields .ce-select {
+  min-width: 0;
+  padding: 4px 6px;
+  font: var(--style-footnote);
+}
+
+.ce-identity-number {
+  text-align: center;
+}
+
+.ce-identity-focus {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--label-2);
+  font: var(--style-footnote);
+  white-space: nowrap;
+}
+
+.ce-identity-focus input {
+  margin: 0;
+  accent-color: var(--label);
+}
+
+.ce-identities .ce-field-control .ce-number {
+  width: 100%;
+}
+
 /* ---------- the Shot list of a 3D moment (ticket scl-7rb.11) ---------- */
 
 .ce-help.is-warning {

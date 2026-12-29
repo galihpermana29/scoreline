@@ -5,7 +5,9 @@ import type { Range } from "./povs";
 import type { FreeCamera } from "./freeCamera";
 import type { Moments3d } from "../scene3d/runtime";
 import { MAX_NOTE } from "../../shared/clip-note";
-import { entrySpansMoment, sceneFor, styleOnlyEntry, type CameraShot, type MomentStyle, type PlayerStyle, type RenderFps, type Scene3d, type SceneLook } from "../../shared/clip-scene3d";
+import { entrySpansMoment, sceneFor, styleOnlyEntry, type CameraShot, type Identity, type MomentScene, type MomentStyle, type PlayerStyle, type RenderFps, type Scene3d, type SceneLook } from "../../shared/clip-scene3d";
+import { identityAtTime } from "../../shared/clip-scene3d-state";
+import type { TrackRole } from "../../shared/clip-tracking";
 import {
   fetchDirectStatus,
   fetchTrackStatus,
@@ -21,6 +23,7 @@ import {
 import { browsePath } from "../lib/router";
 import {
   attachedAt,
+  calibrationsOf,
   clampCamera,
   holdAt,
   MAX_FREEZE_HOLD,
@@ -96,6 +99,8 @@ type Props = {
   onDirected: () => void;
   /** Sets a 3D moment's look or players in its scene entry (made when missing); answers why it did not save, or null. */
   styleMoment: (moment: { from: number; to: number }, style: MomentStyle) => Promise<string | null>;
+  /** Rewrites a 3D moment's track identities from the latest saved entry; answers why it did not save, or null. */
+  writeIdentities: (moment: { from: number; to: number }, update: (identities: Identity[]) => Identity[]) => Promise<string | null>;
   /** The clip picture's width over its height (the calibration's camera is lined up on it). */
   aspect: number;
   /** The calibration tool's pin mode and pins. */
@@ -783,7 +788,7 @@ const elapsed = (since: string, now: number): string => {
  * moment's scene entry from the notes inside it, tracking the moment first
  * when it has no fresh tracking. One run at a time; the panel follows it.
  */
-const DirectorSection = ({ clipId, from, to, notes, onDirected }: { clipId: string; from: number; to: number; notes: number; onDirected: () => void }) => {
+const DirectorSection = ({ clipId, from, to, notes, blockedReason, onDirected }: { clipId: string; from: number; to: number; notes: number; blockedReason?: string | null; onDirected: () => void }) => {
   const [status, setStatus] = useState<DirectStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
@@ -865,13 +870,18 @@ const DirectorSection = ({ clipId, from, to, notes, onDirected }: { clipId: stri
           The agent is unavailable on this server: {status.unavailable ?? "its command cannot be run."}
         </p>
       ) : null}
+      {blockedReason ? (
+        <p className="ce-help is-warning" role="status">
+          {blockedReason}
+        </p>
+      ) : null}
       {progress}
       {error !== null ? (
         <p className="ce-help is-error" role="alert">
           {error}
         </p>
       ) : null}
-      <button type="button" className="ce-wide" disabled={running || unavailable || status === null} onClick={() => void ask()}>
+      <button type="button" className="ce-wide" disabled={running || unavailable || status === null || Boolean(blockedReason)} onClick={() => void ask()}>
         {running && mine ? "The agent is working..." : mine && job?.state === "done" ? "Ask the agent again" : "Ask the agent"}
       </button>
     </>
@@ -901,12 +911,154 @@ const LOOK_HELP: Record<SceneLook, string> = {
   studio: "The earlier dark-navy dashboard world.",
 };
 
-const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, scene, onTracked, onDirected, styleMoment, now, povs, ball, seek }: Props & { index: number }) => {
+const sortIdentityWindows = (list: readonly Identity[]): Identity[] =>
+  [...list].sort((a, b) => (a.from ?? -Infinity) - (b.from ?? -Infinity) || (a.to ?? Infinity) - (b.to ?? Infinity));
+const sortIdentities = (list: readonly Identity[]): Identity[] => [...list].sort((a, b) => a.track - b.track || (a.from ?? -Infinity) - (b.from ?? -Infinity) || (a.to ?? Infinity) - (b.to ?? Infinity));
+const identityWindowLabel = (identity: Identity): string => {
+  if (identity.from === undefined && identity.to === undefined) return "All times";
+  if (identity.from === undefined) return `Before ${identity.to!.toFixed(2)} s`;
+  if (identity.to === undefined) return `From ${identity.from.toFixed(2)} s`;
+  return `${identity.from.toFixed(2)} - ${identity.to.toFixed(2)} s`;
+};
+const roleLabel = (role: TrackRole | "", entry: MomentScene | undefined): string => {
+  if (role === "") return "Auto (tracking)";
+  if (role === "team-a") return entry?.teams?.["team-a"]?.name ? `Team A · ${entry.teams["team-a"].name}` : "Team A";
+  if (role === "team-b") return entry?.teams?.["team-b"]?.name ? `Team B · ${entry.teams["team-b"].name}` : "Team B";
+  if (role === "referee") return "Referee";
+  if (role === "keeper") return "Keeper";
+  return "Unknown";
+};
+const splitIdentityWindows = (list: readonly Identity[], track: number, cut: number, bounds: { from: number; to: number }, defaultRole: TrackRole): Identity[] => {
+  const sorted = sortIdentityWindows(list);
+  if (sorted.length === 0) {
+    return [
+      { track, team: defaultRole, from: bounds.from, to: cut },
+      { track, team: defaultRole, from: cut, to: bounds.to },
+    ];
+  }
+  const active = identityAtTime(sorted, cut);
+  if (active === undefined) return sorted;
+  const from = active.from ?? bounds.from;
+  const to = active.to ?? bounds.to;
+  if (cut <= from + 0.001 || cut >= to - 0.001) return sorted;
+  const { from: _from, to: _to, ...fields } = active;
+  const next = [...sorted];
+  next.splice(sorted.indexOf(active), 1, { ...fields, from, to: cut }, { ...fields, from: cut, to });
+  return sortIdentityWindows(next);
+};
+
+const IdentityCard = ({
+  identity,
+  entry,
+  onSave,
+  onRemove,
+}: {
+  identity: Identity;
+  entry: MomentScene | undefined;
+  onSave: (next: Identity) => void;
+  onRemove: () => void;
+}) => {
+  const [team, setTeam] = useState<TrackRole | "">(identity.team ?? "");
+  const [number, setNumber] = useState(identity.number ?? "");
+  const [label, setLabel] = useState(identity.label ?? "");
+  const [focus, setFocus] = useState(identity.focus === true);
+  useEffect(() => {
+    setTeam(identity.team ?? "");
+    setNumber(identity.number ?? "");
+    setLabel(identity.label ?? "");
+    setFocus(identity.focus === true);
+  }, [identity]);
+  const build = (patch: { team?: TrackRole | ""; number?: string; label?: string; focus?: boolean } = {}): Identity => {
+    const next: Identity = { track: identity.track };
+    if (identity.from !== undefined) next.from = identity.from;
+    if (identity.to !== undefined) next.to = identity.to;
+    const nextTeam = patch.team ?? team;
+    if (nextTeam !== "") next.team = nextTeam;
+    const nextNumber = (patch.number ?? number).replace(/\D/g, "").slice(0, 3);
+    if (nextNumber !== "") next.number = nextNumber;
+    const nextLabel = (patch.label ?? label).trim();
+    if (nextLabel !== "") next.label = nextLabel;
+    if (patch.focus ?? focus) next.focus = true;
+    return next;
+  };
+  const commit = (patch: { team?: TrackRole | ""; number?: string; label?: string; focus?: boolean } = {}) => onSave(build(patch));
+  const roles: readonly (TrackRole | "")[] = ["", "team-a", "team-b", "referee", "keeper", "unknown"];
+  return (
+    <li className="ce-identity-card">
+      <div className="ce-identity-head">
+        <span className="ce-identity-range">{identityWindowLabel(identity)}</span>
+        <button type="button" className="ce-mini is-destructive" onClick={onRemove}>
+          Remove
+        </button>
+      </div>
+      <div className="ce-identity-fields">
+        <select
+          className="ce-select"
+          aria-label="Team or role"
+          value={team}
+          onChange={(event) => {
+            const next = event.target.value as TrackRole | "";
+            setTeam(next);
+            onSave(build({ team: next }));
+          }}
+        >
+          {roles.map((role) => (
+            <option key={role} value={role}>
+              {roleLabel(role, entry)}
+            </option>
+          ))}
+        </select>
+        <input
+          className="ce-select ce-identity-number"
+          aria-label="Shirt number"
+          inputMode="numeric"
+          placeholder="No."
+          value={number}
+          onChange={(event) => setNumber(event.target.value.replace(/\D/g, "").slice(0, 3))}
+          onBlur={() => commit({ number })}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") event.currentTarget.blur();
+          }}
+        />
+      </div>
+      <div className="ce-identity-fields is-label">
+        <input
+          className="ce-select"
+          aria-label="Player label"
+          placeholder="Label"
+          value={label}
+          onChange={(event) => setLabel(event.target.value)}
+          onBlur={() => commit({ label })}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") event.currentTarget.blur();
+          }}
+        />
+        <label className="ce-identity-focus">
+          <input
+            type="checkbox"
+            checked={focus}
+            onChange={(event) => {
+              const next = event.target.checked;
+              setFocus(next);
+              onSave(build({ focus: next }));
+            }}
+          />
+          Focus
+        </label>
+      </div>
+    </li>
+  );
+};
+
+const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, scene, onTracked, onDirected, styleMoment, writeIdentities, moments3d, now, povs, ball, seek }: Props & { index: number }) => {
   const effect = doc.time[index]!;
   const [status, setStatus] = useState<TrackStatus | null>(null);
   const [mac, setMac] = useState<MacWorker>({ connected: false, name: null });
   /** The person's "Run on" pick; null = the default (the Mac while a worker is connected, else the server). */
   const [runOnPick, setRunOnPick] = useState<TrackWhere | null>(null);
+  const [identityPick, setIdentityPick] = useState<number | null>(null);
+  /** A typed split time; null follows the playhead. */
+  const [splitTime, setSplitTime] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [styleError, setStyleError] = useState<string | null>(null);
   const running = status?.state === "running";
@@ -936,6 +1088,21 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
     change({ ...doc, time: doc.time.map((candidate, effectIndex) => (effectIndex === index ? next : candidate)) }, { coalesce: `time-${index}-${field}` });
   const entry = sceneFor(scene, effect);
   const covered = status?.state === "done" && tracksCover(status.ranges, effect.from, effect.to);
+  const slice = moments3d.sliceOf(effect.from, effect.to);
+  const calibrated =
+    covered &&
+    slice !== null &&
+    slice.frames.some((frame) => {
+      const t = frame.i / slice.analysis.fps;
+      return t >= effect.from - 0.05 && t <= effect.to + 0.05 && frame.toImage !== null;
+    });
+  const uncalibrated = covered && !calibrated;
+  const noPitchCalibration = calibrationsOf(doc).length === 0;
+  const calibrationBlock = uncalibrated
+    ? "This moment's tracking has no pitch positions: set a pitch calibration on the footage inside it (Clip edit · Pitch calibration), then track the moment again before asking the agent."
+    : noPitchCalibration
+      ? "This clip has no pitch calibration yet: set one inside the moment (Clip edit · Pitch calibration), then track the moment before asking the agent."
+      : null;
   // Mac only while a worker is connected: a pick of Mac falls back to Server when it goes away.
   const runOn: TrackWhere = runOnPick === "mac" ? (mac.connected ? "mac" : "server") : (runOnPick ?? (mac.connected ? "mac" : "server"));
   const track = async (where: TrackWhere = runOn) => {
@@ -958,6 +1125,29 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
   const style = (next: MomentStyle) => {
     setStyleError(null);
     void styleMoment({ from: effect.from, to: effect.to }, next).then(setStyleError);
+  };
+  const identityTracks = moments3d.identityTracks(effect.from, effect.to);
+  const identityInfo = identityTracks.find((track) => track.track === identityPick) ?? identityTracks.find((track) => track.identities.length > 1) ?? identityTracks[0] ?? null;
+  const identityList = sortIdentityWindows(identityInfo?.identities ?? []);
+  const identityBounds = { from: entry?.from ?? effect.from, to: entry?.to ?? effect.to };
+  const identityCut = round3(splitTime ?? now);
+  const identityActive = identityInfo === null ? undefined : identityAtTime(identityList, identityCut);
+  const canSplitIdentity =
+    identityInfo !== null &&
+    identityCut > identityBounds.from + 0.001 &&
+    identityCut < identityBounds.to - 0.001 &&
+    (identityList.length === 0 ||
+      (identityActive !== undefined &&
+        identityCut > (identityActive.from ?? identityBounds.from) + 0.001 &&
+        identityCut < (identityActive.to ?? identityBounds.to) - 0.001));
+  const editTrackIdentities = (track: number, update: (list: Identity[]) => Identity[]) => {
+    setStyleError(null);
+    void writeIdentities({ from: effect.from, to: effect.to }, (all) => sortIdentities([...all.filter((identity) => identity.track !== track), ...update(sortIdentityWindows(all.filter((identity) => identity.track === track)))]))
+      .then(setStyleError);
+  };
+  const splitIdentity = () => {
+    if (identityInfo === null || !canSplitIdentity) return;
+    editTrackIdentities(identityInfo.track, (list) => splitIdentityWindows(list, identityInfo.track, identityCut, identityBounds, identityInfo.defaultRole));
   };
   return (
     <div className="ce-panel">
@@ -982,6 +1172,91 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
       <Field label="3D fps" hint="How often the 3D moment is drawn when the edited video renders. The video keeps the clip's own frame rate; 30 fps holds each 3D frame across the extra output frames (about 40% fewer 3D frames at 50 fps). The editor preview is unchanged.">
         <Segmented<RenderFps> value={renderFps} options={RENDER_FPS_OPTIONS} onChange={(value) => style({ renderFps: value })} />
       </Field>
+
+      <h3 className="ce-subhead">Player identities</h3>
+      {identityInfo === null ? (
+        <p className="ce-help">
+          {uncalibrated
+            ? "The players have no pitch positions until this moment is calibrated and tracked again."
+            : "Track this moment first to edit the players' teams, shirts and identity splits."}
+        </p>
+      ) : (
+        <div className="ce-identities">
+          <Field label="Track">
+            <select
+              className="ce-select"
+              aria-label="Track to edit"
+              value={String(identityInfo.track)}
+              onChange={(event) => setIdentityPick(Number(event.target.value))}
+            >
+              {identityTracks.map((track) => (
+                <option key={track.track} value={track.track}>
+                  #{track.track} · {track.label}
+                </option>
+              ))}
+            </select>
+          </Field>
+          <p className="ce-help">
+            Split at the playhead (or type an exact split time) when a track changes player, then set the team, shirt number and label on each side. A timed entry
+            replaces the player's default identity during its window; marks, rings and ball stretches keep using the track id.
+          </p>
+          <Field label="Split at">
+            <input
+              className="ce-number"
+              type="number"
+              step={0.01}
+              aria-label="Split time"
+              value={identityCut}
+              onChange={(event) => {
+                const next = Number(event.target.value);
+                setSplitTime(Number.isFinite(next) && event.target.value !== "" ? round3(next) : null);
+              }}
+            />
+            <button type="button" className="ce-mini" disabled={splitTime === null} title="Use the playhead's time" onClick={() => setSplitTime(null)}>
+              Playhead
+            </button>
+          </Field>
+          {identityList.length > 0 ? (
+            <ul className="ce-identity-list">
+              {identityList.map((identity, index) => (
+                <IdentityCard
+                  key={`${identity.track}-${identity.from ?? "start"}-${identity.to ?? "end"}-${index}`}
+                  identity={identity}
+                  entry={entry}
+                  onSave={(next) =>
+                    editTrackIdentities(identityInfo.track, (list) => {
+                      const changed = [...list];
+                      if (changed[index] !== undefined) changed[index] = next;
+                      return changed;
+                    })
+                  }
+                  onRemove={() => editTrackIdentities(identityInfo.track, (list) => list.filter((_, at) => at !== index))}
+                />
+              ))}
+            </ul>
+          ) : (
+            <p className="ce-help">No scene identity yet: this player wears their tracked team's kit. Split at the playhead to set one by hand.</p>
+          )}
+          <button
+            type="button"
+            className="ce-wide"
+            disabled={!canSplitIdentity}
+            title={
+              canSplitIdentity
+                ? `Split track ${identityInfo.track} at ${identityCut.toFixed(2)} s`
+                : "Put the playhead (or Split at) inside the moment and inside this track's current identity window to split it"
+            }
+            onClick={splitIdentity}
+          >
+            Split at {identityCut.toFixed(2)} s
+          </button>
+          {identityList.length > 0 ? (
+            <button type="button" className="ce-mini is-destructive" onClick={() => editTrackIdentities(identityInfo.track, () => [])}>
+              Clear this track's identities
+            </button>
+          ) : null}
+        </div>
+      )}
       <h3 className="ce-subhead">3D overlays</h3>
       <Field label="Ball trail">
         <Toggle label="Ball trail" on={overlays.ballTrail === true} onChange={(on) => style({ overlays: { ...overlays, ballTrail: on } })} />
@@ -1011,12 +1286,14 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
           Tracking {percent}% · {status.stage}
         </p>
       ) : (
-        <p className={status?.state === "failed" ? "ce-help is-error" : "ce-help"} role={status?.state === "failed" ? "alert" : undefined}>
+        <p className={status?.state === "failed" || uncalibrated ? (uncalibrated ? "ce-help is-warning" : "ce-help is-error") : "ce-help"} role={status?.state === "failed" ? "alert" : undefined}>
           {status?.state === "failed"
             ? `The last tracking failed: ${status.message}`
-            : covered
-              ? `Tracked${status?.state === "done" && status.stale ? " (the pitch calibration changed since)" : ""}: the players and ball of this moment are measured.`
-              : "Not tracked yet: the 3D picture shows the pitch only until this moment is tracked (about a second of work per frame)."}
+            : uncalibrated
+              ? "Tracked without a pitch calibration: the players have no pitch positions, so the 3D shows only the pitch and the ball. Set a pitch calibration on the footage inside this moment (Clip edit · Pitch calibration), then track this moment again."
+              : covered
+                ? `Tracked${status?.state === "done" && status.stale ? " (the pitch calibration changed since)" : ""}: the players and ball of this moment are measured.`
+                : "Not tracked yet: the 3D picture shows the pitch only until this moment is tracked (about a second of work per frame)."}
         </p>
       )}
       {error !== null ? (
@@ -1053,7 +1330,13 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
           Stop tracking
         </button>
       ) : (
-        <button type="button" className="ce-wide" onClick={() => void track()}>
+        <button
+          type="button"
+          className="ce-wide"
+          disabled={noPitchCalibration}
+          title={noPitchCalibration ? "Set a pitch calibration on the footage inside this moment first" : undefined}
+          onClick={() => void track()}
+        >
           {covered ? "Track this moment again" : "Track this moment"}
           {runOn === "mac" ? " on the Mac" : " on the server"}
         </button>
@@ -1080,6 +1363,7 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
         from={effect.from}
         to={effect.to}
         notes={doc.notes.filter((note) => note.t >= effect.from && note.t <= effect.to).length}
+        blockedReason={calibrationBlock}
         onDirected={onDirected}
       />
       <a className="ce-wide" href={browsePath({ kind: "clip-3d", id: clipId })} target="_blank" rel="noreferrer">
