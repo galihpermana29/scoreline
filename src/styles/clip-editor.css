@@ -328,6 +328,16 @@
   cursor: move;
 }
 
+.ce-scene.is-hittable [data-note],
+.ce-scene.is-hittable [data-note] * {
+  cursor: grab;
+}
+
+.ce-scene.is-hittable [data-note]:active,
+.ce-scene.is-hittable [data-note]:active * {
+  cursor: grabbing;
+}
+
 .ce-handles {
   position: absolute;
   inset: 0;

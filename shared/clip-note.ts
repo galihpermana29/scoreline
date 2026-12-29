@@ -6,12 +6,14 @@
  *
  * - the words wrap to at most NOTE_MAX_WIDTH (720-high pixels) per line and
  *   NOTE_MAX_LINES lines, the last line ending in an ellipsis when cut;
- * - the chip sits beside the shape's anchor (an arrow's tip, a line's end,
- *   an area's edge or middle), joined to it by a short leader, trying below
- *   right, below left, above right, above left, then the sides (then the same
- *   six a longer leader away), and takes the first place that stays inside
- *   the frame, keeps clear of the shape's end points and of the labels and
- *   notes already on screen;
+ * - a person's dragged position (`center`, normalized `noteAt` in the clip
+ *   edit) pins the chip's centre there, clamped inside the frame;
+ * - otherwise the chip sits beside the shape's anchor (an arrow's tip, a
+ *   line's end, an area's edge or middle), joined to it by a short leader,
+ *   trying below right, below left, above right, above left, then the sides
+ *   (then the same six a longer leader away), and takes the first place that
+ *   stays inside the frame, keeps clear of the shape's end points and of the
+ *   labels and notes already on screen;
  * - when no place is clear the places are pulled inside the frame and the
  *   one covering the least label is taken, never over the shape's end points
  *   if any place avoids them.
@@ -102,11 +104,16 @@ export const placeNote = (
   anchor: NotePoint,
   size: { w: number; h: number },
   frame: { width: number; height: number },
-  options: { gap: number; margin: number; ends?: readonly NotePoint[]; avoid?: readonly NoteBox[] },
+  options: { gap: number; margin: number; ends?: readonly NotePoint[]; avoid?: readonly NoteBox[]; center?: NotePoint },
 ): NoteBox | null => {
   const { w, h } = size;
   const { gap, margin } = options;
   if (anchor[0] < -gap || anchor[1] < -gap || anchor[0] > frame.width + gap || anchor[1] > frame.height + gap) return null;
+  if (options.center !== undefined) {
+    const x = Math.min(Math.max(options.center[0] - w / 2, margin), Math.max(margin, frame.width - margin - w));
+    const y = Math.min(Math.max(options.center[1] - h / 2, margin), Math.max(margin, frame.height - margin - h));
+    return { x, y, w, h };
+  }
   const ends = [anchor, ...(options.ends ?? [])];
   const avoid = options.avoid ?? [];
   const [ax, ay] = anchor;

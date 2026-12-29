@@ -30,7 +30,7 @@ Code shared by the browser and the server lives in `shared/`, server-only code i
 - Picture and timeline: `src/editor/Stage.tsx`, `src/editor/Timeline.tsx`, `src/editor/clock.ts`, `src/editor/viewZoom.ts`.
 - Drawing tools and the right-hand panel: `src/editor/tools.tsx`, `src/editor/Inspector.tsx`.
 - The edit document (drawings, notes, freezes, slow stretches, zoom): `shared/clip-edit.ts`, format `docs/clip-edit-format.md`.
-- How drawings are drawn on the footage, in preview and render alike: `shared/clip-scene.ts`, notes on shapes `shared/clip-note.ts`.
+- How drawings are drawn on the footage, in preview and render alike: `shared/clip-scene.ts`, ground-plane ribbons/dashes/arrowheads shared with the 3D view: `shared/clip-ink.ts`, notes on shapes and their dragged `noteAt` placement `shared/clip-note.ts`.
 - Edited-video time versus source time: `shared/clip-timeline.ts`.
 - Pitch calibration (the broadcast camera): `shared/clip-pitch-camera.ts`, `shared/clip-pitch.ts`, `shared/clip-ground.ts`, editor side `src/editor/calibrate.ts`.
 - Crop to 9:16, 1:1, 4:5: `shared/clip-format.ts`, `src/editor/crop.ts`.

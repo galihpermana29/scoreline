@@ -38,7 +38,7 @@ import type { ClipTracking } from "./clip-tracking.js";
 /** What a drawing becomes on the 3D grass. */
 export type GroundShape = "arrow" | "line" | "area" | "circle" | "label";
 
-export type GroundKey = { t: number; points: Vec2[]; ease: Ease };
+export type GroundKey = { t: number; points: Vec2[]; ease: Ease; /** arrow: the three control places (tail, bend, tip) in metres, when the arrow is curved. */ controls?: Vec2[] };
 
 export type GroundDrawing = {
   /** The clip edit item's id. */
@@ -75,6 +75,8 @@ export type GroundDrawing = {
   note: string | null;
   /** Whether the note also shows on screen, as a chip beside the shape on the grass. */
   noteOnScreen: boolean;
+  /** Where the person dragged the on-screen note chip's centre (visible frame fraction), or null beside the shape. */
+  noteAt: Point | null;
 };
 
 /** A drawing inside the moment that could not be carried into the 3D, and why (with its note, which still speaks to the agent). */
@@ -132,7 +134,7 @@ const groundScale = (toPitch: Mat3, image: Point): number | null => {
 const onPitch = (point: Vec2): boolean =>
   point[0] >= -OFF_PITCH && point[0] <= 105 + OFF_PITCH && point[1] >= -OFF_PITCH && point[1] <= 68 + OFF_PITCH;
 
-type Converted = { points: Vec2[]; radius: number | null; sampled?: boolean } | { reason: string };
+type Converted = { points: Vec2[]; radius: number | null; sampled?: boolean; controls?: Vec2[] } | { reason: string };
 
 /** One keyframe's picture points -> what its shape needs on the pitch. */
 const convertKey = (item: EditItem, image: Point[], toPitch: Mat3): Converted => {
@@ -195,10 +197,11 @@ const convertKey = (item: EditItem, image: Point[], toPitch: Mat3): Converted =>
           samples.push([u * u * a[0] + 2 * u * t * control[0] + t * t * c[0], u * u * a[1] + 2 * u * t * control[1] + t * t * c[1]]);
         }
         const ground = all(samples);
-        return ground === null ? off : { points: ground, radius: null, sampled: true };
+        const controls = all(image);
+        return ground === null ? off : { points: ground, radius: null, sampled: true, ...(controls === null ? {} : { controls }) };
       }
       const ground = all(image);
-      return ground === null ? off : { points: ground, radius: null };
+      return ground === null ? off : { points: ground, radius: null, ...(image.length >= 3 ? { controls: ground } : {}) };
     }
     default: {
       const ground = all(image);
@@ -269,7 +272,7 @@ export const groundDrawings = (
       }
       radius ??= converted.radius;
       if (converted.sampled === true) sampled = true;
-      keys.push({ t: key.t, points: converted.points, ease: key.ease });
+      keys.push({ t: key.t, points: converted.points, ease: key.ease, ...(converted.controls === undefined ? {} : { controls: converted.controls }) });
     }
     if (problem !== null || keys.length === 0) {
       skip(problem ?? "it has no points");
@@ -298,6 +301,7 @@ export const groundDrawings = (
       text: label === "" ? null : label,
       note: note === "" ? null : note,
       noteOnScreen: note !== "" && item.noteOnScreen === true,
+      noteAt: item.noteAt ?? null,
     });
   }
   return { drawings, skipped };
@@ -321,6 +325,28 @@ export const groundPointsAt = (drawing: Pick<GroundDrawing, "keys">, t: number):
     }
   }
   return keys[keys.length - 1]!.points;
+};
+
+/** A curved arrow's three control places (tail, bend, tip) at a scene time, glided between keyframes; null when it has none. */
+export const groundControlsAt = (drawing: Pick<GroundDrawing, "keys">, t: number): Vec2[] | null => {
+  const keys = drawing.keys;
+  const first = keys[0]?.controls;
+  if (first === undefined) return null;
+  if (keys.length === 1 || t <= keys[0]!.t) return first;
+  for (let index = 0; index < keys.length - 1; index += 1) {
+    const a = keys[index]!;
+    const b = keys[index + 1]!;
+    const controlsA = a.controls ?? first;
+    const controlsB = b.controls ?? controlsA;
+    if (t >= a.t && t <= b.t) {
+      const p = b.t - a.t <= 0 ? 1 : applyEase(a.ease, (t - a.t) / (b.t - a.t));
+      return controlsA.map(([ax, ay], index2) => {
+        const [bx, by] = controlsB[index2] ?? [ax, ay];
+        return [ax + (bx - ax) * p, ay + (by - ay) * p];
+      });
+    }
+  }
+  return keys[keys.length - 1]!.controls ?? first;
 };
 
 /** An arrow's path on the ground: straight, or the curve through its bend point (the 2D overlay's own rule). */

@@ -97,6 +97,11 @@ export type EditItem = {
   note?: string;
   /** Shows `note` on screen beside the shape; off (or left out) keeps it for the agent only. */
   noteOnScreen?: boolean;
+  /**
+   * Where the on-screen note chip's centre sits, as a fraction of the visible output frame (0..1, x then y;
+   * relative to the crop when a format is active). Left out: placed automatically beside the shape.
+   */
+  noteAt?: Point;
 };
 
 /** The visible rectangle at a time: top-left x/y and width, in frame units; height = width. */
@@ -426,8 +431,16 @@ const validateItem = (ctx: Ctx, value: unknown, path: string, ids: Set<string>):
     ctx.problems.push({ path: `${path}.note`, message: `must be a string of at most ${MAX_NOTE} characters` });
   }
   optionalBool(ctx, value["noteOnScreen"], `${path}.noteOnScreen`);
+  const noteAt = value["noteAt"];
+  if (noteAt !== undefined) {
+    if (!Array.isArray(noteAt) || noteAt.length !== 2) ctx.problems.push({ path: `${path}.noteAt`, message: "must be a point [x, y]" });
+    else {
+      num(ctx, noteAt[0], `${path}.noteAt[0]`, 0, 1);
+      num(ctx, noteAt[1], `${path}.noteAt[1]`, 0, 1);
+    }
+  }
   if (kind === "magnifier") {
-    for (const field of ["note", "noteOnScreen"] as const) {
+    for (const field of ["note", "noteOnScreen", "noteAt"] as const) {
       if (value[field] !== undefined) ctx.problems.push({ path: `${path}.${field}`, message: "a magnifier takes no note" });
     }
   }
