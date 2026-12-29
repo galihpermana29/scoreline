@@ -23,6 +23,7 @@ import {
 import { browsePath } from "../lib/router";
 import {
   attachedAt,
+  calibrationsOf,
   clampCamera,
   holdAt,
   MAX_FREEZE_HOLD,
@@ -787,7 +788,7 @@ const elapsed = (since: string, now: number): string => {
  * moment's scene entry from the notes inside it, tracking the moment first
  * when it has no fresh tracking. One run at a time; the panel follows it.
  */
-const DirectorSection = ({ clipId, from, to, notes, onDirected }: { clipId: string; from: number; to: number; notes: number; onDirected: () => void }) => {
+const DirectorSection = ({ clipId, from, to, notes, blockedReason, onDirected }: { clipId: string; from: number; to: number; notes: number; blockedReason?: string | null; onDirected: () => void }) => {
   const [status, setStatus] = useState<DirectStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
@@ -869,13 +870,18 @@ const DirectorSection = ({ clipId, from, to, notes, onDirected }: { clipId: stri
           The agent is unavailable on this server: {status.unavailable ?? "its command cannot be run."}
         </p>
       ) : null}
+      {blockedReason ? (
+        <p className="ce-help is-warning" role="status">
+          {blockedReason}
+        </p>
+      ) : null}
       {progress}
       {error !== null ? (
         <p className="ce-help is-error" role="alert">
           {error}
         </p>
       ) : null}
-      <button type="button" className="ce-wide" disabled={running || unavailable || status === null} onClick={() => void ask()}>
+      <button type="button" className="ce-wide" disabled={running || unavailable || status === null || Boolean(blockedReason)} onClick={() => void ask()}>
         {running && mine ? "The agent is working..." : mine && job?.state === "done" ? "Ask the agent again" : "Ask the agent"}
       </button>
     </>
@@ -1077,6 +1083,21 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
     change({ ...doc, time: doc.time.map((candidate, effectIndex) => (effectIndex === index ? next : candidate)) }, { coalesce: `time-${index}-${field}` });
   const entry = sceneFor(scene, effect);
   const covered = status?.state === "done" && tracksCover(status.ranges, effect.from, effect.to);
+  const slice = moments3d.sliceOf(effect.from, effect.to);
+  const calibrated =
+    covered &&
+    slice !== null &&
+    slice.frames.some((frame) => {
+      const t = frame.i / slice.analysis.fps;
+      return t >= effect.from - 0.05 && t <= effect.to + 0.05 && frame.toImage !== null;
+    });
+  const uncalibrated = covered && !calibrated;
+  const noPitchCalibration = calibrationsOf(doc).length === 0;
+  const calibrationBlock = uncalibrated
+    ? "This moment's tracking has no pitch positions: set a pitch calibration on the footage inside it (Clip edit · Pitch calibration), then track the moment again before asking the agent."
+    : noPitchCalibration
+      ? "This clip has no pitch calibration yet: set one inside the moment (Clip edit · Pitch calibration), then track the moment before asking the agent."
+      : null;
   // Mac only while a worker is connected: a pick of Mac falls back to Server when it goes away.
   const runOn: TrackWhere = runOnPick === "mac" ? (mac.connected ? "mac" : "server") : (runOnPick ?? (mac.connected ? "mac" : "server"));
   const track = async (where: TrackWhere = runOn) => {
@@ -1144,7 +1165,11 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
       </Field>
       <h3 className="ce-subhead">Player identities</h3>
       {identityInfo === null ? (
-        <p className="ce-help">Track this moment first to edit the players' teams, shirts and identity splits.</p>
+        <p className="ce-help">
+          {uncalibrated
+            ? "The players have no pitch positions until this moment is calibrated and tracked again."
+            : "Track this moment first to edit the players' teams, shirts and identity splits."}
+        </p>
       ) : (
         <div className="ce-identities">
           <Field label="Track">
@@ -1251,12 +1276,14 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
           Tracking {percent}% · {status.stage}
         </p>
       ) : (
-        <p className={status?.state === "failed" ? "ce-help is-error" : "ce-help"} role={status?.state === "failed" ? "alert" : undefined}>
+        <p className={status?.state === "failed" || uncalibrated ? (uncalibrated ? "ce-help is-warning" : "ce-help is-error") : "ce-help"} role={status?.state === "failed" ? "alert" : undefined}>
           {status?.state === "failed"
             ? `The last tracking failed: ${status.message}`
-            : covered
-              ? `Tracked${status?.state === "done" && status.stale ? " (the pitch calibration changed since)" : ""}: the players and ball of this moment are measured.`
-              : "Not tracked yet: the 3D picture shows the pitch only until this moment is tracked (about a second of work per frame)."}
+            : uncalibrated
+              ? "Tracked without a pitch calibration: the players have no pitch positions, so the 3D shows only the pitch and the ball. Set a pitch calibration on the footage inside this moment (Clip edit · Pitch calibration), then track this moment again."
+              : covered
+                ? `Tracked${status?.state === "done" && status.stale ? " (the pitch calibration changed since)" : ""}: the players and ball of this moment are measured.`
+                : "Not tracked yet: the 3D picture shows the pitch only until this moment is tracked (about a second of work per frame)."}
         </p>
       )}
       {error !== null ? (
@@ -1293,7 +1320,13 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
           Stop tracking
         </button>
       ) : (
-        <button type="button" className="ce-wide" onClick={() => void track()}>
+        <button
+          type="button"
+          className="ce-wide"
+          disabled={noPitchCalibration}
+          title={noPitchCalibration ? "Set a pitch calibration on the footage inside this moment first" : undefined}
+          onClick={() => void track()}
+        >
           {covered ? "Track this moment again" : "Track this moment"}
           {runOn === "mac" ? " on the Mac" : " on the server"}
         </button>
@@ -1320,6 +1353,7 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
         from={effect.from}
         to={effect.to}
         notes={doc.notes.filter((note) => note.t >= effect.from && note.t <= effect.to).length}
+        blockedReason={calibrationBlock}
         onDirected={onDirected}
       />
       <a className="ce-wide" href={browsePath({ kind: "clip-3d", id: clipId })} target="_blank" rel="noreferrer">
