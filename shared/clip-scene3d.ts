@@ -321,6 +321,11 @@ export type MomentScene = {
   look?: SceneLook;
   /** How the players are drawn: `solid` (default) or `stick`. */
   players?: PlayerStyle;
+  /**
+   * The highest frame rate this 3D moment is drawn at when the edited video renders: `30` (default) or `50`.
+   * The output video keeps the clip's own frame rate; at 30 a 3D frame is held across the extra output frames.
+   */
+  renderFps?: RenderFps;
   /** Overrides of the grass measured from the footage (any field; the rest stays measured). */
   grass?: GrassOverride;
   /**
@@ -341,6 +346,11 @@ export type MomentScene = {
 
 export const SCENE_LOOKS = ["grey", "grass", "studio"] as const;
 export type SceneLook = (typeof SCENE_LOOKS)[number];
+export const RENDER_FPS_VALUES = [30, 50] as const;
+export type RenderFps = (typeof RENDER_FPS_VALUES)[number];
+export const DEFAULT_RENDER_FPS: RenderFps = 30;
+/** The frame rate a 3D moment draws at in the render: its `renderFps`, 30 when left out. */
+export const renderFpsOf = (entry: MomentScene | undefined): RenderFps => entry?.renderFps ?? DEFAULT_RENDER_FPS;
 export type GrassOverride = { base?: string; stripe?: string; axis?: StripeAxis; width?: number; phase?: number };
 
 export type Scene3d = { version: typeof SCENE3D_VERSION; clipId: string; moments: MomentScene[] };
@@ -355,8 +365,8 @@ export type MomentOverlays = {
   annotations?: boolean;
 };
 
-/** How a person styles one 3D moment from the editor: its world, how its players are drawn, its overlays or its shots. */
-export type MomentStyle = { look?: SceneLook; players?: PlayerStyle; shots?: CameraShot[]; overlays?: MomentOverlays };
+/** How a person styles one 3D moment from the editor: its world, how its players are drawn, its render fps, its overlays or its shots. */
+export type MomentStyle = { look?: SceneLook; players?: PlayerStyle; renderFps?: RenderFps; shots?: CameraShot[]; overlays?: MomentOverlays };
 
 /** The overlays that are switched on, with off fields dropped (an empty object means none). */
 const onOverlays = (overlays: MomentOverlays): MomentOverlays => {
@@ -433,7 +443,7 @@ export const withMomentIdentities = (scene: Scene3d, moment: Pick<Moment3d, "fro
 };
 
 /** The fields of an entry that only style the moment (the editor's pickers, overlays and POV lane write an entry holding nothing else). */
-export const STYLE_ONLY_FIELDS: ReadonlySet<string> = new Set(["from", "to", "look", "players", "grass", "shots", "shotsBy", "ballBy", "overlays"]);
+export const STYLE_ONLY_FIELDS: ReadonlySet<string> = new Set(["from", "to", "look", "players", "renderFps", "grass", "shots", "shotsBy", "ballBy", "overlays"]);
 
 /** The correction fields the editor's Ball mode writes. */
 const BALL_FIELDS = ["ball", "ballWith", "ballAir"] as const;
@@ -1084,7 +1094,7 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
     ctx,
     value,
     path,
-    ["from", "to", "title", "header", "teams", "identities", "corrections", "events", "callouts", "rings", "measurements", "metrics", "camera", "shots", "shotsBy", "ballBy", "pacing", "marks", "hideDrawings", "overlays", "inset", "panel", "look", "players", "grass", "transition", "summary"],
+    ["from", "to", "title", "header", "teams", "identities", "corrections", "events", "callouts", "rings", "measurements", "metrics", "camera", "shots", "shotsBy", "ballBy", "pacing", "marks", "hideDrawings", "overlays", "inset", "panel", "look", "players", "renderFps", "grass", "transition", "summary"],
     "a 3D moment",
   );
   const from = time(ctx, value["from"], `${path}.from`);
@@ -1104,6 +1114,7 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
   }
   if (value["look"] !== undefined) oneOf(ctx, value["look"], `${path}.look`, SCENE_LOOKS);
   if (value["players"] !== undefined) oneOf(ctx, value["players"], `${path}.players`, PLAYER_STYLES);
+  if (value["renderFps"] !== undefined) oneOf(ctx, value["renderFps"], `${path}.renderFps`, RENDER_FPS_VALUES);
   const grass = value["grass"];
   if (grass !== undefined) {
     const gPath = `${path}.grass`;
