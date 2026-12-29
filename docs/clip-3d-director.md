@@ -33,6 +33,7 @@ Everything you need is in that folder or behind the server's API.
    Cross-check with `tracking-summary.json`: the ball's nearest person, speeds, distances.
    The brief tells you what the person wants explained; the story must answer it.
 5. Fix the tracking where it is wrong, in `corrections`: merge two ids that are one person (a player lost and re-found), hide what is not a player (a ball kid, a coach, a false box), and give ball keys where the tracked ball is missing or wrong (the ball must be with the player who has it).
+   Check for tracker id swaps at a collision: when one track changes from one player to another part way through the moment, do not give both tracks one wrong team just to keep the ball carrier right. Give each track timed `identities` with `from`/`to` source seconds around the swap so every player wears the right team, kit, number and label on both sides (see `clip-scene3d-format.md` "Identities"); marks, rings, ball stretches and events still use the track id.
 6. Use the drawings in the entry.
    The 3D already draws each drawing on the grass where the person put it; make them part of the story.
    Tie an arrow to the run or pass it marks with the camera, events, pacing and (when asked) a ring or a speed/distance; never draw a mark in place of the person's drawing.

@@ -82,7 +82,7 @@ Entries must not overlap each other.
 | `title` | text | Not drawn (see "Words in the 3D"): the caption top right is always "3D REPLAY · SAME MOMENT". Kept valid for older entries; the agent may not write it. |
 | `header` | up to 6 texts | Not drawn: the stats top left are always `["<n> TRACKED", "<fps> FPS", "1 CLIP"]`. Kept valid for older entries; the agent may not write it. |
 | `teams` | `{"team-a": {name, colour, shorts, socks, number}, "team-b": {...}}` | Names and kits of the two teams (below). |
-| `identities` | list | Who the tracked people are (below). |
+| `identities` | list | Who the tracked people are (below). A track may carry timed identities (`from`/`to`) to switch team, kit, number, label and focus part way through the moment (a tracker id swap). |
 | `corrections` | object | Fixes to the tracking for this moment (below). |
 | `events` | list | The players' kicks, the ball's trail (when `overlays.ballTrail` is on) and the timeline ticks on the info card (below). |
 | `callouts` | list | Not drawn (see "Words in the 3D"); kept valid for older entries; the agent may not write any. |
@@ -133,12 +133,15 @@ Referees and goalkeepers are not in `teams`: each wears their own measured shirt
 
 | Field | Meaning |
 |---|---|
-| `track` | A track id. Each track at most once. |
+| `track` | A track id. Each track has one untimed identity and/or any number of non-overlapping timed identities. |
 | `team` | Overrides the tracking's team vote: `team-a`, `team-b`, `referee`, `keeper` or `unknown`. |
 | `number` | The jersey number as read in the frames, as a string ("15"). Drawn on the solid player's back; never beside the head. |
 | `label` | Who they are, as data: the editor's target pickers and the edited video's notes use it; never drawn. Never invent a player's name: use what can be read or a neutral label like "Köln 4". |
 | `focus` | The player the moment is about: a solid player keeps their kit and stands in a cyan ring; a stick figure is drawn in cyan. |
+| `from`, `to` | Optional source seconds for this identity's window: `from` inclusive, `to` exclusive; touching windows are allowed. Both left out: an untimed identity applying all times. |
 
+A timed identity lets one track change team, kit, number, label and focus part way through a moment, for a tracker that swaps two ids at a collision: for example track 55 is Man Utd 2 before 40.45 s and a Forest runner after, while track 56 is the reverse. A timed window takes precedence over the track's untimed identity; it replaces it completely, so fields left out of the timed identity are empty during that window. The active identity is chosen at the scene's clock at every frame; the figure's kit, colour, number and focus follow it, and marks, rings, ball stretches and events still name the track id.
+In the editor, each 3D moment's panel has a **Player identities** section: choose a track, set a split time (the playhead by default, or type an exact second) and click Split, then edit the team/role, shirt number, label and Focus of each window, remove a window, or clear the track's identities. Each change writes into the moment's scene entry at once and marks the edited video out of date.
 People without an identity are drawn in their tracked team's kit.
 
 ### Corrections
@@ -510,7 +513,11 @@ Its sound is silent.
       "from": 19,
       "to": 22.4,
       "teams": { "team-a": { "name": "Köln" }, "team-b": { "name": "Mannheim" } },
-      "identities": [{ "track": 12, "team": "team-b", "number": "15", "label": "Mannheim 15", "focus": true }],
+      "identities": [
+        { "track": 12, "team": "team-b", "number": "15", "label": "Mannheim 15", "focus": true },
+        { "track": 55, "team": "team-b", "number": "2", "label": "Man Utd 2", "to": 40.45 },
+        { "track": 55, "team": "team-a", "label": "Forest runner", "from": 40.45 }
+      ],
       "events": [{ "t": 19.6, "kind": "pass", "by": 9, "to": 12 }],
       "rings": [{ "from": 19.4, "to": 21, "track": 12, "tone": "attack" }],
       "measurements": [{ "kind": "speed", "from": 20.4, "to": 21.6, "track": 12 }],

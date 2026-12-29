@@ -108,7 +108,7 @@ One entry per 3D moment the video plays, in time order (`index` is the order; `d
   - `default`: set when the moment has no shots or keys (the 3D holds the broadcast camera's angle).
 - `title`, `header`: always null since the 3D stopped drawing the agent's words (ticket scl-7rb.18, `docs/clip-scene3d-format.md` "Words in the 3D"): the 3D shows its own default captions. `panel` and `inset`: `{value, author}` (the info card and the footage inset).
 - `overlays`: `{ballTrail, playerTrails, annotations}` booleans: which optional 3D overlays were switched on for this moment (all false when left out); the agent's rings, measurements and marks only drew when `annotations` was true, tracked run lines when `playerTrails` was true, and the ball trail when `ballTrail` was true.
-- `teams`, `identities`: who is who (agent): team names and kit colours, track ids with shirt numbers and labels.
+- `teams`, `identities`: who is who (agent): team names and kit colours, track ids with shirt numbers and labels. An identity may carry `from`/`to` source seconds when a track changes player part way through the moment.
 - `events`: `{author, kind, by, to, label, tone, foot, t, times, source}`: `t` is the first moment the 3D reaches it, `times` every one (a replay shows it again).
 - `callouts`: always empty (no name chips are drawn, ticket scl-7rb.18).
 - `rings`, `measurements`, `metrics`, `marks`: the scene's items with their own fields; `from` and `to` are where they show in the video (while the 3D is on screen and its clock is inside their stretch), `shows` the stretches one by one (a replay shows them again), `source` their stretch in clip seconds.

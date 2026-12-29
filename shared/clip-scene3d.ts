@@ -64,6 +64,14 @@ export type Identity = {
   label?: string;
   /** The player the moment is about: drawn in the focus colour. */
   focus?: boolean;
+  /**
+   * Source seconds this identity applies from and to (the window is half-open: `from` inclusive, `to` exclusive,
+   * touching windows allowed). Both left out: all times. A timed window lets one track change team/kit/number/label/
+   * focus part way through a moment (a tracker id swap); a track may carry several non-overlapping windows and one
+   * untimed fallback. A timed identity replaces the fallback completely; fields left out are empty in its window.
+   */
+  from?: number;
+  to?: number;
 };
 
 export type SceneEvent = {
@@ -397,6 +405,30 @@ export const withMomentStyle = (scene: Scene3d, moment: Pick<Moment3d, "from" | 
     if (Object.keys(kept).length === 0) delete created.overlays;
     else created.overlays = kept;
   }
+  return { ...scene, moments: [...scene.moments, created].sort((a, b) => a.from - b.from) };
+};
+
+/**
+ * The scene with one 3D moment's identities set (the editor's Identity panel): written into the moment's entry, or
+ * into a new entry holding only `from`, `to` and the identities when the moment has none. An empty list removes the
+ * field; an entry that held nothing else is removed.
+ */
+export const withMomentIdentities = (scene: Scene3d, moment: Pick<Moment3d, "from" | "to">, identities: Identity[]): Scene3d => {
+  const entry = sceneFor(scene, moment);
+  if (identities.length === 0) {
+    if (entry === undefined) return scene;
+    const next: MomentScene = { ...entry };
+    delete next.identities;
+    if (Object.keys(next).every((key) => key === "from" || key === "to")) {
+      return { ...scene, moments: scene.moments.filter((candidate) => candidate !== entry) };
+    }
+    return { ...scene, moments: scene.moments.map((candidate) => (candidate === entry ? next : candidate)) };
+  }
+  if (entry !== undefined) {
+    const next: MomentScene = { ...entry, identities };
+    return { ...scene, moments: scene.moments.map((candidate) => (candidate === entry ? next : candidate)) };
+  }
+  const created: MomentScene = { from: moment.from, to: moment.to, identities };
   return { ...scene, moments: [...scene.moments, created].sort((a, b) => a.from - b.from) };
 };
 
@@ -1111,23 +1143,50 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
       }
   }
 
-  const seen = new Set<number>();
-  list(ctx, value["identities"] ?? [], `${path}.identities`, 200)?.forEach((entry, index) => {
+  type IdentityWindow = { itemPath: string; start: number; end: number; untimed: boolean };
+  const identityWindows = new Map<number, IdentityWindow[]>();
+  list(ctx, value["identities"] ?? [], `${path}.identities`, 400)?.forEach((entry, index) => {
     const itemPath = `${path}.identities[${index}]`;
     if (!isObject(entry)) return void ctx.problems.push({ path: itemPath, message: "must be an object" });
-    only(ctx, entry, itemPath, ["track", "team", "number", "label", "focus"], "an identity");
+    only(ctx, entry, itemPath, ["track", "team", "number", "label", "focus", "from", "to"], "an identity");
     trackId(ctx, entry["track"], `${itemPath}.track`);
-    if (typeof entry["track"] === "number") {
-      if (seen.has(entry["track"])) ctx.problems.push({ path: `${itemPath}.track`, message: `names track ${entry["track"]} a second time` });
-      seen.add(entry["track"]);
-    }
+    const track = entry["track"];
+    if (typeof track !== "number") return;
     if (entry["team"] !== undefined) oneOf(ctx, entry["team"], `${itemPath}.team`, TEAM_ROLES);
     if (entry["number"] !== undefined && (typeof entry["number"] !== "string" || !/^[0-9]{1,3}$/.test(entry["number"]))) {
       ctx.problems.push({ path: `${itemPath}.number`, message: 'must be a jersey number as a string, like "25"' });
     }
     text(ctx, entry["label"], `${itemPath}.label`, false);
     if (entry["focus"] !== undefined && typeof entry["focus"] !== "boolean") ctx.problems.push({ path: `${itemPath}.focus`, message: "must be true or false" });
+    const hasFrom = entry["from"] !== undefined;
+    const hasTo = entry["to"] !== undefined;
+    const from = hasFrom ? time(ctx, entry["from"], `${itemPath}.from`, range) : null;
+    const to = hasTo ? time(ctx, entry["to"], `${itemPath}.to`, range) : null;
+    if ((hasFrom && from === null) || (hasTo && to === null)) return;
+    if (from !== null && to !== null && to <= from) {
+      ctx.problems.push({ path: `${itemPath}.to`, message: "must be after from" });
+      return;
+    }
+    const windows = identityWindows.get(track) ?? [];
+    windows.push({ itemPath, start: from ?? -Infinity, end: to ?? Infinity, untimed: !hasFrom && !hasTo });
+    identityWindows.set(track, windows);
   });
+  for (const [track, windows] of identityWindows) {
+    let untimed = false;
+    for (const window of windows) {
+      if (!window.untimed) continue;
+      if (untimed) ctx.problems.push({ path: `${window.itemPath}.track`, message: `names track ${track} a second time` });
+      untimed = true;
+    }
+    const timed = windows.filter((window) => !window.untimed).sort((a, b) => a.start - b.start || a.end - b.end);
+    for (let index = 1; index < timed.length; index += 1) {
+      const previous = timed[index - 1]!;
+      const current = timed[index]!;
+      if (current.start < previous.end - 1e-6) {
+        ctx.problems.push({ path: `${current.itemPath}.from`, message: `overlaps another timed identity of track ${track}` });
+      }
+    }
+  }
 
   const corrections = value["corrections"];
   if (corrections !== undefined) {
