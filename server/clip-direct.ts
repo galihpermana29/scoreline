@@ -513,6 +513,7 @@ const keptStyle = (entry: MomentScene): string => {
   const picked = [
     ...(entry.look !== undefined ? [`\`"look": "${entry.look}"\``] : []),
     ...(entry.players !== undefined ? [`\`"players": "${entry.players}"\``] : []),
+    ...(entry.renderFps !== undefined ? [`\`"renderFps": ${entry.renderFps}\``] : []),
     ...(entry.grass !== undefined ? [`\`"grass"\` exactly as below`] : []),
   ];
   const style = picked.length === 0 ? "" : ` The person picked ${picked.join(" and ")}: your entry must carry ${picked.length === 1 ? "it" : "them"} unchanged.`;
