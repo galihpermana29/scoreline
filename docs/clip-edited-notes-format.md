@@ -99,6 +99,7 @@ One entry per 3D moment the video plays, in time order (`index` is the order; `d
 - `tracked`: whether the clip's tracking covered it (without it the 3D pitch has no players).
 - `directedByAgent`: whether the entry holds anything the director agent wrote.
 - `look`, `players`: `{value, author}` - `grey` / `grass` / `studio` and `solid` / `stick`; the agent never sets them, so they are the person's or the default.
+- `renderFps`: `{value, author}` - `30` or `50`: how often this 3D moment was drawn in the render (default 30, held across the extra output frames); the agent never sets it, so it is the person's or the default.
   `grass`: a person's grass override, or null.
 - `beats`: the moment's pacing in the video: `fade-in`, `fly-in`, `play` (`source` stretch, `rate`, `replay`), `hold` (a freeze, `source` instant), `fly-out`, `fade-out`, each with `from`, `to` and the caption `label` the 3D shows.
 - `camera`:

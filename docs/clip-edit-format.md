@@ -407,6 +407,7 @@ A 42-second 720p60 clip with every kind of drawing renders in about 30 seconds o
 3D moments are drawn by the app's own 3D page (`/scene3d.html`, the same drawing as the editor's stage) in headless Chromium, one frame at a time, and stitched into the same encode: the 3D picture replaces the footage, cross-fades over it at the moment's edges, and gets the moment's footage pasted into its inset.
 The Chromium is the newest one Playwright cached (`~/Library/Caches/ms-playwright` or `~/.cache/ms-playwright`, or `PLAYWRIGHT_BROWSERS_PATH`); `SCORELINE_CHROMIUM` names another executable.
 It draws with SwiftShader (software WebGL), so the same document renders the same frames every time.
+Each 3D moment's scene entry `renderFps` (`30` or `50`, default `30`) caps how often the browser draws the 3D picture. The edited video still keeps the clip's own frame rate: at 30 fps a drawn 3D frame is held across the extra output frames (at a 50 fps source the hold cadence is 2,2,1), while at 50 fps every output frame up to 50 gets its own 3D draw. It changes render time and motion smoothness, not the output frame rate.
 A render with no 3D moment never starts a browser.
 
 Every render also writes the edited video's notes, `<id>.edited.json`, beside it: every drawing with its note, the free-standing notes, freezes, slow stretches, zoom keys and each 3D moment (its camera, story and the director agent's summary), all timed in seconds of the edited video and marked as made by the person or the agent.

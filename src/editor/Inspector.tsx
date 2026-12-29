@@ -5,7 +5,7 @@ import type { Range } from "./povs";
 import type { FreeCamera } from "./freeCamera";
 import type { Moments3d } from "../scene3d/runtime";
 import { MAX_NOTE } from "../../shared/clip-note";
-import { entrySpansMoment, sceneFor, styleOnlyEntry, type CameraShot, type MomentStyle, type PlayerStyle, type Scene3d, type SceneLook } from "../../shared/clip-scene3d";
+import { entrySpansMoment, sceneFor, styleOnlyEntry, type CameraShot, type MomentStyle, type PlayerStyle, type RenderFps, type Scene3d, type SceneLook } from "../../shared/clip-scene3d";
 import {
   fetchDirectStatus,
   fetchTrackStatus,
@@ -889,6 +889,11 @@ const PLAYER_OPTIONS: readonly { value: PlayerStyle; label: string }[] = [
   { value: "stick", label: "Stick" },
 ];
 
+const RENDER_FPS_OPTIONS: readonly { value: RenderFps; label: string }[] = [
+  { value: 30, label: "30 fps" },
+  { value: 50, label: "50 fps" },
+];
+
 
 const LOOK_HELP: Record<SceneLook, string> = {
   grey: "A dark-grey analysis pitch, so the cut from the footage clearly reads as entering the 3D analysis.",
@@ -948,6 +953,7 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
   const mismatch = entry !== undefined && !styleOnlyEntry(entry) && !entrySpansMoment(entry, effect);
   const look = entry?.look ?? "grey";
   const players = entry?.players ?? "solid";
+  const renderFps = entry?.renderFps ?? 30;
   const overlays = entry?.overlays ?? {};
   const style = (next: MomentStyle) => {
     setStyleError(null);
@@ -972,6 +978,9 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
       <p className="ce-help">{LOOK_HELP[look]}</p>
       <Field label="Players">
         <Segmented<PlayerStyle> value={players} options={PLAYER_OPTIONS} onChange={(value) => style({ players: value })} />
+      </Field>
+      <Field label="3D fps" hint="How often the 3D moment is drawn when the edited video renders. The video keeps the clip's own frame rate; 30 fps holds each 3D frame across the extra output frames (about 40% fewer 3D frames at 50 fps). The editor preview is unchanged.">
+        <Segmented<RenderFps> value={renderFps} options={RENDER_FPS_OPTIONS} onChange={(value) => style({ renderFps: value })} />
       </Field>
       <h3 className="ce-subhead">3D overlays</h3>
       <Field label="Ball trail">
