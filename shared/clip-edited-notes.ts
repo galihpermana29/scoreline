@@ -26,6 +26,7 @@ import { cameraAt, pointsAt, round3, round4, type ClipEdit, type EditItem, type 
 import type { Vec2 } from "./clip-pitch.js";
 import { itemOpacity } from "./clip-scene.js";
 import {
+  renderFpsOf,
   SAME_INSTANT,
   sceneFor,
   type Beats,
@@ -144,7 +145,7 @@ const shotAuthor = (entry: MomentScene, shot: CameraShot): Author => (entry.shot
 const directed = (entry: MomentScene | undefined): boolean =>
   entry !== undefined &&
   Object.keys(entry).some((key) => {
-    if (["from", "to", "look", "players", "grass", "shots", "shotsBy", "ballBy"].includes(key)) return key === "shots" && entry.shotsBy !== "person";
+    if (["from", "to", "look", "players", "renderFps", "grass", "shots", "shotsBy", "ballBy"].includes(key)) return key === "shots" && entry.shotsBy !== "person";
     if (key === "corrections") {
       const fields = Object.keys(entry.corrections ?? {});
       return fields.some((field) => !(entry.ballBy === "person" && ["ball", "ballWith", "ballAir"].includes(field)));
@@ -364,6 +365,7 @@ export const buildEditedNotes = (args: {
       directedByAgent: directed(entry),
       look: { value: entry?.look ?? "grey", author: entry?.look === undefined ? ("default" as const) : ("person" as const) },
       players: { value: entry?.players ?? "solid", author: entry?.players === undefined ? ("default" as const) : ("person" as const) },
+      renderFps: { value: renderFpsOf(entry), author: entry?.renderFps === undefined ? ("default" as const) : ("person" as const) },
       grass: entry?.grass === undefined ? null : { author: "person" as const, ...entry.grass },
       beats: beatsOut(piece, piece.beats),
       // The 3D draws no words of the agent's (ticket scl-7rb.18): an entry's own title, header and callouts never show, so they are not listed.

@@ -46,7 +46,7 @@ import { Resvg } from "@resvg/resvg-js";
 import type { ClipEdit } from "../shared/clip-edit.js";
 import { buildEditedNotes, type NotesClip, type RenderDocument, type RenderInputs } from "../shared/clip-edited-notes.js";
 import { CLIP_FONT_FAMILY, renderScene, type Lens, type Scene } from "../shared/clip-scene.js";
-import type { Scene3d } from "../shared/clip-scene3d.js";
+import { renderFpsOf, sceneFor, type Scene3d } from "../shared/clip-scene3d.js";
 import { insetRect } from "../shared/clip-scene3d-state.js";
 import { buildTimeline, momentAtOutput, momentAtSource, type Moment, type Timeline } from "../shared/clip-timeline.js";
 import { sliceTracking, type ClipTracking } from "../shared/clip-tracking.js";
@@ -54,7 +54,7 @@ import { runProcess } from "./recorder.js";
 import { startJobProcess, type JobProcess } from "./job-process.js";
 import type { GrassLook } from "../shared/clip-grass.js";
 import { measureMomentGrass, trackingStamp } from "./clip-grass.js";
-import { openScenePage, type ScenePage } from "./scene3d-frames.js";
+import { openScenePage, type SceneFrame, type ScenePage } from "./scene3d-frames.js";
 import { activeFormat, ballPassProblem, cropAt, followPath, momentFrame, outputSize, type BallPass, type FollowPath } from "../shared/clip-format.js";
 import type { CameraRect } from "../shared/clip-edit.js";
 
@@ -391,7 +391,12 @@ export const audioGraph = (timeline: Timeline, hasAudio: boolean): string => {
 // ---------- 3D moments ----------
 
 /** Everything a render or a still needs to draw the clip's 3D moments, loaded once. */
-type ThreeSetup = { page: ScenePage; insets: Map<number, { frames: Buffer[]; rect: ReturnType<typeof insetRect> }> };
+type ThreeSetup = {
+  page: ScenePage;
+  insets: Map<number, { frames: Buffer[]; rect: ReturnType<typeof insetRect> }>;
+  /** A 3D frame drawn at the moment's render fps, reused across the output frames it is held for. */
+  cache?: { fps: number; tick: number; index: number; frame: SceneFrame | null };
+};
 
 /** The 3D pieces of a timeline. */
 const threePieces = (timeline: Timeline) => timeline.pieces.flatMap((piece) => (piece.kind === "3d" ? [piece] : []));
@@ -522,13 +527,26 @@ const setupThree = async (
  * footage pasted into its inset, then - during a cross-fade - blended over
  * the footage frame already in `out`.
  */
-const composeThree = async (three: ThreeSetup, moment: Moment, output: number, width: number, height: number, fps: number, out: Buffer): Promise<boolean> => {
-  const frame = await three.page.frame(output);
-  if (frame === null || moment.three === undefined) return false;
-  const pixels = frame.pixels;
+const composeThree = async (three: ThreeSetup, moment: Moment, output: number, width: number, height: number, fps: number, out: Buffer, capFps: number | null = null): Promise<boolean> => {
+  if (moment.three === undefined) return false;
+  let frame: SceneFrame | null;
+  if (capFps === null || capFps >= fps) frame = await three.page.frame(output);
+  else {
+    const tick = Math.floor(output * capFps + 1e-6);
+    if (three.cache !== undefined && three.cache.fps === capFps && three.cache.index === moment.three.index && three.cache.tick === tick) {
+      frame = three.cache.frame;
+    } else {
+      frame = await three.page.frame(output);
+      three.cache = { fps: capFps, tick, index: moment.three.index, frame };
+    }
+  }
+  if (frame === null) return false;
+  let pixels = frame.pixels;
   if (pixels.byteLength !== width * height * 4) throw new Error(`The 3D page drew ${pixels.byteLength} bytes for a ${width}x${height} frame.`);
   const inset = three.insets.get(moment.three.index);
   if (frame.inset && frame.hud > 0.001 && inset !== undefined && inset.frames.length > 0) {
+    // The inset is blended into a copy: at 30 fps this frame's pixels are reused by the next output frame.
+    pixels = Buffer.from(pixels);
     const index = Math.min(inset.frames.length - 1, Math.max(0, Math.floor((frame.source - moment.three.from) * fps + 1e-3)));
     const source = inset.frames[index]!;
     const { x, y, w, h } = inset.rect;
@@ -621,6 +639,8 @@ export const renderEditedVideo = async (
     const output = { width: framing.width, height: framing.height };
     three = await setupThree(config, library, id, edit, scene, timeline, info, framing);
     if (control.cancelled) throw new Error("cancelled");
+    const threeFps = new Map<number, number>();
+    for (const piece of timeline.pieces) if (piece.kind === "3d") threeFps.set(piece.index, renderFpsOf(sceneFor(scene, piece)));
     const totalFrames = Math.max(1, Math.round(timeline.duration * fps));
     const frameBytes = width * height * 4;
     const outBytes = output.width * output.height * 4;
@@ -691,7 +711,8 @@ export const renderEditedVideo = async (
         composeFrame(current, width, height, drawn, overlay(drawn, output.width, output.height), out, output);
       }
       if (moment.three !== undefined) {
-        if (three === null || !(await composeThree(three, moment, at, output.width, output.height, fps, out))) throw new Error("A 3D moment's frame could not be drawn.");
+        const capFps = threeFps.get(moment.three.index) ?? renderFpsOf(undefined);
+        if (three === null || !(await composeThree(three, moment, at, output.width, output.height, fps, out, capFps))) throw new Error("A 3D moment's frame could not be drawn.");
       }
       // The encoder copies the bytes before the callback; wait for the pipe when it is full.
       if (!encoder.stdin.write(Buffer.from(out))) await once(encoder.stdin, "drain");
