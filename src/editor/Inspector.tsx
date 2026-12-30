@@ -4,6 +4,8 @@ import { BallPartPanel, BallSpanPanel, BallSummary, type BallApi } from "./BallP
 import type { Range } from "./povs";
 import type { FreeCamera } from "./freeCamera";
 import type { Moments3d } from "../scene3d/runtime";
+import { airPeakOf } from "../../shared/clip-air";
+import { groundMappingAt } from "../../shared/clip-ground";
 import { MAX_NOTE } from "../../shared/clip-note";
 import { MissingList } from "./MissingPlayers";
 import { momentPlanOf, type ClipPlan } from "../../shared/clip-plan";
@@ -24,6 +26,7 @@ import {
 } from "../api/scene3d";
 import { browsePath } from "../lib/router";
 import {
+  AIR_PEAK_RANGE,
   attachedAt,
   clampCamera,
   holdAt,
@@ -59,6 +62,7 @@ import {
   followersOf,
   moveFreeze,
   updateItem,
+  withAir,
   withoutCalibration,
   type Selection,
 } from "./editState";
@@ -373,7 +377,7 @@ const PanelHead = ({ title, onDelete, extra }: { title: string; onDelete?: () =>
   </header>
 );
 
-const ItemPanel = ({ doc, item, now, duration, focusText, change, select, seal, seek, actions, aspect }: Props & { item: EditItem }) => {
+const ItemPanel = ({ doc, item, now, duration, focusText, change, select, seal, seek, actions, aspect, moments3d }: Props & { item: EditItem }) => {
   const textRef = useRef<HTMLTextAreaElement & HTMLInputElement>(null);
   useEffect(() => {
     if (focusText > 0) {
@@ -389,6 +393,7 @@ const ItemPanel = ({ doc, item, now, duration, focusText, change, select, seal, 
   const attached = attachedAt(doc, item);
   const candidate = attachCandidate(doc, item, now);
   const filled = item.style.fill !== null;
+  const airPeak = airPeakOf(item, (t) => groundMappingAt(doc, moments3d.trackings(), t), aspect);
 
   /** Adds or removes a point on every keyframe (arrow bend, callout pointer). */
   const reshape = (field: string, update: (points: Point[]) => Point[]) =>
@@ -519,15 +524,17 @@ const ItemPanel = ({ doc, item, now, duration, focusText, change, select, seal, 
           hint={
             doc.pitch === undefined
               ? "Calibrate the pitch first: line its markings up with the footage."
-              : item.plane === "pitch"
-                ? "Lies flat on the grass, in perspective."
-                : "Drawn flat on the picture."
+              : item.air !== undefined
+                ? "In the air: it does not lie on the grass."
+                : item.plane === "pitch"
+                  ? "Lies flat on the grass, in perspective."
+                  : "Drawn flat on the picture."
           }
         >
           <Toggle
             label="On pitch"
             on={item.plane === "pitch"}
-            disabled={doc.pitch === undefined && item.plane !== "pitch"}
+            disabled={item.air !== undefined || (doc.pitch === undefined && item.plane !== "pitch")}
             onChange={(on) => change(updateItem(doc, item.id, (current) => ({ ...current, plane: on ? "pitch" : "screen" })))}
           />
           {doc.pitch === undefined ? (
@@ -563,6 +570,46 @@ const ItemPanel = ({ doc, item, now, duration, focusText, change, select, seal, 
               })
             }
           />
+        </Field>
+      ) : null}
+      {item.kind === "arrow" ? (
+        <Field
+          label="In the air"
+          hint={
+            doc.pitch === undefined
+              ? "Calibrate the pitch first: the height is worked out from the camera."
+              : item.air !== undefined
+                ? "A lofted ball: both ends on the grass, the middle in the air, with a shadow in the 3D."
+                : "For a lofted ball. Off: the arrow stays on the grass, so a bend goes sideways in the 3D."
+          }
+        >
+          <Toggle
+            label="In the air"
+            on={item.air !== undefined}
+            disabled={doc.pitch === undefined && item.air === undefined}
+            onChange={(on) => change(updateItem(doc, item.id, (current) => withAir(current, on ? {} : null)))}
+          />
+        </Field>
+      ) : null}
+      {item.air !== undefined && airPeak !== null ? (
+        <Field
+          label="Peak"
+          hint={item.air.peak === undefined ? "Follows the bend you draw." : "Set by hand: the bend no longer changes it."}
+        >
+          <Slider
+            value={airPeak}
+            min={AIR_PEAK_RANGE[0]}
+            max={AIR_PEAK_RANGE[1]}
+            step={0.1}
+            onChange={(value) => set("air", (current) => withAir(current, { peak: value }))}
+            onDone={seal}
+            format={(value) => `${value.toFixed(1)} m`}
+          />
+          {item.air.peak !== undefined ? (
+            <button type="button" className="ce-mini" title="Use the height of the drawn bend again" onClick={() => change(updateItem(doc, item.id, (current) => withAir(current, {})))}>
+              Automatic
+            </button>
+          ) : null}
         </Field>
       ) : null}
       {item.kind === "text" ? (

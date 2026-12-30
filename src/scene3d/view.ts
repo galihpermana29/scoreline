@@ -635,8 +635,10 @@ class Overlay {
     for (const trail of state.trails) this.stroke(trail.points, trail.dashed ? "rgba(240, 246, 250, 0.9)" : STYLE.focus, 2, trail.dashed ? [6, 5] : []);
 
     // The person's drawings and the scene's marks lie on the grass: areas first, strokes over them, all under the players.
+    // An arrow in the air leaves only its shadow here; `above` draws the arrow itself.
     const marks = [...state.marks].sort((a, b) => Number(b.shape === "area" || b.shape === "circle") - Number(a.shape === "area" || a.shape === "circle"));
-    for (const mark of marks) this.mark(mark);
+    for (const mark of marks) if (mark.under === null) this.mark(mark);
+    else this.markShadow(mark, mark.under);
 
     // A solid player in focus keeps their kit and stands in a ring of the focus colour.
     if (this.solid) for (const figure of figures) if (figure.focus) {
@@ -649,6 +651,8 @@ class Overlay {
   above(state: SceneState): void {
     const ctx = this.ctx;
     const figures = this.sorted(state);
+
+    for (const mark of state.marks) if (mark.under !== null) this.mark(mark);
 
     // Callout chips are placed first so the small head labels can keep out of their way.
     const callouts = state.callouts.map((callout) => this.layoutCallout(callout)).filter((layout): layout is CalloutLayout => layout !== null);
@@ -682,6 +686,19 @@ class Overlay {
       if (box !== null) labels.push(box);
     }
     for (const layout of callouts) this.callout(layout);
+  }
+
+  /** The shadow of an arrow in the air: a soft line on the grass straight under it, which is what shows its height from any camera. */
+  private markShadow(mark: DrawnMark, under: Vec3[]): void {
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.globalAlpha *= mark.opacity;
+    ctx.strokeStyle = this.daylight ? `rgba(${this.tone.shade}, 0.4)` : "rgba(2, 6, 12, 0.5)";
+    ctx.lineWidth = Math.max(1.5, mark.width * 0.75) * 1.4 * this.k;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    this.strokeClipped(this.polyline(under), false);
+    ctx.restore();
   }
 
   /** The ground polygon of a shape filled, its outline or path stroked; an arrow gets a head the 2D overlay's size. */

@@ -362,10 +362,16 @@ export const duplicateItem = (doc: ClipEdit, item: EditItem): EditItem => ({
   keyframes: item.keyframes.map((key) => ({ ...key, points: key.points.map(([x, y]) => roundPoint([x + 0.02, y + 0.02])) })),
 });
 
-/** Drops every pitch calibration; every drawing on the pitch goes back to the picture plane (a pitch drawing needs one). */
+/** An arrow in the air at the height of its drawn bend (`{}`), at a set peak, or back on the grass (null). */
+export const withAir = (item: EditItem, air: EditItem["air"] | null): EditItem => {
+  const { air: _dropped, ...rest } = item;
+  return air === null || air === undefined ? rest : { ...rest, air };
+};
+
+/** Drops every pitch calibration; every drawing on the pitch or in the air goes back to the picture plane (both need one). */
 export const withoutPitch = (doc: ClipEdit): ClipEdit => {
   const { pitch: _removed, pitches: _more, ...rest } = doc;
-  return { ...rest, items: doc.items.map((item) => (item.plane === "pitch" ? { ...item, plane: "screen" } : item)) };
+  return { ...rest, items: doc.items.map((item) => withAir(item.plane === "pitch" ? { ...item, plane: "screen" } : item, null)) };
 };
 
 /** A calibration by its ref: 0 is `pitch`, n is `pitches[n - 1]`. */

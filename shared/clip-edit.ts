@@ -90,6 +90,12 @@ export type EditItem = {
   /** magnifier: how much the lens enlarges, 1.5..4. */
   zoom?: number;
   /**
+   * arrow: a path through the air (a lofted ball) instead of a line on the
+   * grass (ticket scl-hyt.8, shared/clip-air.ts). `peak`: its highest point
+   * in metres; left out, it follows the drawn bend.
+   */
+  air?: { peak?: number };
+  /**
    * What the person means by this shape (ticket scl-7rb.13): an instruction
    * the director agent reads about it, and - with `noteOnScreen` - a label
    * stuck to it on the footage and on the 3D grass. Every kind but magnifier.
@@ -147,6 +153,8 @@ export const MOMENT3D_SECONDS: [number, number] = [1, 30];
 /** The document's 3D moments, in time order. */
 export const moments3dOf = (doc: Pick<ClipEdit, "time">): Moment3d[] =>
   doc.time.filter((effect): effect is Moment3d => effect.kind === "3d").sort((a, b) => a.from - b.from);
+/** How high (metres) the top of an arrow in the air may be. */
+export const AIR_PEAK_RANGE = [0.5, 20] as const;
 export const SLOW_RATES = [0.5, 0.25] as const;
 export type SlowRate = (typeof SLOW_RATES)[number];
 
@@ -436,6 +444,13 @@ const validateItem = (ctx: Ctx, value: unknown, path: string, ids: Set<string>):
   if (value["radius"] !== undefined) num(ctx, value["radius"], `${path}.radius`, 0.005, 0.5);
   if (value["dim"] !== undefined) num(ctx, value["dim"], `${path}.dim`, 0, 0.85);
   if (value["zoom"] !== undefined) num(ctx, value["zoom"], `${path}.zoom`, 1.5, 4);
+  const air = value["air"];
+  if (air !== undefined) {
+    if (!isObject(air)) ctx.problems.push({ path: `${path}.air`, message: "must be an object {peak}, or left out" });
+    else if (air["peak"] !== undefined) num(ctx, air["peak"], `${path}.air.peak`, ...AIR_PEAK_RANGE);
+    if (kind !== null && kind !== "arrow") ctx.problems.push({ path: `${path}.air`, message: "only an arrow can be in the air" });
+    else if (!ctx.hasPitch) ctx.problems.push({ path: `${path}.air`, message: 'needs the document\'s pitch calibration (the top-level "pitch" field)' });
+  }
 
   const keyframes = list(ctx, value["keyframes"], `${path}.keyframes`, 200);
   if (keyframes === null) return;

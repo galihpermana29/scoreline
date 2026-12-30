@@ -254,7 +254,22 @@ What changes on the ground:
 | `ellipse`, `rect` | The two points are opposite corners of a rectangle whose sides run along the pitch's length and width; the ellipse is the one inside that rectangle. |
 | `spotlight` | The ring is a circle on the ground around the feet. `radius` is still a fraction of the frame width, measured at the feet: it is converted to metres there, so the ring keeps that width across and is flattened by the perspective. The beam and the dim stay upright on screen. |
 
-Deleting the last calibration in the editor turns every pitch drawing back into a screen drawing; a document with pitch drawings and no `pitch` is rejected.
+Deleting the last calibration in the editor turns every pitch drawing and every arrow in the air back into a plain screen drawing; a document with either and no `pitch` is rejected.
+
+### An arrow in the air
+
+From the broadcast camera a line that rises and a line that bends away across the grass look the same, so a curved arrow over a lofted pass would swing sideways in the 3D.
+`"air": {}` on an `arrow` says it is the first kind (ticket scl-hyt.8, `shared/clip-air.ts`): the tail and the tip stand on the grass, the ground under it is the straight line between them, and its height is a parabola along that line.
+Without `air` an arrow lies on the grass as described above.
+
+- `peak` (optional, 0.5 to 20): the highest point in metres.
+  Left out, it follows the drawing: the height at which the path passes through the bend point, read through the camera of the first keyframe's frame, kept between 0.5 and 20 m.
+  With no bend, or a bend that says no height (towards the camera, over an end of the arrow, or with the camera looking almost along it), it is 12% of the arrow's length, at least 1.5 and at most 6 m.
+- One height holds for the whole arrow, also when its keyframes move it.
+- It works for both planes and needs the document's `pitch`; `plane` changes nothing while the arrow is in the air.
+- The footage and the 3D draw the same path, so nothing jumps in the cross-fade.
+  In the 3D it is drawn over the players, with a soft shadow on the grass straight under it; the footage has no shadow.
+- How curved it looks depends on the camera: from high above or from behind it is almost straight, and the shadow is what shows its height.
 
 ### Several calibrations
 
@@ -326,7 +341,7 @@ This is how a spotlight follows a player, or a defensive line shifts with the de
 
 | `kind` | Points per keyframe | What is drawn | Extra fields |
 |---|---|---|---|
-| `arrow` | 2: start, end. Or 3: start, bend, end | An arrow with a head at the end. With 3 points it is curved and passes through the bend point. Convention: solid = pass or ball, dashed = player run. | |
+| `arrow` | 2: start, end. Or 3: start, bend, end | An arrow with a head at the end. With 3 points it is curved and passes through the bend point. Convention: solid = pass or ball, dashed = player run. | `air` (optional object): the arrow goes through the air instead of over the grass; see "An arrow in the air". |
 | `line` | 2: the two ends | A straight line. | |
 | `pen` | 2 to 2000 | A freehand stroke through the points. | |
 | `chain` | 2 to 64 | A connected line: a marker on each point (one per player), joined in order. A formation line, a back four, a pressing line. | `closed` (optional boolean): join the last point back to the first and fill the shape (needs at least 3 points). |

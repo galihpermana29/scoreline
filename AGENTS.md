@@ -294,6 +294,18 @@ The full log of what was true when; re-verify before relying on any of it.
   Found on the way: a running agent outlived a killed server and would have kept spending; it now runs under a small shell guard that ends its process group when the server's pipe closes.
   The tracking records where a person goes by another number after tracking again (`renumbered`), which is what tells a lost number from a player who left the picture: c0ca tracked again names exactly United 2 and Arsenal 29 from 36.4 s, and in a longer moment also Maguire and United 37 from 37.9 s.
   Rig: `.scratch/one-press/` (`first`, `merge`, `life`, `blind`, `c0ca`, `ghost`, `leave`, `real` and `ui*.mjs`; `claude.mjs` is the free stand-in agent, steered by the clip's title).
+- 2026-12-31: an arrow can be in the air (ticket scl-hyt.8, `shared/clip-air.ts`, format in `docs/clip-edit-format.md` "An arrow in the air").
+  A curved arrow over a lofted pass looked right on the footage and swung about 15 m sideways in the 3D: from the broadcast camera a rising line and a line bending across the grass look the same.
+  `air: {peak?}` on an arrow makes it a parabola over the straight ground line between its ends, with a shadow in the 3D; without `peak` the height comes from the drawn bend through that frame's camera.
+  Measured on a copy of efae: automatic peak 2.1 m, the path 0.08 px from the drawn bend, footage and 3D 0.00 px apart through the same camera, and 38 clips without the field draw identically to the previous build.
+  Rig: `.scratch/hidden-player/` (`compare.mjs`, `stills.mjs`, `ui*.mjs`); the editor flushes its last save when its page closes, so a rig that writes the clip edit right after navigating away gets overwritten.
+- 2026-12-31: a player hidden behind another one is joined again after a fast run (ticket scl-hyt.7.1, `joinTracks` in `server/tracking/tracker.ts`, rule in `docs/clip-tracking-format.md` "Joins").
+  In efae the scorer was hidden for 1.6 s at about 5.6 m/s and came back 7.08 m from where the old rule expected him, with 6.30 m allowed; carrying his run over the gap makes that 2.63 m, and the 39 frames between are filled as predicted.
+  He may also have braked while hidden, so the distance is measured to the nearest point between the old short carry and the long one.
+  The longer carry is only for someone hidden inside the picture: for players who left it, it joined two different players (c0ca lengthened, 24 and 27).
+  Compared on efae, b702, 25e6, deaa, 69ae and c0ca (the last three also lengthened): two new joins, both right on the footage, and every other track unchanged.
+  Not changed: the live tracking still loses such a player at the moment he comes back (1.38 body heights off, 1.20 allowed); only the join afterwards repairs it.
+  Rig: `.scratch/hidden-player/run.mjs` with the cached detections in `raw/`.
 
 ## Environment quirks that look like bugs but are not
 

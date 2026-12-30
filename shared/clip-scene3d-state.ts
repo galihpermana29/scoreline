@@ -45,7 +45,8 @@ import {
   type Quat,
   type Vec3,
 } from "./clip-camera3d.js";
-import { arrowPath, groundDrawingOpacity, groundDrawings, groundPointsAt, toPitchFor, type DrawingTimes, type GroundDrawing, type GroundShape } from "./clip-drawings3d.js";
+import { airPath } from "./clip-air.js";
+import { arrowPath, groundDrawingOpacity, groundDrawings, groundPointsAt, mappingFor, type DrawingTimes, type GroundDrawing, type GroundShape } from "./clip-drawings3d.js";
 import {
   beatAt,
   cameraKeyAt,
@@ -253,6 +254,8 @@ export type DrawnTrail = { points: Vec3[]; dashed: boolean };
 export type DrawnMark = {
   shape: GroundShape;
   points: Vec3[];
+  /** An arrow in the air: its shadow, the line on the grass straight under it; null for anything on the grass. */
+  under: Vec3[] | null;
   colour: string;
   /** Stroke width in pixels of a 720-high picture. */
   width: number;
@@ -469,7 +472,7 @@ export const prepareMoment = (input: MomentInput): Prepared => {
   // The person's drawings inside the moment, unless the entry explicitly hides them. An agent mark naming a
   // drawing (`mark.drawing`) no longer replaces it: the person's shape is always what the 3D draws.
   const hiddenDrawings = new Set(entry?.hideDrawings ?? []);
-  const shotDrawings = groundDrawings(input.edit, range, toPitchFor(input.edit, tracking)).drawings;
+  const shotDrawings = groundDrawings(input.edit, range, mappingFor(input.edit, tracking), input.aspect).drawings;
   const drawings = shotDrawings.filter((drawing) => !hiddenDrawings.has(drawing.id));
   const prepared: Prepared = {
     input,
@@ -1225,6 +1228,7 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
       opacity: drawing.opacity * opacity,
       markers: drawing.markers,
       sampled: drawing.sampled,
+      air: drawing.air,
       text: drawing.text,
       note: drawing.noteOnScreen ? drawing.note : null,
     });
@@ -1275,7 +1279,7 @@ export const sceneStateAt = (prepared: Prepared, at: BeatMoment): SceneState => 
 
 // ---------- shapes on the grass ----------
 
-type ShapeLook = { colour: string; width: number; dashed: boolean; fill: string | null; fillOpacity: number; opacity: number; markers: boolean; sampled?: boolean; text: string | null; note?: string | null };
+type ShapeLook = { colour: string; width: number; dashed: boolean; fill: string | null; fillOpacity: number; opacity: number; markers: boolean; sampled?: boolean; air?: number | null; text: string | null; note?: string | null };
 
 const circleOutline = (centre: Vec2, radius: number, segments = 48): Vec2[] => {
   const out: Vec2[] = [];
@@ -1289,9 +1293,23 @@ const circleOutline = (centre: Vec2, radius: number, segments = 48): Vec2[] => {
 /** A shape's ground points (pitch metres) -> what the view draws; null when it has too few points. */
 const drawnShape = (shape: GroundShape, points: Vec2[], radius: number | null, look: ShapeLook): DrawnMark | null => {
   const world = (list: Vec2[], lift = 0.03) => list.map((point) => pitchToWorld(point, lift));
-  const base = { shape, colour: look.colour, width: look.width, dashed: look.dashed, opacity: look.opacity, label: look.text, note: look.note ?? null };
+  const base = { shape, under: null, colour: look.colour, width: look.width, dashed: look.dashed, opacity: look.opacity, label: look.text, note: look.note ?? null };
   switch (shape) {
     case "arrow": {
+      const [tail, tip] = points;
+      if (look.air !== undefined && look.air !== null) {
+        if (tail === undefined || tip === undefined) return null;
+        const path = airPath(tail, tip, look.air);
+        return {
+          ...base,
+          points: path.map(({ at, height }) => pitchToWorld(at, height + 0.03)),
+          under: world(path.map(({ at }) => at), 0.02),
+          fill: null,
+          fillOpacity: 0,
+          markers: [],
+          labelAt: pitchToWorld(tip, 0.03),
+        };
+      }
       // A sampled screen-plane arrow already carries its whole curve on the grass; a control-point arrow is rebuilt
       // here as the ground quadratic (the 2D overlay's own rule for arrows drawn on the pitch).
       const path = look.sampled === true ? points : arrowPath(points);

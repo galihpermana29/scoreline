@@ -424,45 +424,79 @@ export type JoinInput = {
 /** The longest gap (seconds) between a track's end and another's start that can still be one person. */
 const JOIN_SECONDS = 5;
 const JOIN_COLOUR = 35;
-/** How far (metres) a person can have gone in a gap: this much plus JOIN_SPEED per second, beyond their own run carried for at most JOIN_CARRY seconds. */
+/** How far (metres) from where they were heading a person can come back: this much plus JOIN_SPEED per second. Room for slowing down, turning and measuring badly, not a top speed. */
 const JOIN_BASE = 1.5;
 const JOIN_SPEED = 3;
-const JOIN_CARRY = 0.5;
+/**
+ * How their own run is carried on over the gap: its speed is read from the last `samples` located samples and
+ * goes on for at most `seconds`. Someone hidden inside the picture keeps running behind the player in front, and
+ * the last few samples before that are partly covered and slow (ticket scl-hyt.7.1: a scorer hidden for 1.6 s at
+ * 5.6 m/s was missed with the short carry). Someone who left the picture may have done anything out there, and
+ * whoever comes in next is often a team-mate, so their run counts for little. Someone hidden may also have stopped
+ * short (a tackle), so they are looked for all along the way between the two.
+ */
+const JOIN_CARRY = { hidden: { samples: 15, seconds: 2 }, left: { samples: 5, seconds: 0.5 } } as const;
+/** A box this close (share of the picture) to the left, right or bottom edge belongs to someone leaving or entering the picture. */
+const JOIN_EDGE = 0.01;
+/** A join is refused when another track that was there at the same time fits this nearly as well (in shares of the allowed distance). */
+const JOIN_MARGIN = 0.15;
+
+/** Whether a sample's box stands clear of the picture's edges. */
+const inPicture = ({ width, height }: Pick<JoinInput, "width" | "height">, { box }: TrackedSample): boolean =>
+  box[0] > JOIN_EDGE * width && box[2] < (1 - JOIN_EDGE) * width && box[3] < (1 - JOIN_EDGE) * height;
 
 /** Mean pitch position of the first or last few located samples of a track, with its velocity there (m/s). */
-const endOf = (input: JoinInput, track: RawTrack, side: "start" | "end"): { at: [number, number]; velocity: [number, number]; frame: number } | null => {
+const endOf = (input: JoinInput, track: RawTrack, side: "start" | "end", samples: number = JOIN_CARRY.left.samples): { at: [number, number]; velocity: [number, number]; frame: number } | null => {
   const located = track.samples.filter((sample) => sample.detection !== null).map((sample) => ({ frame: sample.frame, at: input.pitchOf(sample) }));
   const known = located.filter((entry): entry is { frame: number; at: [number, number] } => entry.at !== null);
   if (known.length === 0) return null;
   const run = side === "end" ? known.slice(-5) : known.slice(0, 5);
   const at: [number, number] = [run.reduce((s, e) => s + e.at[0], 0) / run.length, run.reduce((s, e) => s + e.at[1], 0) / run.length];
-  const a = run[0]!;
-  const b = run.at(-1)!;
+  const moving = side === "end" ? known.slice(-samples) : known.slice(0, samples);
+  const a = moving[0]!;
+  const b = moving.at(-1)!;
   const dt = (b.frame - a.frame) / input.fps;
   const velocity: [number, number] = dt > 0 ? [(b.at[0] - a.at[0]) / dt, (b.at[1] - a.at[1]) / dt] : [0, 0];
   return { at, velocity, frame: side === "end" ? b.frame : a.frame };
 };
 
+/** Where a track's person would be at a frame after they were lost, their own run carried on, and how long after that is. */
+const carriedTo = (input: JoinInput, track: RawTrack, frame: number, carry: { samples: number; seconds: number }): { at: [number, number]; seconds: number } | null => {
+  const end = endOf(input, track, "end", carry.samples);
+  if (end === null) return null;
+  const seconds = (frame - end.frame) / input.fps;
+  const run = Math.min(seconds, carry.seconds);
+  return { at: [end.at[0] + end.velocity[0] * run, end.at[1] + end.velocity[1] * run], seconds };
+};
+
+/** Metres from a point to the nearest point between two others. */
+const toSegment = (point: [number, number], from: [number, number], to: [number, number]): number => {
+  const [dx, dy] = [to[0] - from[0], to[1] - from[1]];
+  const length = dx * dx + dy * dy;
+  const share = length === 0 ? 0 : Math.max(0, Math.min(1, ((point[0] - from[0]) * dx + (point[1] - from[1]) * dy) / length));
+  return Math.hypot(point[0] - from[0] - dx * share, point[1] - from[1] - dy * share);
+};
+
 /**
  * Re-identification (ticket scl-7rb.20): a track that ends and another of the same team that
- * starts close by within two seconds - close to where the first one was heading - are one person
+ * starts close by within JOIN_SECONDS - close to where the first one was heading - are one person
  * the tracker lost (an occlusion longer than it could bridge, or a re-detection too far from its
  * prediction). They are joined under the first one's id, the gap filled with predicted samples
  * along the straight line on the pitch between the two (seen through each frame's camera).
- * Greedy, closest pairs first; a joined track can be joined again.
+ * Greedy, closest pairs first, and never when someone else who was there at the same time fits
+ * nearly as well; a joined track can be joined again.
  */
 export const joinTracks = (input: JoinInput): { tracks: RawTrack[]; roles: string[]; joins: { kept: number; joined: number; gap: number; metres: number }[] } => {
   let tracks = input.tracks.map((track) => ({ ...track, samples: [...track.samples] }));
   let roles = [...input.roles];
   const joins: { kept: number; joined: number; gap: number; metres: number }[] = [];
   for (let round = 0; round < 50; round += 1) {
-    let best: { a: number; b: number; cost: number; gap: number; metres: number } | null = null;
+    const pairs: { a: number; b: number; cost: number; gap: number; metres: number }[] = [];
     for (let a = 0; a < tracks.length; a += 1) {
       const ta = tracks[a]!;
       // Its trailing predicted samples (a tail carried to the shot's end) give way to the track it joins.
-      const lastA = seen(ta).at(-1)!.frame;
-      const endA = endOf(input, ta, "end");
-      if (endA === null) continue;
+      const lastSeen = seen(ta).at(-1)!;
+      const lastA = lastSeen.frame;
       for (let b = 0; b < tracks.length; b += 1) {
         const tb = tracks[b]!;
         if (a === b || ta.shot !== tb.shot || roles[a] !== roles[b] || roles[a] === "unknown") continue;
@@ -476,25 +510,41 @@ export const joinTracks = (input: JoinInput): { tracks: RawTrack[]; roles: strin
         if (gap < 1 || gap > JOIN_SECONDS * input.fps) continue;
         const startB = endOf(input, tb, "start");
         if (startB === null) continue;
-        const seconds = (startB.frame - endA.frame) / input.fps;
-        const carry = Math.min(seconds, JOIN_CARRY);
-        const expected: [number, number] = [endA.at[0] + endA.velocity[0] * carry, endA.at[1] + endA.velocity[1] * carry];
-        const metres = Math.hypot(startB.at[0] - expected[0], startB.at[1] - expected[1]);
+        const near = carriedTo(input, ta, startB.frame, JOIN_CARRY.left);
+        const far = inPicture(input, lastSeen) && inPicture(input, tb.samples[0]!) ? carriedTo(input, ta, startB.frame, JOIN_CARRY.hidden) : near;
+        if (near === null || far === null) continue;
+        const seconds = near.seconds;
+        const metres = toSegment(startB.at, near.at, far.at);
         const allowed = JOIN_BASE + JOIN_SPEED * seconds;
         if (metres > allowed) continue;
-        const cost = metres / allowed;
-        if (best === null || cost < best.cost) best = { a, b, cost, gap, metres };
+        pairs.push({ a, b, cost: metres / allowed, gap, metres });
       }
     }
-    if (best === null) break;
+    // Two tracks that never overlap can both be pieces of the same person; two that do are different people.
+    const together = (one: number, other: number): boolean => {
+      const [p, q] = [seen(tracks[one]!), seen(tracks[other]!)];
+      return p[0]!.frame <= q.at(-1)!.frame && q[0]!.frame <= p.at(-1)!.frame;
+    };
+    const best = pairs
+      .sort((p, q) => p.cost - q.cost)
+      .find(
+        (pair) =>
+          !pairs.some(
+            (rival) =>
+              rival !== pair &&
+              rival.cost < pair.cost + JOIN_MARGIN &&
+              ((rival.a === pair.a && together(rival.b, pair.b)) || (rival.b === pair.b && together(rival.a, pair.a))),
+          ),
+      );
+    if (best === undefined) break;
     const ta = tracks[best.a]!;
     const tb = tracks[best.b]!;
     const kept = seen(ta);
     const fill = gapSamples(input, kept.at(-1)!, tb.samples[0]!);
     joins.push({ kept: ta.id, joined: tb.id, gap: best.gap, metres: Math.round(best.metres * 100) / 100 });
     const joined: RawTrack = { id: ta.id, shot: ta.shot, samples: [...kept, ...fill, ...tb.samples] };
-    tracks = tracks.map((track, index) => (index === best!.a ? joined : track)).filter((_, index) => index !== best!.b);
-    roles = roles.filter((_, index) => index !== best!.b);
+    tracks = tracks.map((track, index) => (index === best.a ? joined : track)).filter((_, index) => index !== best.b);
+    roles = roles.filter((_, index) => index !== best.b);
   }
   return { tracks, roles, joins };
 };

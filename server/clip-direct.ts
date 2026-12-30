@@ -33,7 +33,7 @@ import { spawn } from "node:child_process";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { describeShows, groundDrawings, groundPointsAt, toPitchFor, type DrawingTimes, type GroundDrawing, type SkippedDrawing } from "../shared/clip-drawings3d.js";
+import { describeShows, groundDrawings, groundPointsAt, mappingFor, type DrawingTimes, type GroundDrawing, type SkippedDrawing } from "../shared/clip-drawings3d.js";
 import { clamp, freezesAt, type ClipEdit } from "../shared/clip-edit.js";
 import type { Vec2 } from "../shared/clip-pitch.js";
 import { footageFreezesIn, MAX_SUMMARY, momentBeats, momentFreezes, SAME_INSTANT, sceneFor, type DirectedFrom, type MomentScene, type Scene3d } from "../shared/clip-scene3d.js";
@@ -369,8 +369,8 @@ const insidePolygon = (point: Vec2, polygon: readonly Vec2[]): boolean => {
 };
 
 /** The drawings inside a moment as the 3D carries them, with who they point at, for the agent. */
-export const describeDrawings = (edit: ClipEdit, scene: Scene3d, range: DirectRange, tracking: ClipTracking): DrawingsBrief => {
-  const { drawings, skipped } = groundDrawings(edit, range, toPitchFor(edit, tracking));
+export const describeDrawings = (edit: ClipEdit, scene: Scene3d, range: DirectRange, tracking: ClipTracking, aspect: number): DrawingsBrief => {
+  const { drawings, skipped } = groundDrawings(edit, range, mappingFor(edit, tracking), aspect);
   const times: DrawingTimes = {
     from: range.from,
     to: range.to,
@@ -379,7 +379,7 @@ export const describeDrawings = (edit: ClipEdit, scene: Scene3d, range: DirectRa
   };
   return {
     about:
-      "The person's drawings inside this 3D moment, carried onto the pitch exactly as the 3D draws them (pitch metres on 105 x 68, x from the left goal line, y from the far touchline; times in source seconds). shape: arrow (points tail, [bend,] tip; when `sampled` is true, all points are the sampled curve on the pitch), line, area (outline), circle (centre + radius m), label (where it points). Drawings with no pitch place are listed under skipped with the reason. note: the person's own note on that shape, an instruction to you about it (who, what, what to prove); noteOnScreen: true when it also shows on screen beside the shape.",
+      "The person's drawings inside this 3D moment, carried onto the pitch exactly as the 3D draws them (pitch metres on 105 x 68, x from the left goal line, y from the far touchline; times in source seconds). shape: arrow (points tail, [bend,] tip; when `sampled` is true, all points are the sampled curve on the pitch; when `air` is a number, tail and tip only: a path through the air whose top is `air` metres high, a lofted ball), line, area (outline), circle (centre + radius m), label (where it points). Drawings with no pitch place are listed under skipped with the reason. note: the person's own note on that shape, an instruction to you about it (who, what, what to prove); noteOnScreen: true when it also shows on screen beside the shape.",
     drawings: drawings.map((drawing) => {
       const single = drawing.to - drawing.from <= 0.0015;
       const appear = clamp(drawing.from, range.from, range.to);
@@ -445,7 +445,7 @@ const drawingLines = (brief: DrawingsBrief): string[] => {
             ? `a label at (${key.points[0]!.join(", ")}) m, nearest ${nearWords(drawing.start?.nearest ?? [])}`
             : `from (${drawing.start?.at.join(", ")}) m at ${drawing.start?.t} s, nearest ${nearWords(drawing.start?.nearest ?? [])}, to (${drawing.end?.at.join(", ")}) m, nearest ${nearWords(drawing.end?.nearestWhenItAppears ?? [])} at ${drawing.start?.t} s and ${nearWords(drawing.end?.nearest ?? [])} at ${drawing.end?.t} s`;
     lines.push(
-      `- \`${drawing.id}\`: ${drawing.kind}${drawing.kind !== drawing.shape ? ` (drawn as ${drawing.shape === "area" ? "an area" : `a ${drawing.shape}`})` : ""}${words}, ${drawing.colour}${drawing.dashed ? " dashed" : ""}, ${drawing.plane === "pitch" ? "drawn on the pitch" : "drawn on the screen"}, shows ${drawing.shows}${drawing.keys.length > 1 ? `, moving over ${drawing.keys.length} keyframes` : ""}: ${where}.${noteWords(drawing.note, drawing.noteOnScreen)}`,
+      `- \`${drawing.id}\`: ${drawing.kind}${drawing.kind !== drawing.shape ? ` (drawn as ${drawing.shape === "area" ? "an area" : `a ${drawing.shape}`})` : ""}${words}, ${drawing.colour}${drawing.dashed ? " dashed" : ""}, ${drawing.air !== null ? `in the air (a lofted ball, ${round(drawing.air, 1)} m high at the top)` : drawing.plane === "pitch" ? "drawn on the pitch" : "drawn on the screen"}, shows ${drawing.shows}${drawing.keys.length > 1 ? `, moving over ${drawing.keys.length} keyframes` : ""}: ${where}.${noteWords(drawing.note, drawing.noteOnScreen)}`,
     );
   }
   if (brief.skipped.length > 0) {
@@ -851,7 +851,7 @@ export const createDirectorJobs = (config: DirectorConfig, library: DirectLibrar
       const scene = (await source.readScene3d(id))?.scene ?? { version: 1 as const, clipId: id, moments: [] };
       const summary = summariseTracking(tracking, range);
       await writeFile(join(workspace, "tracking-summary.json"), `${JSON.stringify(summary)}\n`);
-      const drawings = describeDrawings(found.edit, scene, range, tracking);
+      const drawings = describeDrawings(found.edit, scene, range, tracking, tracking.source.width / tracking.source.height);
       await writeFile(join(workspace, "drawings.json"), `${JSON.stringify(drawings, null, 1)}\n`);
       await writeFile(join(workspace, "brief.md"), writeBrief({ clip, edit: found.edit, scene, range, apiOrigin: scope?.apiOrigin ?? config.apiOrigin, tracking, summary, drawings }));
       for (const file of config.formatFiles) await writeFile(join(workspace, basename(file)), await readFile(file, "utf8"));

@@ -29,9 +29,10 @@
  * Pure data and pure functions only: imported by the app and the server.
  */
 
+import { airPeakOf } from "./clip-air.js";
 import { applyEase, attachedAt, clamp, type ClipEdit, type Ease, type EditItem, type ItemKind, type Plane, type Point } from "./clip-edit.js";
 import { groundMappingAt } from "./clip-ground.js";
-import { project, type Mat3, type Vec2 } from "./clip-pitch.js";
+import { project, type Mat3, type PitchMapping, type Vec2 } from "./clip-pitch.js";
 import type { BeatMoment } from "./clip-scene3d.js";
 import type { ClipTracking } from "./clip-tracking.js";
 
@@ -55,6 +56,8 @@ export type GroundDrawing = {
   keys: GroundKey[];
   /** arrow: `keys[].points` is the complete curved path sampled in the picture's own plane (a screen-plane curved arrow); draw it as it is instead of rebuilding a quadratic on the ground. */
   sampled: boolean;
+  /** arrow in the air (shared/clip-air.ts): its highest point in metres, `keys[].points` then hold only the tail and the tip; null for anything on the grass. */
+  air: number | null;
   /** circle: radius in metres. */
   radius: number | null;
   /** chain: markers at its points. */
@@ -87,13 +90,13 @@ const ELLIPSE_POINTS = 48;
 const ARROW_POINTS = 40;
 const SPOTLIGHT_RADIUS = 0.035;
 
-/** A mapping picture -> pitch metres for the frame at a time, or null when nothing maps that frame. */
-export type ToPitchAt = (t: number) => Mat3 | null;
+/** The picture <-> pitch mapping of the frame at a time, or null when nothing maps that frame. */
+export type MappingAt = (t: number) => PitchMapping | null;
 
 /** The standard mapping: the camera of the frame (shared/clip-ground.ts `groundMappingAt`), whatever the drawing's plane. */
-export const toPitchFor = (edit: Pick<ClipEdit, "pitch" | "pitches">, tracking: Pick<ClipTracking, "frames"> | null): ToPitchAt => {
+export const mappingFor = (edit: Pick<ClipEdit, "pitch" | "pitches">, tracking: Pick<ClipTracking, "frames"> | null): MappingAt => {
   const trackings = [tracking];
-  return (t) => groundMappingAt(edit, trackings, t)?.toPitch ?? null;
+  return (t) => groundMappingAt(edit, trackings, t);
 };
 
 /** Whether a drawing's span reaches into [from, to]; a zero-length drawing counts when its moment is inside. */
@@ -237,7 +240,9 @@ const shapeOf = (item: EditItem): GroundShape | null => {
 export const groundDrawings = (
   edit: Pick<ClipEdit, "items" | "time">,
   range: { from: number; to: number },
-  toPitchAt: ToPitchAt,
+  mappingAt: MappingAt,
+  /** The footage's width / height. */
+  aspect: number,
 ): { drawings: GroundDrawing[]; skipped: SkippedDrawing[] } => {
   const drawings: GroundDrawing[] = [];
   const skipped: SkippedDrawing[] = [];
@@ -253,16 +258,18 @@ export const groundDrawings = (
     const keys: GroundKey[] = [];
     let radius: number | null = null;
     let sampled = false;
+    const air = airPeakOf(item, mappingAt, aspect);
     let problem: string | null = null;
     for (const key of [...item.keyframes].sort((a, b) => a.t - b.t)) {
       // The picture the person drew on: the frame at the keyframe, inside the drawing's own span.
       const at = clamp(key.t, item.from, item.to);
-      const toPitch = toPitchAt(at);
-      if (toPitch === null) {
+      const toPitch = mappingAt(at)?.toPitch;
+      if (toPitch === undefined) {
         problem = `the picture at ${Math.round(at * 100) / 100} s is not calibrated on the pitch (no pitch calibration and no tracked camera there)`;
         break;
       }
-      const converted = convertKey(item, key.points, toPitch);
+      // An arrow in the air stands on the grass at its two ends only.
+      const converted = convertKey(item, air === null ? key.points : [key.points[0]!, key.points[key.points.length - 1]!], toPitch);
       if ("reason" in converted) {
         problem = converted.reason;
         break;
@@ -286,6 +293,7 @@ export const groundDrawings = (
       attached: attachedAt(edit, item),
       keys,
       sampled,
+      air,
       radius,
       markers: item.kind === "chain",
       colour: item.style.color,

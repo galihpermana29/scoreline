@@ -78,7 +78,7 @@ What a moment says (story, camera, corrections) and how it is drawn are separate
 - The broadcast camera in 3D and picture rays: `shared/clip-camera3d.ts`.
 - Players as data (spots, facing, gait, kicks): `shared/clip-players.ts`.
 - The ball (keys, flights, touches, physics): `shared/clip-ball.ts`.
-- The person's drawings placed on the 3D pitch: `shared/clip-drawings3d.ts`.
+- The person's drawings placed on the 3D pitch: `shared/clip-drawings3d.ts`; an arrow in the air: `shared/clip-air.ts`.
 - Grass colour and mowing stripes measured from the footage: `shared/clip-grass.ts`, `server/clip-grass.ts`.
 
 **The look (drawing).**
