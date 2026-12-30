@@ -1,12 +1,19 @@
 import { isEmptyFeedAnswer, parseFeed, type RawFeed } from "../shared/feed";
+import {
+  bodySignatureSpec,
+  parseBodySignature,
+  signedPath,
+  type BodySignatureSpec,
+} from "../shared/body-signature";
 
 /**
  * Server-side access to the source network: host discovery and the feed
  * fetch. Not a Convex function module - plain helpers the cron actions share.
- * The path and parameters are the client's (FEED_PATH, language=8, stream=false).
+ * The path and parameters are the client's (FEED_PATH, language=8, stream=false);
+ * the data host's signing token is minted the same way the web client does.
  */
 
-export const FEED_PATH = "/sfver%3Ctoken%3E/api/match/live";
+export const FEED_PATH = "/api/match/live";
 const LANGUAGE = 8;
 const REQUEST_TIMEOUT_MS = 12_000;
 
@@ -59,6 +66,44 @@ export const discoverHosts = async (): Promise<string[] | null> => {
   return null;
 };
 
+/** Signature tokens stay fresh for this long before a new one is minted. */
+const BODY_SIGNATURE_TTL_MS = 10 * 60 * 1000;
+const bodySignatures = new Map<string, { token: string; at: number }>();
+
+const signatureKey = (spec: BodySignatureSpec): string => `${spec.path}?${spec.query}`;
+
+/** Mints one signing token, trying the hosts in order; a 423 later re-mints. */
+const getBodySignature = async (
+  hosts: readonly string[],
+  spec: BodySignatureSpec,
+  fresh = false,
+): Promise<string> => {
+  const key = signatureKey(spec);
+  if (!fresh) {
+    const cached = bodySignatures.get(key);
+    if (cached !== undefined && Date.now() - cached.at < BODY_SIGNATURE_TTL_MS) return cached.token;
+  } else {
+    bodySignatures.delete(key);
+  }
+  let lastError = "No data host configured.";
+  for (const host of hosts) {
+    try {
+      const response = await fetch(`https://${host}${spec.path}?${spec.query}`, {
+        headers: BROWSER_HEADERS,
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+      if (!response.ok) throw new Error(`answered ${response.status}`);
+      const token = parseBodySignature(new Uint8Array(await response.arrayBuffer()), spec.code);
+      if (token === null) throw new Error(`carried no code ${spec.code}`);
+      bodySignatures.set(key, { token, at: Date.now() });
+      return token;
+    } catch (error) {
+      lastError = `${host}: ${error instanceof Error ? error.message : String(error)}`;
+    }
+  }
+  throw new Error(lastError);
+};
+
 export type FeedResult =
   | { kind: "data"; feed: RawFeed; host: string }
   | { kind: "empty"; host: string }
@@ -69,15 +114,35 @@ export type FeedResult =
  * - 200 with a protobuf content type is data.
  * - 499 with an empty PBMatchLiveResp is "no data for this sport right now": not a failure.
  * - anything else (connection error, non-protobuf answer, other status) fails over to the next host.
+ * A 423 (token rotated or expired) re-mints once and retries the same host.
  */
 export const fetchFeed = async (hosts: readonly string[], sportType: number): Promise<FeedResult> => {
+  const query = `sportType=${sportType}&language=${LANGUAGE}&stream=false`;
+  const spec = bodySignatureSpec(FEED_PATH, query);
+  let signature: string | null = null;
+  if (spec !== null) {
+    try {
+      signature = await getBodySignature(hosts, spec);
+    } catch (error) {
+      return { kind: "failed", error: error instanceof Error ? error.message : String(error) };
+    }
+  }
   let lastError = "No feed host configured.";
   for (const host of hosts) {
     try {
-      const response = await fetch(`https://${host}${FEED_PATH}?sportType=${sportType}&language=${LANGUAGE}&stream=false`, {
-        headers: BROWSER_HEADERS,
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      });
+      const request = async (token: string | null) => {
+        const path = token === null ? FEED_PATH : signedPath(token, FEED_PATH);
+        return fetch(`https://${host}${path}?${query}`, {
+          headers: BROWSER_HEADERS,
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        });
+      };
+      let response = await request(signature);
+      if (response.status === 423 && spec !== null) {
+        await response.body?.cancel().catch(() => undefined);
+        signature = await getBodySignature(hosts, spec, true);
+        response = await request(signature);
+      }
       const type = response.headers.get("content-type") ?? "";
       if (response.status === 200 && type.includes("protobuf")) {
         return { kind: "data", feed: parseFeed(new Uint8Array(await response.arrayBuffer())), host };
