@@ -99,12 +99,14 @@ export type TrackSample = {
 };
 
 export type Track = {
+  /** Unique in the document, and kept when a stretch is tracked again (server/tracking/merge.ts). */
   id: number;
   role: TrackRole;
   /** Share of the track's frames whose colour voted for `role` (0..1). */
   roleConfidence: number;
   /** The median torso colour, #rrggbb. */
   colour: string;
+  /** The shot of its first sample. */
   shot: number;
   firstFrame: number;
   lastFrame: number;
@@ -153,6 +155,11 @@ export type ClipTracking = {
   /** The two teams' torso colours (#rrggbb); "team-a" is the team with more tracked players. */
   teams: { "team-a": string | null; "team-b": string | null };
   tracks: Track[];
+  /**
+   * The highest track id this clip ever used, written once a stretch was tracked again (ticket scl-hyt.1): ids no
+   * track has any more are never given to someone else, because the 3D scene may still name them.
+   */
+  lastTrackId?: number;
   ball: { samples: BallSample[]; note: string };
 };
 

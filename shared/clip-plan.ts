@@ -8,6 +8,7 @@
 
 import type { RenderDocument } from "./clip-edited-notes.js";
 import type { Fps3d, Resolution } from "./clip-render-options.js";
+import type { MissingPlayer } from "./clip-scene3d-tracks.js";
 import type { TimeRange } from "./clip-tracking.js";
 
 /**
@@ -29,6 +30,8 @@ export type MomentPlan = {
   calibration: PlanStep;
   tracking: PlanStep;
   direction: PlanStep;
+  /** The players its story names that the tracking does not have when the story uses them (ticket scl-hyt.1); never stops a render. */
+  missing: MissingPlayer[];
 };
 
 /** A render at each 3D frame rate, for each video; a draft is null when the clip has none. */
@@ -46,6 +49,13 @@ export type ClipPlan = {
 /** The plan of one 3D moment, or undefined when the saved clip edit does not have it (a change not saved yet). */
 export const momentPlanOf = (plan: ClipPlan | null, moment: TimeRange): MomentPlan | undefined =>
   plan?.moments.find((candidate) => Math.abs(candidate.from - moment.from) < 1e-3 && Math.abs(candidate.to - moment.to) < 1e-3);
+
+/** A missing player as the warning names them: "Man Utd 2 (#56)", or "Player #56" without a name. */
+export const missingName = ({ name, track }: MissingPlayer): string => (name === null ? `Player #${track}` : `${name} (#${track})`);
+
+/** What the edited video leaves out (or may add) because of a missing player, as one sentence. */
+export const missingEffect = ({ lost, extra }: MissingPlayer): string =>
+  [lost.length > 0 ? `Will not show: ${lost.join(", ")}.` : null, extra].filter((part) => part !== null).join(" ");
 
 const CHANGED_NAMES: Record<RenderDocument, string> = {
   edit: "the clip edit",

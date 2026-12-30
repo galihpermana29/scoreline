@@ -1,19 +1,26 @@
 /**
- * Merges a range tracking (one 3D moment plus its margin, ticket
- * scl-99s.2) into a clip's existing tracking document: everything the old
- * document measured inside the new stretch is replaced, everything outside
- * it stays. `ranges` lists what is covered afterwards (absent = the whole
- * clip, as a whole-clip run writes).
+ * Merges a new tracking of a clip into its existing tracking document. A
+ * run over one stretch (a 3D moment plus its margin, ticket scl-99s.2)
+ * replaces everything measured inside the stretch and keeps everything
+ * outside it; `ranges` lists what is covered afterwards. A whole-clip run
+ * replaces it all (absent `ranges`).
  *
- * Ids never collide: the new run's track ids are moved above the old ones.
- * An old shot (or track) the new stretch cuts through is split in two at
- * it, so shots never overlap and no track jumps over the stretch; the
- * after-half of a split track gets a fresh id above all others.
- * Team labels stay consistent: the new run's "team-a"/"team-b" are swapped
- * when its kit colours match the old document's the other way round.
+ * People keep their track ids (ticket scl-hyt.1): the new tracks are matched
+ * to the old ones on the frames both measured (server/tracking/match.ts)
+ * before anything old is dropped, and a match takes the old id. A track that
+ * also lived outside the stretch is then one track again with its new part,
+ * unless a cut lies between them. A new track without a match gets an id no
+ * track of this clip ever had.
+ *
+ * An old shot the stretch cuts through is split in two at it, so shots never
+ * overlap. Team labels stay consistent: the new run's "team-a"/"team-b" are
+ * swapped when its kit colours match the old document's the other way round.
  */
 
-import type { ClipTracking, Shot, TrackRole } from "../../shared/clip-tracking.js";
+import { highestNamedTrack } from "../../shared/clip-scene3d-tracks.js";
+import type { MomentScene } from "../../shared/clip-scene3d.js";
+import type { ClipTracking, Shot, Track, TrackRole } from "../../shared/clip-tracking.js";
+import { matchTracks, type Matched } from "./match.js";
 
 type Range = { from: number; to: number };
 
@@ -49,17 +56,56 @@ const coverAfter = (ranges: Range[], cut: Range): Range[] => {
   return joined.map((range) => ({ from: r2(range.from), to: r2(range.to) }));
 };
 
-export const mergeTracking = (old: ClipTracking | null, next: ClipTracking): ClipTracking => {
+/** The tracks with their new samples and their parts outside the stretch, under stable ids. */
+const joinedTracks = (old: readonly Track[], next: readonly Track[], matches: ReadonlyMap<number, number>, outside: (f: number) => boolean, cutFrames: readonly number[], firstFree: number): Track[] => {
+  let free = firstFree;
+  const cutBetween = (a: number, b: number): boolean => cutFrames.some((cut) => cut > a && cut <= b);
+  const built = (base: Track, id: number, samples: Track["samples"]): Track => ({ ...base, id, samples, firstFrame: samples[0]!.f, lastFrame: samples[samples.length - 1]!.f });
+  const continued = new Map([...matches].map(([id, before]) => [before, next.find((track) => track.id === id)!]));
+  const out: Track[] = [];
+  for (const track of old) {
+    const now = continued.get(track.id);
+    const kept = track.samples.filter((sample) => outside(sample.f));
+    // Role and colour come from the part that saw more of the person.
+    const base = now === undefined || kept.length > now.samples.length ? track : now;
+    const samples = now === undefined ? kept : [...kept, ...now.samples].sort((a, b) => a.f - b.f);
+    const pieces: Track["samples"][] = [];
+    for (const sample of samples) {
+      const piece = pieces[pieces.length - 1];
+      if (piece === undefined || cutBetween(piece[piece.length - 1]!.f, sample.f)) pieces.push([sample]);
+      else piece.push(sample);
+    }
+    // Across a cut nobody is followed: the piece just measured keeps the id (else the first one), any other gets a new one.
+    const keeps = now === undefined ? pieces[0] : pieces.find((piece) => piece.some((sample) => sample.f === now.firstFrame));
+    for (const piece of pieces) out.push(built(piece === keeps ? base : track, piece === keeps ? track.id : free++, piece));
+  }
+  for (const track of next) if (!matches.has(track.id)) out.push({ ...track, id: free++ });
+  return out.sort((a, b) => a.id - b.id);
+};
+
+/** `scene`: the entries of the clip's 3D scene: the tracks they join as one person, and the ids they still name. */
+export const mergeTracking = (old: ClipTracking | null, next: ClipTracking, scene: readonly MomentScene[] = []): ClipTracking => {
+  // The highest id this clip ever gave: one the story still names must never come back as someone else.
+  const highest = (...known: ClipTracking[]): number => Math.max(highestNamedTrack(scene), ...known.map((doc) => Math.max(doc.lastTrackId ?? 0, ...doc.tracks.map((track) => track.id))));
+  if (old === null || old.clipId !== next.clipId) {
+    // Nothing to match with. A story left from a tracking that is gone must not land on whoever gets its numbers now.
+    const named = highestNamedTrack(scene);
+    return named === 0 ? next : { ...next, tracks: next.tracks.map((track) => ({ ...track, id: track.id + named })) };
+  }
+  const comparable = old.analysis.fps === next.analysis.fps;
+  const matched: Matched = comparable ? matchTracks(old.tracks, next.tracks, scene) : { tracks: next.tracks, ids: new Map() };
   const range = next.ranges?.[0];
-  if (old === null || range === undefined || old.analysis.fps !== next.analysis.fps || old.clipId !== next.clipId) return next;
+  if (range === undefined || !comparable) {
+    const tracks = joinedTracks(old.tracks, matched.tracks, matched.ids, () => false, [], highest(old) + 1);
+    return { ...next, tracks, lastTrackId: highest(old, { ...next, tracks }) };
+  }
   const fps = next.analysis.fps;
   const lo = Math.round(range.from * fps);
   const hi = Math.round(range.to * fps);
   const outside = (f: number) => f < lo || f > hi;
 
   // ---- the old document, minus the new stretch ----
-  // A shot the new stretch cuts through becomes two shots (before and after it), and so does a
-  // track that lived on both sides: a shot and a track never jump over the replaced stretch.
+  // A shot the new stretch cuts through becomes two shots (before and after it): each keeps the calibrations it was measured with.
   const oldFrames = old.frames.filter((frame) => outside(frame.i));
   const side = (f: number): 0 | 1 => (f < lo ? 0 : 1);
   const partKey = (shot: number, part: 0 | 1) => `${shot}|${part}`;
@@ -91,23 +137,6 @@ export const mergeTracking = (old: ClipTracking | null, next: ClipTracking): Cli
   const shots: Shot[] = slots.map((slot, index) => slot.make(index));
   const oldShotOf = (shot: number, f: number) => shotIndex.get(`old:${partKey(shot, side(f))}`) ?? 0;
 
-  // The new run's ids move above the old ones; the after-halves of split tracks go above both.
-  const idShift = Math.max(0, ...old.tracks.map((track) => track.id)) + 1;
-  let spare = Math.max(idShift, ...next.tracks.map((track) => track.id + idShift + 1));
-  const oldTracks = old.tracks.flatMap((track) => {
-    const halves = ([0, 1] as const)
-      .map((part) => track.samples.filter((sample) => outside(sample.f) && side(sample.f) === part))
-      .filter((samples) => samples.length > 0);
-    return halves.map((samples, index) => ({
-      ...track,
-      id: index === 0 ? track.id : spare++,
-      samples,
-      firstFrame: samples[0]!.f,
-      lastFrame: samples.at(-1)!.f,
-      shot: oldShotOf(track.shot, samples[0]!.f),
-    }));
-  });
-
   // ---- team labels: keep the old document's meaning of team-a / team-b ----
   const oa = hexToRgb(old.teams["team-a"]);
   const ob = hexToRgb(old.teams["team-b"]);
@@ -116,11 +145,23 @@ export const mergeTracking = (old: ClipTracking | null, next: ClipTracking): Cli
   const swap = oa !== null && ob !== null && na !== null && nb !== null && distance(na, ob) + distance(nb, oa) < distance(na, oa) + distance(nb, ob);
   const role = (value: TrackRole): TrackRole => (!swap ? value : value === "team-a" ? "team-b" : value === "team-b" ? "team-a" : value);
 
+  // A cut on the stretch's first frame can only be seen from the frame before it, which the new run may not have read.
+  const newCuts = new Set(next.cuts.map((cut) => Math.round(cut * fps)));
+  const keepsCut = (f: number): boolean => outside(f) || (f === lo && !newCuts.has(f));
+  const cuts = [...old.cuts.filter((cut) => keepsCut(Math.round(cut * fps))), ...next.cuts].sort((a, b) => a - b);
   const newShot = (shot: number) => shotIndex.get(`new:${shot}`) ?? 0;
   const frames = [...oldFrames.map((frame) => ({ ...frame, shot: oldShotOf(frame.shot, frame.i) })), ...next.frames.map((frame) => ({ ...frame, shot: newShot(frame.shot) }))].sort(
     (a, b) => a.i - b.i,
   );
-  const tracks = [...oldTracks, ...next.tracks.map((track) => ({ ...track, id: track.id + idShift, role: role(track.role), shot: newShot(track.shot) }))];
+  const shotAt = new Map(frames.map((frame) => [frame.i, frame.shot]));
+  const tracks = joinedTracks(
+    old.tracks,
+    matched.tracks.map((track) => ({ ...track, role: role(track.role) })),
+    matched.ids,
+    outside,
+    cuts.map((cut) => Math.round(cut * fps)),
+    highest(old) + 1,
+  ).map((track) => ({ ...track, shot: shotAt.get(track.firstFrame) ?? track.shot }));
   const ballSamples = [...old.ball.samples.filter((sample) => outside(sample.f)), ...next.ball.samples].sort((a, b) => a.f - b.f);
   const detected = ballSamples.filter((sample) => sample.source === "detected").length;
   const calibrations = [...old.analysis.calibrations.filter((calibration) => !next.analysis.calibrations.some((other) => other.at === calibration.at)), ...next.analysis.calibrations].sort(
@@ -131,11 +172,12 @@ export const mergeTracking = (old: ClipTracking | null, next: ClipTracking): Cli
     ...next,
     analysis: { ...next.analysis, frames: frames.length, calibrations },
     ranges: coverAfter(covered, range),
-    cuts: [...old.cuts.filter((cut) => outside(Math.round(cut * fps))), ...next.cuts].sort((a, b) => a - b),
+    cuts,
     shots,
     frames,
     teams: oa !== null && ob !== null ? old.teams : next.teams,
     tracks,
+    lastTrackId: Math.max(highest(old), ...tracks.map((track) => track.id)),
     ball: {
       samples: ballSamples,
       note:

@@ -72,6 +72,7 @@ The same as the clip edit (`docs/clip-edit-format.md`):
 | `frames` | One entry per analysis frame: its shot and homographies (see "Camera"). |
 | `teams` | The two teams' kit colours: `{"team-a": "#rrggbb", "team-b": "#rrggbb"}` (null when no teams could be told apart). |
 | `tracks` | Every person followed through the clip (see "Tracks"). |
+| `lastTrackId` | The highest track id this clip ever used, written once a stretch was tracked again. An id that no track has any more is never given to someone else. |
 | `ball` | The ball's positions and a note on how much of it was found (see "Ball"). |
 
 ### Shots
@@ -149,12 +150,13 @@ Without it the moment plays as footage.
 
 | Field | Meaning |
 |---|---|
-| `id` | Unique in the document. Stable for as long as the tracker could follow the person; a new id after a long occlusion or a cut. |
+| `id` | Unique in the document. Stable for as long as the tracker could follow the person; a new id after a long occlusion or a cut. Kept when a stretch is tracked again (see "Tracking a stretch again"). |
 | `role` | `"team-a"`, `"team-b"`, `"referee"`, `"keeper"` or `"unknown"`. |
 | `roleConfidence` | The share of the track's frames whose own shirt colour agreed with `role` (0 to 1). |
 | `colour` | The track's median shirt colour. |
-| `shot`, `firstFrame`, `lastFrame` | Where the track lives. |
-| `samples` | One per frame the track covers, in frame order. |
+| `shot` | The shot of the track's first sample. |
+| `firstFrame`, `lastFrame` | Its first and last frame. |
+| `samples` | One per frame the track covers, in frame order. Frames can be missing in between: a player who was not found again in a stretch tracked anew keeps their samples on both sides of it. |
 
 A sample:
 
@@ -168,6 +170,34 @@ A sample:
 | `pitchRaw` | `foot` through the frame's `toPitch`, in metres. Null in uncalibrated frames. |
 | `pitch` | `pitchRaw` smoothed over time (a 5-frame median, then a 7-frame mean, within runs of consecutive calibrated frames): use this one for positions, distances and speeds. |
 | `predicted` | `true` when the person was not detected in this frame and the tracker carried them on its prediction: hidden behind another player, out of the picture, or after the last detection when the shot or the analysed stretch ends first. Predicted samples have a `pitch` like detected ones, so the 3D keeps drawing the person. |
+
+#### Tracking a stretch again
+
+A new run numbers its people from 1, so its tracks are matched to the clip's existing ones before anything old is dropped, and a match keeps the old id (`server/tracking/match.ts`, called where every run is stored, whichever machine measured it).
+The 3D scene then needs no change: it is never written by a Track.
+
+Both runs look at the same pixels, so a person has the same box in both.
+The rules, on the frames of the stretch where both tracks were detected (predicted samples do not count):
+
+| Rule | Value |
+|---|---|
+| A frame agrees when the boxes overlap (intersection over union) by at least | 0.5 |
+| Agreeing frames a match needs | 5 |
+| Share of the shared frames that must agree | 60% |
+| Lead over the next best candidate of either track | 1.5 times its agreeing frames |
+
+- Matches are one-to-one, by the best total over the whole stretch.
+- Tracks the 3D scene joins as one person (`corrections.merge`) are not each other's rivals.
+  When the new run follows that person in one piece, the piece takes the id the scene keeps them under.
+- A matched track keeps the id only while it is that person.
+  From where it sits on somebody else's old boxes for 3 frames or more, one of the two runs swapped two people at a collision, and the boxes cannot say which.
+  That part becomes a track of its own: under the other person's old id when nobody else continues it (the new run joined what the old one kept apart), else under a new id, drawn without a name.
+- Anyone else gets a new id, above every id the clip ever used.
+  An unmatched player is better than a wrong name.
+
+A matched track that also lived outside the stretch is one track again with its new part, unless a cut lies between them; then the part just measured keeps the id.
+
+The players the scene names but the tracking no longer has are listed by `GET /api/clips/<id>/plan` (`docs/clip-scene3d-format.md`, "Missing players").
 
 How it is measured:
 

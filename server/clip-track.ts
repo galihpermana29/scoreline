@@ -20,6 +20,7 @@
 import { readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ClipEdit } from "../shared/clip-edit.js";
+import type { Scene3d } from "../shared/clip-scene3d.js";
 import type { ClipTracking } from "../shared/clip-tracking.js";
 import { mergeTracking } from "./tracking/merge.js";
 import { startJobProcess, type JobProcess } from "./job-process.js";
@@ -57,6 +58,8 @@ export type TrackStart =
 
 export type TrackLibrary = {
   readEdit: (id: string) => Promise<{ edit: ClipEdit; saved: boolean } | null>;
+  /** The clip's 3D scene, so tracking again keeps the players it names. */
+  readScene3d: (id: string) => Promise<{ scene: Scene3d } | null>;
   videoPath: (id: string) => string;
   trackingPath: (id: string) => string;
 };
@@ -76,27 +79,24 @@ export const trackingPartPath = (libraryDir: string, id: string, pid: number): s
 
 /**
  * Stores a measured tracking as the clip's `<id>.tracking.json`, exactly as
- * every Track does whichever machine measured it: a stretch is merged into
- * the clip's existing tracking, the document is written as a hidden part
- * file and renamed into place, so a reader never sees half a document.
+ * every Track does whichever machine measured it: it is merged into the
+ * clip's existing tracking, where every player it can match keeps their
+ * track id, the document is written as a hidden part file and renamed into
+ * place, so a reader never sees half a document.
  */
 export const storeTracking = async (
   config: TrackerConfig,
   library: TrackLibrary,
   id: string,
   measured: ClipTracking,
-  range: TrackRange | undefined,
 ): Promise<TrackResult> => {
   const part = trackingPartPath(config.libraryDir, id, process.pid);
   try {
-    let tracking = measured;
-    if (range !== undefined) {
-      const old = await readFile(library.trackingPath(id), "utf8").then(
-        (text) => JSON.parse(text) as ClipTracking,
-        () => null,
-      );
-      tracking = mergeTracking(old, measured);
-    }
+    const old = await readFile(library.trackingPath(id), "utf8").then(
+      (text) => JSON.parse(text) as ClipTracking,
+      () => null,
+    );
+    const tracking = mergeTracking(old, measured, (await library.readScene3d(id))?.scene.moments ?? []);
     await writeFile(part, JSON.stringify(tracking));
     await rename(part, library.trackingPath(id));
     return {
@@ -137,7 +137,7 @@ export const runTracking = async (
     edit: found.saved ? found.edit : null,
     ...hooks,
   });
-  return storeTracking(config, library, id, measured, hooks.range);
+  return storeTracking(config, library, id, measured);
 };
 
 export const createTrackingJobs = (config: TrackerConfig, library: TrackLibrary, macWorkers: TrackWorkerHub | null = null) => {
@@ -194,7 +194,7 @@ export const createTrackingJobs = (config: TrackerConfig, library: TrackLibrary,
     const child =
       where === "mac" && macWorkers !== null
         ? macWorkers.dispatch<TrackResult>({ kind: "track", clipId: id, range: range ?? null, edit: found.saved ? found.edit : null }, progress, (measured) =>
-            storeTracking(config, library, id, measured, range),
+            storeTracking(config, library, id, measured),
           )
         : startJobProcess<TrackResult>({ kind: "track", config, id, range: range ?? null }, (message) => {
             if (message.type === "progress") progress(message.progress, message.stage);

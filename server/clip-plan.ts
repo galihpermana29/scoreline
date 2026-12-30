@@ -18,8 +18,9 @@ import type { PitchCalibration } from "../shared/clip-pitch.js";
 import { changedWords, type ClipPlan, type MomentPlan, type PlanStep, type RenderPlan } from "../shared/clip-plan.js";
 import { drawnFps3d, FPS_3D_VALUES, type Fps3d, type RenderOptions, type Resolution } from "../shared/clip-render-options.js";
 import { hasStory, sceneFor, storyRange, storySpansMoment, type MomentScene, type Scene3d } from "../shared/clip-scene3d.js";
+import { missingPlayers, type TrackSpans } from "../shared/clip-scene3d-tracks.js";
 import { buildTimeline } from "../shared/clip-timeline.js";
-import { hasPitchCamera, MOMENT_LEAD, MOMENT_MARGIN, pitchCameraRanges, type ClipTracking, type TimeRange } from "../shared/clip-tracking.js";
+import { hasPitchCamera, MOMENT_LEAD, MOMENT_MARGIN, pitchCameraRanges, type ClipTracking, type TimeRange, type Track } from "../shared/clip-tracking.js";
 import type { EditedVideo } from "./clip-library.js";
 import { calibrationFingerprint, reachingCalibrations } from "./tracking/calibrations.js";
 
@@ -35,12 +36,26 @@ export type TrackingDigest = {
   /** The stretches with a measured pitch camera. */
   cameras: TimeRange[];
   cuts: number[];
+  /** Where every tracked person has a pitch position. */
+  tracks: TrackSpans[];
   shots: {
     from: number;
     to: number;
     /** The calibrations reached for there; `fingerprint` null in trackings that did not record it. */
     calibrations: { at: number | null; fingerprint: string | null; anchors: boolean }[];
   }[];
+};
+
+/** The stretches of a track the 3D can draw: runs of consecutive frames with a pitch position. */
+const drawnSpans = (track: Track, fps: number): TimeRange[] => {
+  const runs: { first: number; last: number }[] = [];
+  for (const { f, pitch } of track.samples) {
+    if (pitch === null) continue;
+    const open = runs[runs.length - 1];
+    if (open !== undefined && f === open.last + 1) open.last = f;
+    else runs.push({ first: f, last: f });
+  }
+  return runs.map(({ first, last }) => ({ from: first / fps, to: last / fps }));
 };
 
 const sameAt = (a: number | null, b: number | null): boolean => (a === null || b === null ? a === b : Math.abs(a - b) < 1e-3);
@@ -55,6 +70,7 @@ export const digestTracking = (tracking: ClipTracking): TrackingDigest => {
     ranges: tracking.ranges ?? [{ from: 0, to: duration }],
     cameras: pitchCameraRanges(tracking),
     cuts: tracking.cuts,
+    tracks: tracking.tracks.map((track) => ({ id: track.id, spans: drawnSpans(track, fps) })),
     shots: tracking.shots.map((shot) => ({
       from: shot.firstFrame / fps,
       to: shot.lastFrame / fps,
@@ -199,11 +215,13 @@ export const planClip = (input: {
   const moments = moments3dOf(edit).map((moment, index): MomentPlan => {
     const range = { from: moment.from, to: moment.to };
     const steps = planTracking(edit, tracking, range);
+    const entry = sceneFor(scene, range);
     return {
       ...range,
       shows: shown.has(index) ? "3d" : moment.to <= edit.trim.start || moment.from >= edit.trim.end ? "outside" : "footage",
       ...steps,
-      direction: planDirection(edit, sceneFor(scene, range), range, steps.calibration.state === "ready"),
+      direction: planDirection(edit, entry, range, steps.calibration.state === "ready"),
+      missing: missingPlayers(entry, range, tracking?.tracks ?? [], cameras),
     };
   });
   const waiting = moments.some((moment) => moment.shows !== "outside" && (moment.tracking.state === "needed" || moment.direction.state === "needed"));

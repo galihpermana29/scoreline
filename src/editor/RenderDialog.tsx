@@ -7,6 +7,7 @@ import { editedWatchUrl, type RenderStatus } from "../api/clips";
 import { Icon } from "../components/icons";
 import { isBackKey } from "../lib/tvnav";
 import { Segmented } from "./Inspector";
+import { MissingList } from "./MissingPlayers";
 import { formatTime } from "./Timeline";
 
 /**
@@ -153,6 +154,7 @@ const Moments = ({ moments, onCalibrate }: { moments: MomentPlan[]; onCalibrate:
               <Step name="Track" step={moment.tracking} />
               <Step name="Agent" step={moment.direction} />
             </ul>
+            {moment.missing.length > 0 ? <MissingList missing={moment.missing} /> : null}
             {moment.calibration.state === "needed" ? (
               <button type="button" className="ce-plan-link" onClick={() => onCalibrate(moment)}>
                 Calibrate this moment

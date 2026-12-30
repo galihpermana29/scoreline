@@ -426,6 +426,7 @@ Every step is `{state, reason}`: `ready`, `needed`, `optional` (worth running ag
   `tracking` follows "When a moment needs tracking" in `docs/clip-tracking-format.md`.
   `direction` is `needed` without a story, which is anything in the scene entry a person does not set in the editor (its range, look, players, shots, identities, ball, overlays and grass).
   It is `optional` when the notes or drawings changed since the agent ran, or when the story does not cover the whole moment.
+  `missing` lists the players its story names that the tracking does not have ("Missing players" in `docs/clip-scene3d-format.md`).
 - `render`: `full` and `draft` (null without a draft), each with a step for a 3D rate of `30` and of `50`.
   A render is needed when the video was never made, is out of date, was drawn at another 3D rate, or when a moment above still needs a step.
 - `cameras`: the stretches with a measured pitch camera, which decide what plays in 3D.

@@ -32,6 +32,7 @@ import { NO_CALIBRATION_UI, type CalibrationUi } from "./calibrate";
 import { addCalibrationAt, addKeyframeAt, calibrationRefs, duplicateItem, removeTimeEffect, updateItem, useEditState, withoutCalibration, type Selection } from "./editState";
 import { Inspector, Swatches } from "./Inspector";
 import { FreeCamera } from "./freeCamera";
+import { MissingBar } from "./MissingPlayers";
 import { RenderControl } from "./RenderControl";
 import { freeTime, MIN_GAP, pairRanges, rangeKey, withCustomAngle, type Range } from "./povs";
 import { flightNeeds, FLIGHT_HINTS, flightSetMessage, inAirStretch, KICK_TOUCH, refusalMessage, SAME_KEY, settleAir, TOUCH_HEIGHT, withKeyAir, withKeyAt, touchMessage, withKeyToucher, withoutPart, withStretch, type BallPart, type BallPick } from "./ball";
@@ -912,6 +913,14 @@ export const ClipEditor = ({ clip, initial, initialPlan }: { clip: LibraryClip; 
     const added = addCalibrationAt(doc, t, clipAspect);
     if (added !== null) change(added.doc, { selection: { kind: "pitch", ref: added.ref } });
   };
+  /** The missing-player warning's button: the moment's own panel, with the playhead in it. */
+  const openMoment = (moment: Range) => {
+    const index = doc.time.findIndex((effect) => effect.kind === "3d" && Math.abs(effect.from - moment.from) < 1e-3 && Math.abs(effect.to - moment.to) < 1e-3);
+    if (index < 0) return;
+    clock.pause();
+    if (at < moment.from || at > moment.to) clock.seekSource(round3(moment.from));
+    select({ kind: "time", index });
+  };
   const seekOutput = useCallback((output: number) => clock.seekOutput(output), [clock]);
   // A drawing placed on the footage inside a 3D moment: back to Select, so the 3D shows again with it on the grass.
   const onPlaced = useCallback(() => {
@@ -1053,6 +1062,7 @@ export const ClipEditor = ({ clip, initial, initialPlan }: { clip: LibraryClip; 
       </nav>
 
       <main className="ce-main">
+        <MissingBar plan={plan} onOpen={openMoment} />
         <div className="ce-stage-wrap" ref={wrapRef}>
           <Stage
             doc={doc}

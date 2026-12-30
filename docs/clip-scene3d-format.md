@@ -60,7 +60,20 @@ Deleting the clip stops its run and deletes its workspaces.
 - Pitch points are metres on a 105 x 68 pitch: `x` from the left goal line, `y` from the far touchline (the same as the clip edit's pitch and the tracking's `pitch` positions).
 - Track ids are the `id`s of the clip's tracking (`tracks[].id`).
   Read the tracking first: `GET /api/clips/<id>/tracking?from=<from>&to=<to>` answers only that stretch (plus two seconds before and one after).
-  Tracking a moment again gives its people new track ids, so a moment's entry must be re-checked against the new tracking after every Track.
+  Tracking a moment again keeps the ids of everyone it can match (`docs/clip-tracking-format.md`, "Tracking a stretch again").
+  A player it could not match is reported as missing (see "Missing players").
+
+## Missing players
+
+A story can name a track the tracking does not have: a player who could not be matched when the moment was tracked again, or an id typed wrong.
+The server checks every use of a track in the saved entry against the saved tracking (`shared/clip-scene3d-tracks.ts`): identities, events (`by`, `to`), callouts, rings, measurements, marks, shot targets, and the corrections `merge`, `hide`, `ballWith` and a touch key's `by`.
+The track must exist and have pitch positions for at least half of the time the entry uses it (an identity without times and a pass's receiver: at any time in the moment).
+Times outside the moment, or without a measured pitch camera, are not checked: nothing is drawn there whoever is named.
+
+`GET /api/clips/<id>/plan` lists them per moment as `missing: [{track, name, lost, extra}]`: `name` is the entry's label or shirt number (or null), `lost` what will not show, and `extra` what a `hide` or `merge` without its track may cause.
+A merged track that is gone is fine while the person it was joined to is there for the whole moment.
+Nothing is stored, so the list is empty again as soon as the scene or the tracking is put right.
+The editor shows it above the stage, in the moment's panel and in the render dialog. It never stops a render.
 
 ## The document
 

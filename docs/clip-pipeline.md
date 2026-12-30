@@ -46,7 +46,9 @@ Format: `docs/clip-tracking-format.md`.
 
 | What | Where |
 |---|---|
-| The job, ranges, storing the result | `server/clip-track.ts`, merge of a range into an existing tracking `server/tracking/merge.ts` |
+| The job, ranges, storing the result | `server/clip-track.ts`, merge into an existing tracking `server/tracking/merge.ts` |
+| Players keeping their track number when a stretch is tracked again | `server/tracking/match.ts` |
+| Every place a 3D scene names a track, and the players it names that are missing | `shared/clip-scene3d-tracks.ts`, shown by `src/editor/MissingPlayers.tsx` |
 | One pass over the frames, the order of every step | `server/tracking/pipeline.ts` |
 | Running the models on a frame: 640x640 tiles, score thresholds, the second look | `server/tracking/detect.ts` |
 | Which models, their download URL and SHA-256 | `server/tracking/models.ts` |

@@ -5,6 +5,7 @@ import type { Range } from "./povs";
 import type { FreeCamera } from "./freeCamera";
 import type { Moments3d } from "../scene3d/runtime";
 import { MAX_NOTE } from "../../shared/clip-note";
+import { MissingList } from "./MissingPlayers";
 import { momentPlanOf, type ClipPlan } from "../../shared/clip-plan";
 import { hasPitchCamera } from "../../shared/clip-tracking";
 import { hasStory, sceneFor, storyRange, storySpansMoment, type CameraShot, type Identity, type MomentScene, type MomentStyle, type PlayerStyle, type Scene3d, type SceneLook } from "../../shared/clip-scene3d";
@@ -1279,6 +1280,12 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
                   : steps.tracking.reason}
         </p>
       )}
+      {steps !== undefined && steps.missing.length > 0 ? (
+        <div className="ce-help is-warning">
+          <MissingList missing={steps.missing} />
+          The story names them, and the last tracking could not find them. Ask the agent to fit the story to the tracking, or track the moment again.
+        </div>
+      ) : null}
       {error !== null ? (
         <p className="ce-help is-error" role="alert">
           {error}

@@ -252,6 +252,61 @@
   background: #000;
 }
 
+/* Players the story names but the tracking lost (ticket scl-hyt.1): above the stage until resolved. */
+.ce-missing {
+  display: grid;
+  flex: none;
+  gap: 10px;
+  max-height: 132px;
+  padding: 10px 14px;
+  overflow-y: auto;
+  border-bottom: 1px solid color-mix(in srgb, var(--orange) 45%, transparent);
+  background: color-mix(in srgb, var(--orange) 14%, #111113);
+  color: #fff;
+  font: var(--style-footnote);
+  letter-spacing: var(--track-footnote);
+}
+
+.ce-missing-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: #ff9f0a;
+  font: var(--style-footnote-em);
+  font-variant-numeric: tabular-nums;
+}
+
+.ce-missing .ce-mini {
+  flex: none;
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+}
+
+.ce-missing-list {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ce-help .ce-missing-list {
+  margin-bottom: 6px;
+  color: var(--label);
+}
+
+.ce-help .ce-missing-list strong,
+.ce-plan .ce-missing-list strong {
+  color: var(--orange);
+}
+
+.ce-plan .ce-missing-list {
+  margin-top: 8px;
+  font: var(--style-footnote);
+  letter-spacing: var(--track-footnote);
+}
+
 .ce-stage-wrap {
   position: relative;
   display: grid;

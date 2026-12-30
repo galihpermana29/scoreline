@@ -278,6 +278,15 @@ The full log of what was true when; re-verify before relying on any of it.
   A 3D moment without a pitch camera on any frame inside it plays as footage as a whole, decided only in `buildTimeline` (its third argument, the tracked stretches with a camera): the same edit with and without the 3D mark (freeze, slow stretch, drawing, zoom, 9:16 Follow ball) rendered byte-identical draft videos of 7.2 s, and a plain moment matched the clip's own frames at 40 dB PSNR.
   Known limit: a cut between a calibration and a moment is only known once that stretch was tracked, so a never-tracked moment within 15 s of another shot's calibration asks for Track first, and for a calibration after it.
   Rig: `.scratch/render-plan/` (`claude.mjs` is a free stand-in for `SCORELINE_CLAUDE`, `matrix.mjs` walks the change matrix over HTTP).
+- 2026-12-30: players keep their track number when a stretch is tracked again (ticket scl-hyt.1, `server/tracking/match.ts`, `server/tracking/merge.ts`, rules in `docs/clip-tracking-format.md` "Tracking a stretch again").
+  Two runs over the same frames give identical boxes (IoU 1.00 on every agreeing frame, also between the 2026-12-21 trackings and today's tracker), so every disagreement is a tracker swap, never box noise.
+  Kept values: a frame agrees at IoU 0.5, at least 5 agreeing frames, 60% of the shared frames, 1.5 times the next best; the lowest share of a real match was 85%.
+  Two rules came on top, both from the c0ca clip: tracks the scene merges are no rivals (the new tracker follows the keeper and Arsenal 20 in one piece), and from where a matched track sits on someone else's old boxes for 3 frames that part gets another id.
+  At those collisions the old run was wrong once (61/63 at 36.4 s) and the new run once (64/65 at 37.8 s), so neither can be trusted: the players go on without a name there.
+  Measured through the HTTP API, each clip tracked again unchanged and then lengthened (0.8 s before, 1.5 s after), wrong matches 0 in all six runs, scene files byte-identical: deaa 23 of 23 old tracks kept twice, 69ae 25 of 25 twice (its swap at 40.45 s and the timed identities still fit), c0ca 24 of 27 twice (the other three are second halves of players the scene merges, now one track).
+  The tracker's own team vote can change between runs (deaa track 4, 69ae tracks 55 and 56 in the lengthened runs); a story identity with a team overrides it.
+  Missing players are derived from the saved scene and tracking (`shared/clip-scene3d-tracks.ts`, `missing` in the plan) and shown above the editor's stage, in the moment's panel and in the render dialog.
+  Rig: `.scratch/stable-ids/` (`http.mjs` tracks through the server and caches the detector pass per run, `report.mjs` counts, `edge.mjs` the hard cases); two processes that build the Core ML model at the same moment can fail with "Failed to create MLModel".
 
 ## Environment quirks that look like bugs but are not
 
