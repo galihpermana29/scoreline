@@ -30,7 +30,7 @@ Three host families, each rotating independently.
 | Family | What it serves | Discovered from | Resolver |
 |---|---|---|---|
 | Entry hosts | The full site: match pages, deep links, client-side handoff to the live mirror and player | Candidate lists served by `/api/config` from `.env`, plus 301 walks from old-generation hosts | `resolveEntryOrigin` in `src/api/source-sites.ts` |
-| Data hosts | The protobuf feed (`/sfver%3Ctoken%3E/api/match/live?...`) and the params API (`/api/common/params`) | An inline config block on the entry page (slashes escaped as `\u002F`) | `resolveApiHosts` in `src/api/source-sites.ts` |
+| Data hosts | The protobuf feed (`/sfver<token>/api/match/live?...`, token from `/api/common/bs/home`) and the params API (`/api/common/params`) | An inline config block on the entry page (slashes escaped as `\u002F`) | `resolveApiHosts` in `src/api/source-sites.ts` |
 | Player hosts | The bare player page (`/{lang}/player.html?mdata={base64}&ilang={lang}`) - the whole stream, no ads | The params API's `iframePlayerDomains` lists, unioned from anywhere in its tree | `resolvePlayerHosts` in `src/api/source-sites.ts` |
 
 The hosts themselves live only in the gitignored `.env` (`SCORELINE_ENTRY_HOSTS`, `SCORELINE_REDIRECTING_ENTRY_HOSTS`, `SCORELINE_API_HOSTS`, `SCORELINE_PLAYER_HOSTS`; copy `.env.example`). They are served to the app through the `/api/config` dev middleware and are never compiled into the client bundle or named anywhere in the repo.
@@ -313,9 +313,12 @@ The full log of what was true when; re-verify before relying on any of it.
   Both data hosts answer our placeholder path with 423 and the text `Locked` for `/api/match/live` (every sport) and `/api/match/detail`, while `/api/common/params` still answers 200 without a token.
   Host discovery is fine: the entry page lists the same two data hosts as `.env`.
   The source's own page asks the same host with a 29-character token after `sfver` and gets 200, so the feed itself is alive.
-  Effect: the app's match list is empty; the match alerts use the same path and are expected to fail too (not checked). The token itself is not handled.
-  One browser run did get a match's server list while curl and Python still got 423, not explained.
-  What still works: a match link opens from its own words when the feed errors (`matchFromRoute` in `src/lib/route.ts`), and its tim channels are found by name among events on now (`fromLink` in `src/domain/timMatch.ts`).
+  The handshake was decoded from the current entry bundle (`02a4be18a14.js`): the token is not a static secret but a short signature minted per page session.
+  `/api/common/bs/home?sportType=<sport>` answers protobuf `PBBodySignatureResp` (root field 10, repeated entries field 1 = code, field 2 = token `g<hex>`), carrying code 100 for `/api/match/live`; `/api/common/bs/match?matchId=<id>&sportType=<sport>` carries code 102 for `/api/match/detail`.
+  The signed path is `/sfver<token>/api/...` (no 6-char param hash in this generation; tokens work across sports and both data hosts, and rotate over time, answered with 423).
+  Implemented in `shared/body-signature.ts`: `fetchDataHostBytes` (`src/api/aelive.ts`) and the Convex alert fetch (`convex/source.ts`) mint/cache the token and re-mint once on 423.
+  Verified live 2026-12-31 early morning: `/live` loaded 41-43 matches, a match deep link fetched its detail and server chips, and an injected 423 recovered with a fresh token. `npm run typecheck` passes.
+  Fallback for a true feed outage (also shipped the same night): a match link opens from its own words when the feed errors (`matchFromRoute` in `src/lib/route.ts`), and its tim channels are found by name among events on now (`fromLink` in `src/domain/timMatch.ts`).
   Verified on Fulham v Arsenal: both tim channels in the menu, 1920x1080 through the proxy, a 30 s clip saved.
   The tim player no longer starts by itself: it waits for a click, the first one can go to an ad tab, and with no playback within 30 s the app falls back to the direct embed, which cannot record.
 
