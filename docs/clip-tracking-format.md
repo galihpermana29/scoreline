@@ -219,6 +219,7 @@ How it is measured:
 - **Joins (re-identification).** A track that starts within 5 seconds after another ended, in the same shot, on the same team (a first team vote, and a median torso colour within CIELAB distance 35 when both are known), and within 1.5 m + 3 m per second of where the first one would have moved, continues the first one: it keeps the FIRST id, and the gap is filled with predicted samples on a straight line on the pitch.
   Where the first one would have moved depends on how they were lost.
   Someone hidden inside the picture (both boxes stand clear of its left, right and bottom edges) keeps running: the speed of their last 15 located samples is carried on for up to 2 seconds.
+  They may also have stopped on the way, so the distance is measured to the nearest point between that spot and the one the rule below gives.
   Someone who left the picture, or comes in from its edge, is carried on for only 0.5 seconds at the speed of their last 5 samples: whoever comes in next is often a team-mate.
   No join is made when another track that was there at the same time fits nearly as well (within 15% of the allowed distance).
 - **Teams.** The median colour of the shirt (between shoulders and hips, grass pixels left out) per detection, then per track; tracks are split into two kit colours (k-means in CIELAB, longer tracks weigh more).

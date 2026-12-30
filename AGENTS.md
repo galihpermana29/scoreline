@@ -301,6 +301,7 @@ The full log of what was true when; re-verify before relying on any of it.
   Rig: `.scratch/hidden-player/` (`compare.mjs`, `stills.mjs`, `ui*.mjs`); the editor flushes its last save when its page closes, so a rig that writes the clip edit right after navigating away gets overwritten.
 - 2026-12-31: a player hidden behind another one is joined again after a fast run (ticket scl-hyt.7.1, `joinTracks` in `server/tracking/tracker.ts`, rule in `docs/clip-tracking-format.md` "Joins").
   In efae the scorer was hidden for 1.6 s at about 5.6 m/s and came back 7.08 m from where the old rule expected him, with 6.30 m allowed; carrying his run over the gap makes that 2.63 m, and the 39 frames between are filled as predicted.
+  He may also have braked while hidden, so the distance is measured to the nearest point between the old short carry and the long one.
   The longer carry is only for someone hidden inside the picture: for players who left it, it joined two different players (c0ca lengthened, 24 and 27).
   Compared on efae, b702, 25e6, deaa, 69ae and c0ca (the last three also lengthened): two new joins, both right on the footage, and every other track unchanged.
   Not changed: the live tracking still loses such a player at the moment he comes back (1.38 body heights off, 1.20 allowed); only the join afterwards repairs it.

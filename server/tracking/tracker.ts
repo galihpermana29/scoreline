@@ -432,7 +432,8 @@ const JOIN_SPEED = 3;
  * goes on for at most `seconds`. Someone hidden inside the picture keeps running behind the player in front, and
  * the last few samples before that are partly covered and slow (ticket scl-hyt.7.1: a scorer hidden for 1.6 s at
  * 5.6 m/s was missed with the short carry). Someone who left the picture may have done anything out there, and
- * whoever comes in next is often a team-mate, so their run counts for little.
+ * whoever comes in next is often a team-mate, so their run counts for little. Someone hidden may also have stopped
+ * short (a tackle), so they are looked for all along the way between the two.
  */
 const JOIN_CARRY = { hidden: { samples: 15, seconds: 2 }, left: { samples: 5, seconds: 0.5 } } as const;
 /** A box this close (share of the picture) to the left, right or bottom edge belongs to someone leaving or entering the picture. */
@@ -457,6 +458,23 @@ const endOf = (input: JoinInput, track: RawTrack, side: "start" | "end", samples
   const dt = (b.frame - a.frame) / input.fps;
   const velocity: [number, number] = dt > 0 ? [(b.at[0] - a.at[0]) / dt, (b.at[1] - a.at[1]) / dt] : [0, 0];
   return { at, velocity, frame: side === "end" ? b.frame : a.frame };
+};
+
+/** Where a track's person would be at a frame after they were lost, their own run carried on, and how long after that is. */
+const carriedTo = (input: JoinInput, track: RawTrack, frame: number, carry: { samples: number; seconds: number }): { at: [number, number]; seconds: number } | null => {
+  const end = endOf(input, track, "end", carry.samples);
+  if (end === null) return null;
+  const seconds = (frame - end.frame) / input.fps;
+  const run = Math.min(seconds, carry.seconds);
+  return { at: [end.at[0] + end.velocity[0] * run, end.at[1] + end.velocity[1] * run], seconds };
+};
+
+/** Metres from a point to the nearest point between two others. */
+const toSegment = (point: [number, number], from: [number, number], to: [number, number]): number => {
+  const [dx, dy] = [to[0] - from[0], to[1] - from[1]];
+  const length = dx * dx + dy * dy;
+  const share = length === 0 ? 0 : Math.max(0, Math.min(1, ((point[0] - from[0]) * dx + (point[1] - from[1]) * dy) / length));
+  return Math.hypot(point[0] - from[0] - dx * share, point[1] - from[1] - dy * share);
 };
 
 /**
@@ -492,13 +510,11 @@ export const joinTracks = (input: JoinInput): { tracks: RawTrack[]; roles: strin
         if (gap < 1 || gap > JOIN_SECONDS * input.fps) continue;
         const startB = endOf(input, tb, "start");
         if (startB === null) continue;
-        const carried = inPicture(input, lastSeen) && inPicture(input, tb.samples[0]!) ? JOIN_CARRY.hidden : JOIN_CARRY.left;
-        const endA = endOf(input, ta, "end", carried.samples);
-        if (endA === null) continue;
-        const seconds = (startB.frame - endA.frame) / input.fps;
-        const carry = Math.min(seconds, carried.seconds);
-        const expected: [number, number] = [endA.at[0] + endA.velocity[0] * carry, endA.at[1] + endA.velocity[1] * carry];
-        const metres = Math.hypot(startB.at[0] - expected[0], startB.at[1] - expected[1]);
+        const near = carriedTo(input, ta, startB.frame, JOIN_CARRY.left);
+        const far = inPicture(input, lastSeen) && inPicture(input, tb.samples[0]!) ? carriedTo(input, ta, startB.frame, JOIN_CARRY.hidden) : near;
+        if (near === null || far === null) continue;
+        const seconds = near.seconds;
+        const metres = toSegment(startB.at, near.at, far.at);
         const allowed = JOIN_BASE + JOIN_SPEED * seconds;
         if (metres > allowed) continue;
         pairs.push({ a, b, cost: metres / allowed, gap, metres });
