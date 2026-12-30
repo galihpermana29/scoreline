@@ -32,7 +32,7 @@ Identity and event labels stay allowed there: they are data, never drawn.
 | Request | Answer |
 |---|---|
 | `GET /api/clips/<id>/scene3d` | The document. A clip without one answers an empty document (`moments: []`) with the header `x-scene3d: empty`; a saved one carries `x-scene3d: saved`. 404 when the clip does not exist. |
-| `PUT /api/clips/<id>/scene3d` | Saves the document. 200 with the saved document, or 422 with `{message, problems: [{path, message}]}` naming every problem (`moments[0].rings[2].track`: "must be a track id"). Nothing is saved while any problem remains. |
+| `PUT /api/clips/<id>/scene3d` | Saves the document. 200 with the saved document, or 422 with `{message, problems: [{path, message}]}` naming every problem (`moments[0].rings[2].track`: "must be a track id"). Nothing is saved while any problem remains. With `if-match: <the etag of the GET>` it saves only over that version, and answers 412 when someone saved in between. |
 | `PUT /api/clips/<id>/scene3d/moment` | Saves ONE moment entry (the body is the entry itself): every saved entry overlapping it is replaced, the others are kept. 200 with the whole saved document; 422 with problems whose paths name fields of the entry (`rings[2].track`). The director agent writes through this. |
 | `POST /api/clips/<id>/direct` | Asks the director agent to write the entry of one 3D moment: the body `{from, to}` must match a 3D moment of the saved clip edit (422 otherwise). It tracks the moment first when `GET /api/clips/<id>/plan` says Tracking is needed, and fails with the reason when the moment needs a pitch calibration. 202 with the status; 409 while a run is going (one at a time); 503 with `{message}` when the agent command cannot be run on this server. |
 | `GET /api/clips/<id>/direct` | `{available, unavailable, job}`: whether the agent command runs here (and why not), and the clip's last run: `idle`, `running` (`phase` tracking or directing, `stage` in plain words, `progress` 0..1 while tracking, `steps`), `done` (`seconds`, `costUsd`, `turns`, `summary` - the agent's closing words, `workspace`) or `failed` (`message`). |
@@ -70,7 +70,7 @@ The server checks every use of a track in the saved entry against the saved trac
 The track must exist and have pitch positions for at least half of the time the entry uses it (an identity without times and a pass's receiver: at any time in the moment).
 Times outside the moment, or without a measured pitch camera, are not checked: nothing is drawn there whoever is named.
 
-`GET /api/clips/<id>/plan` lists them per moment as `missing: [{track, name, lost, extra}]`: `name` is the entry's label or shirt number (or null), `lost` what will not show, and `extra` what a `hide` or `merge` without its track may cause.
+`GET /api/clips/<id>/plan` lists them per moment as `missing: [{track, from, name, lost, extra}]`: `from` is null for a player who is missing altogether, else the source second from which they go by another number because tracking again split them off (`renumbered` in `docs/clip-tracking-format.md`; a player who only leaves the picture is not listed), `name` is the entry's label or shirt number (or null), `lost` what will not show, and `extra` what a `hide` or `merge` without its track may cause.
 A merged track that is gone is fine while the person it was joined to is there for the whole moment.
 Nothing is stored, so the list is empty again as soon as the scene or the tracking is put right.
 The editor shows it above the stage, in the moment's panel and in the render dialog. It never stops a render.

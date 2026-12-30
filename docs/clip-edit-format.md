@@ -432,6 +432,37 @@ Every step is `{state, reason}`: `ready`, `needed`, `optional` (worth running ag
 - `cameras`: the stretches with a measured pitch camera, which decide what plays in 3D.
 
 A render never waits for these steps: it draws the clip as it is.
+The editor's button starts a run instead, which does them first.
+
+### The run
+
+`POST /api/clips/<id>/run` does the ticked steps one after the other, without anyone waiting beside it (`server/clip-run.ts`): Track and the director agent for each moment in time order, then one render.
+
+```json
+{ "moments": [{ "from": 31.4, "to": 34.4, "track": true, "direct": true }], "render": { "resolution": "draft", "fps3d": 30 }, "where": "mac" }
+```
+
+`moments` names 3D moments of the saved clip edit, `render` is `null` to leave the video out, and `where` (`server` or `mac`) is where every Track of the run runs.
+It does exactly these steps and never adds one.
+It answers 202 with `{run}`, 409 while anything else works on the clip, 422 when the request does not fit the saved clip, and 503 without the Mac or the agent it needs.
+While it goes, a manual Track, Ask the agent, a render and a second Start on that clip answer 409; saving the clip edit and the 3D scene stays open.
+Track and the agent each run for one clip at a time: a run waits for another clip's and says so in the step's `stage`.
+
+`GET /api/clips/<id>/run` answers `{run}`, the clip's run or its last ended one (null without): `state` (`running`, `done`, `failed`, `stopped` or `interrupted`), `message` (why it ended early), and `steps`, each with its `kind`, `moment`, `state`, `progress`, `stage`, `note` and `warning`.
+`DELETE` stops it: it reads as `stopping` until the active step's process is gone.
+
+- **Snapshot.** Start copies the clip's documents into `<library>/.runs/<run id>/`, with the video linked in, and every step reads that.
+  Edits made during the run are not in its video; the video carries the snapshot's fingerprints, so they show as changes afterwards.
+- **Agent.** It works on `/api/runs/<run id>/api/clips/<id>/...`, the same routes over the snapshot, and never reaches the live clip. Those answer 410 once the run is over.
+- **Results** are saved to the live clip after each step: the tracking as it is, the video moved into place, and the agent's story merged with what the person changed since Start.
+  The merge goes by fixed groups: camera (`shots`, `camera`, `shotsBy`), ball (`corrections.ball`, `ballWith`, `ballAir`, `ballBy`), `identities`, `look`, `players`, `grass` and `overlays`.
+  A group the person changed keeps their value whole; everything else is the agent's.
+  A story that does not validate after the merge, or whose moment was deleted, is not saved, and the step carries a `warning`.
+- **No camera found.** When Track finds no pitch camera in a moment, its agent is skipped, the moment plays as footage, and the run goes on.
+- **Ending early.** Any failure ends the run. Finished steps stay saved, no video is replaced, and a result that arrives later is dropped.
+  There is no resume: the next press plans again from the saved documents.
+  A snapshot found at start-up is a run the server was stopped in: it reads as `interrupted` and the snapshot is removed.
+- Deleting the clip stops its run first.
 
 The edited video is H.264 (yuv420p, BT.709 tags for HD clips) at the size above and always at the clip's own frame rate, with AAC sound, and its length is exactly the output timeline's.
 Frames are drawn by the same scene code as the editor (`shared/clip-scene.ts`) and rasterised on the server; the font is the same Barlow SemiBold.

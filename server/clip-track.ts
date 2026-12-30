@@ -49,8 +49,11 @@ export type TrackStatus =
     }
   | { state: "failed"; message: string; finishedAt: string; where: TrackWhere };
 
+/** How a job ended, once nothing of it runs any more. */
+export type JobEnd = { ok: true } | { ok: false; message: string };
+
 export type TrackStart =
-  | { kind: "started"; status: TrackStatus }
+  | { kind: "started"; status: TrackStatus; finished: Promise<JobEnd> }
   | { kind: "busy"; status: TrackStatus; clipId: string }
   | { kind: "no-clip" }
   /** "mac" was asked for while no Mac worker is connected. */
@@ -65,6 +68,9 @@ export type TrackLibrary = {
 };
 
 export type TrackerConfig = { ffmpeg: string; ffprobe: string; modelsDir: string; libraryDir: string };
+
+/** A run's snapshot (server/clip-run.ts): the Track reads its clip edit there and stores the result there, not in the live clip. */
+export type TrackScope = { library: TrackLibrary; libraryDir: string };
 
 type Job = { status: TrackStatus; process: Pick<JobProcess<TrackResult>, "result" | "kill" | "killed" | "pid"> | null };
 
@@ -175,11 +181,13 @@ export const createTrackingJobs = (config: TrackerConfig, library: TrackLibrary,
   /** Whether a Mac worker is connected right now (the editor offers "Run on: Mac" only then). */
   const macWorker = () => macWorkers?.presence() ?? { connected: false, name: null };
 
-  const start = async (id: string, range?: TrackRange, where: TrackWhere = "server"): Promise<TrackStart> => {
+  const start = async (id: string, range?: TrackRange, where: TrackWhere = "server", scope: TrackScope | null = null): Promise<TrackStart> => {
+    const source = scope?.library ?? library;
+    const jobConfig = scope === null ? config : { ...config, libraryDir: scope.libraryDir };
     const busy = running();
     if (busy !== null) return { kind: "busy", status: busy[1].status, clipId: busy[0] };
     if (where === "mac" && (macWorkers === null || !macWorkers.presence().connected)) return { kind: "no-worker" };
-    const found = await library.readEdit(id);
+    const found = await source.readEdit(id);
     if (found === null) return { kind: "no-clip" };
     const raced = running();
     if (raced !== null) return { kind: "busy", status: raced[1].status, clipId: raced[0] };
@@ -194,34 +202,36 @@ export const createTrackingJobs = (config: TrackerConfig, library: TrackLibrary,
     const child =
       where === "mac" && macWorkers !== null
         ? macWorkers.dispatch<TrackResult>({ kind: "track", clipId: id, range: range ?? null, edit: found.saved ? found.edit : null }, progress, (measured) =>
-            storeTracking(config, library, id, measured),
+            storeTracking(jobConfig, source, id, measured),
           )
-        : startJobProcess<TrackResult>({ kind: "track", config, id, range: range ?? null }, (message) => {
+        : startJobProcess<TrackResult>({ kind: "track", config: jobConfig, id, range: range ?? null }, (message) => {
             if (message.type === "progress") progress(message.progress, message.stage);
           });
     job.process = child;
-    child.result.then(
-      (result) => {
-        if (jobs.get(id) !== job) return;
+    const ended = child.result.then(
+      (result): JobEnd => {
+        if (jobs.get(id) !== job) return { ok: true };
         finished.set(id, { seconds: result.seconds, framesPerSecond: result.framesPerSecond });
         console.log(
           `${new Date().toISOString()} tracked ${id} on the ${where === "mac" ? "Mac" : "server"}: ${result.frames} frames in ${result.seconds}s (${result.framesPerSecond} fps), ${result.tracks} tracks, ball in ${result.ballFrames} frames, cuts ${result.cuts.join(", ") || "none"}`,
         );
         jobs.delete(id);
+        return { ok: true };
       },
-      async (error: unknown) => {
+      async (error: unknown): Promise<JobEnd> => {
         // A killed process cannot clean up after itself: its part file goes here.
-        if (child.pid !== undefined) await unlink(trackingPartPath(config.libraryDir, id, child.pid)).catch(() => undefined);
+        if (child.pid !== undefined) await unlink(trackingPartPath(jobConfig.libraryDir, id, child.pid)).catch(() => undefined);
         if (child.killed || jobs.get(id) !== job) {
           if (jobs.get(id) === job) jobs.delete(id);
-          return;
+          return { ok: false, message: "Tracking was stopped." };
         }
         const message = error instanceof Error ? error.message : String(error);
         console.error(`${new Date().toISOString()} tracking failed for ${id}: ${message}`);
         job.status = { state: "failed", message, finishedAt: new Date().toISOString(), where };
+        return { ok: false, message };
       },
     );
-    return { kind: "started", status: job.status };
+    return { kind: "started", status: job.status, finished: ended };
   };
 
   /** Stops a running tracking of the clip (it is being deleted, or the director gave up): its job process is killed. */
@@ -231,7 +241,12 @@ export const createTrackingJobs = (config: TrackerConfig, library: TrackLibrary,
     job?.process?.kill();
     finished.delete(id);
   };
-  return { start, status, cancel, macWorker };
+  /** The clip's Track while it runs, else null. */
+  const active = (id: string): Extract<TrackStatus, { state: "running" }> | null => {
+    const now = jobs.get(id)?.status;
+    return now?.state === "running" ? now : null;
+  };
+  return { start, status, active, cancel, macWorker };
 };
 
 export type TrackingJobs = ReturnType<typeof createTrackingJobs>;

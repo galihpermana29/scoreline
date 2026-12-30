@@ -96,6 +96,8 @@ type Props = {
   moments3d: Moments3d;
   /** What each 3D moment needs, as the server judges the saved documents. */
   plan: ClipPlan;
+  /** The one-press run is working on this clip: Track and the agent wait for it. */
+  runGoing: boolean;
   /** A tracking run finished: the 3D moments reload their tracking. */
   onTracked: () => void;
   /** The director agent saved a moment's scene entry: the scene (and tracking) reload. */
@@ -241,7 +243,7 @@ export const Segmented = <T extends string | number>({
   </span>
 );
 
-const Toggle = ({ on, onChange, label, disabled = false }: { on: boolean; onChange: (on: boolean) => void; label: string; disabled?: boolean }) => (
+export const Toggle = ({ on, onChange, label, disabled = false }: { on: boolean; onChange: (on: boolean) => void; label: string; disabled?: boolean }) => (
   <button
     type="button"
     role="switch"
@@ -779,6 +781,8 @@ const CameraPanel = ({ doc, index, duration, change, seal, actions }: Props & { 
 
 const TRACK_POLL_MS = 1000;
 
+const RUN_GOING = "A run is working on this clip.";
+
 const DIRECT_POLL_MS = 1500;
 
 const elapsed = (since: string, now: number): string => {
@@ -1047,7 +1051,7 @@ const IdentityCard = ({
   );
 };
 
-const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, scene, plan, onTracked, onDirected, styleMoment, writeIdentities, moments3d, now, povs, ball, seek }: Props & { index: number }) => {
+const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, scene, plan, runGoing, onTracked, onDirected, styleMoment, writeIdentities, moments3d, now, povs, ball, seek }: Props & { index: number }) => {
   const effect = doc.time[index]!;
   const [status, setStatus] = useState<TrackStatus | null>(null);
   const [mac, setMac] = useState<MacWorker>({ connected: false, name: null });
@@ -1283,7 +1287,7 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
       {steps !== undefined && steps.missing.length > 0 ? (
         <div className="ce-help is-warning">
           <MissingList missing={steps.missing} />
-          The story names them, and the last tracking could not find them. Ask the agent to fit the story to the tracking, or track the moment again.
+          The story names them, and the last tracking could not follow them. Ask the agent to fit the story to the tracking, or track the moment again.
         </div>
       ) : null}
       {error !== null ? (
@@ -1291,7 +1295,12 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
           {error}
         </p>
       ) : null}
-      {running ? null : (
+      {runGoing ? (
+        <p className="ce-help" role="status">
+          {RUN_GOING} Stop it from the button at the top.
+        </p>
+      ) : null}
+      {running || runGoing ? null : (
         <>
           <Field label="Run on">
             <Segmented<TrackWhere>
@@ -1315,7 +1324,7 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
           </p>
         </>
       )}
-      {running ? (
+      {runGoing ? null : running ? (
         <button type="button" className="ce-wide" onClick={() => void stop()}>
           Stop tracking
         </button>
@@ -1331,7 +1340,7 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
           {runOn === "mac" ? " on the Mac" : " on the server"}
         </button>
       )}
-      {!running && status?.state === "failed" && status.where === "mac" && runOn === "mac" ? (
+      {!running && !runGoing && status?.state === "failed" && status.where === "mac" && runOn === "mac" ? (
         <button type="button" className="ce-wide" onClick={() => void track("server")}>
           Track on the server instead
         </button>
@@ -1353,7 +1362,7 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
         from={effect.from}
         to={effect.to}
         notes={doc.notes.filter((note) => note.t >= effect.from && note.t <= effect.to).length}
-        blockedReason={needsCalibration ? `${steps.calibration.reason} Then ask the agent.` : null}
+        blockedReason={runGoing ? RUN_GOING : needsCalibration ? `${steps.calibration.reason} Then ask the agent.` : null}
         onDirected={onDirected}
       />
       <a className="ce-wide" href={browsePath({ kind: "clip-3d", id: clipId })} target="_blank" rel="noreferrer">

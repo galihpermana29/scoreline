@@ -11,24 +11,28 @@ import type { ClipTracking } from "../../shared/clip-tracking";
 
 const clipUrl = (id: string, rest: string): string => `/api/clips/${encodeURIComponent(id)}/${rest}`;
 
-/** The clip's 3D scene (an empty one when none was saved). */
-export const fetchScene3d = async (id: string): Promise<Scene3d> => {
+/** The clip's 3D scene (an empty one when none was saved) and its version, for a save that must not overwrite a newer one. */
+export const fetchScene3dVersion = async (id: string): Promise<{ scene: Scene3d; version: string | null }> => {
   const response = await fetch(clipUrl(id, "scene3d"), { cache: "no-store" });
   if (!response.ok) throw new Error(`The clip library answered ${response.status}.`);
-  return (await response.json()) as Scene3d;
+  return { scene: (await response.json()) as Scene3d, version: response.headers.get("etag") };
 };
 
-export type Scene3dSave = { kind: "saved" } | { kind: "invalid"; problems: SceneProblem[] } | { kind: "failed"; message: string };
+export const fetchScene3d = async (id: string): Promise<Scene3d> => (await fetchScene3dVersion(id)).scene;
 
-export const saveScene3d = async (scene: Scene3d): Promise<Scene3dSave> => {
+/** `changed`: someone else (the agent) saved the scene since `version` was read; nothing was written. */
+export type Scene3dSave = { kind: "saved" } | { kind: "changed" } | { kind: "invalid"; problems: SceneProblem[] } | { kind: "failed"; message: string };
+
+export const saveScene3d = async (scene: Scene3d, version: string | null = null): Promise<Scene3dSave> => {
   try {
     const response = await fetch(clipUrl(scene.clipId, "scene3d"), {
       method: "PUT",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...(version === null ? {} : { "if-match": version }) },
       body: JSON.stringify(scene),
       cache: "no-store",
     });
     if (response.ok) return { kind: "saved" };
+    if (response.status === 412) return { kind: "changed" };
     if (response.status === 422) {
       const body = (await response.json().catch(() => ({}))) as { problems?: SceneProblem[] };
       return { kind: "invalid", problems: Array.isArray(body.problems) ? body.problems : [] };

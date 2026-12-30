@@ -361,6 +361,11 @@ export const createTrackWorkerHub = () => {
       json(res, 200, { ok: true });
       settle(entry, { ok: true, value: stored });
     } catch (error) {
+      // Cancelled while it was being stored (its run's snapshot is gone): the worker hears just that.
+      if (entry.settled) {
+        json(res, 410, { message: "This job was cancelled.", cancelled: true });
+        return true;
+      }
       const message = error instanceof Error ? error.message : String(error);
       json(res, 500, { message: `The server could not store the tracking: ${message}` });
       settle(entry, { ok: false, error: new Error(`The server could not store the Mac's tracking: ${message}`) });

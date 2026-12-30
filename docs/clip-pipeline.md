@@ -36,7 +36,7 @@ Code shared by the browser and the server lives in `shared/`, server-only code i
 - Crop to 9:16, 1:1, 4:5: `shared/clip-format.ts`, `src/editor/crop.ts`.
 - Ball mode: `src/editor/ball.ts`, `src/editor/BallPanel.tsx`, the ball model itself `shared/clip-ball.ts`.
 - Camera POVs and the free camera: `src/editor/PovPanel.tsx`, `src/editor/PovCone.tsx`, `src/editor/povs.ts`, `src/editor/freeCamera.ts`.
-- The Render button and its dialog: `src/editor/RenderControl.tsx`, `src/editor/RenderDialog.tsx`.
+- The one button and its run (Track, the agent and one render from a snapshot): `src/editor/RenderControl.tsx`, `src/editor/RenderDialog.tsx`, `src/editor/RunSteps.tsx`, `src/editor/useRun.ts`; on the server `server/clip-run.ts` and `server/clip-run-merge.ts` (how the agent's story joins edits made meanwhile), types `shared/clip-run.ts`.
 - What each 3D moment and video still needs, and why (one planner for the dialog, the Track panel and the agent): `server/clip-plan.ts`, answer type `shared/clip-plan.ts`.
 
 ## Tracking (where players and the ball come from)

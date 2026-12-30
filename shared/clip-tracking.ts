@@ -160,6 +160,11 @@ export type ClipTracking = {
    * track has any more are never given to someone else, because the 3D scene may still name them.
    */
   lastTrackId?: number;
+  /**
+   * Stretches (source seconds) where the person once measured as `track` is still in the picture but goes by another
+   * number since a stretch was tracked again (ticket scl-hyt.5). A person who only left the picture is not here.
+   */
+  renumbered?: { track: number; from: number; to: number }[];
   ball: { samples: BallSample[]; note: string };
 };
 

@@ -1,4 +1,4 @@
-import { missingEffect, missingName, type ClipPlan, type MomentPlan } from "../../shared/clip-plan";
+import { missingEffect, missingName, missingWhat, type ClipPlan, type MomentPlan } from "../../shared/clip-plan";
 import type { TimeRange } from "../../shared/clip-tracking";
 import { formatTime } from "./Timeline";
 
@@ -12,7 +12,9 @@ export const MissingList = ({ missing }: { missing: MomentPlan["missing"] }) => 
   <ul className="ce-missing-list">
     {missing.map((player) => (
       <li key={player.track}>
-        <strong>{missingName(player)} is missing from the tracking.</strong> {missingEffect(player)}
+        <strong>
+          {missingName(player)} {missingWhat(player)}.
+        </strong> {missingEffect(player)}
       </li>
     ))}
   </ul>

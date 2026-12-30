@@ -287,6 +287,13 @@ The full log of what was true when; re-verify before relying on any of it.
   The tracker's own team vote can change between runs (deaa track 4, 69ae tracks 55 and 56 in the lengthened runs); a story identity with a team overrides it.
   Missing players are derived from the saved scene and tracking (`shared/clip-scene3d-tracks.ts`, `missing` in the plan) and shown above the editor's stage, in the moment's panel and in the render dialog.
   Rig: `.scratch/stable-ids/` (`http.mjs` tracks through the server and caches the detector pass per run, `report.mjs` counts, `edge.mjs` the hard cases); two processes that build the Core ML model at the same moment can fail with "Failed to create MLModel".
+- 2026-12-30: one Start tracks, directs and renders what is ticked (ticket scl-hyt.5, `server/clip-run.ts`, `server/clip-run-merge.ts`, rules in `docs/clip-edit-format.md` "The run").
+  A run works on a snapshot in `<library>/.runs/<run id>/`; its agent talks to `/api/runs/<run id>/api/clips/<id>/...`, and results reach the live clip only after each step.
+  Measured on the Mac with one real agent run, on a copy of the 50 fps clip deaa without tracking or story (3 s moment), with other checks running beside it: Track 393 s, agent 132 s ($1.32, 55 turns), draft render 96 s, 622 s from Start to the video.
+  Stop ends the agent or a render within about 0.2 s and a server Track within 4 s; a killed Mac worker fails the run after 31 s.
+  Found on the way: a running agent outlived a killed server and would have kept spending; it now runs under a small shell guard that ends its process group when the server's pipe closes.
+  The tracking records where a person goes by another number after tracking again (`renumbered`), which is what tells a lost number from a player who left the picture: c0ca tracked again names exactly United 2 and Arsenal 29 from 36.4 s, and in a longer moment also Maguire and United 37 from 37.9 s.
+  Rig: `.scratch/one-press/` (`first`, `merge`, `life`, `blind`, `c0ca`, `ghost`, `leave`, `real` and `ui*.mjs`; `claude.mjs` is the free stand-in agent, steered by the clip's title).
 
 ## Environment quirks that look like bugs but are not
 

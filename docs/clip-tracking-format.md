@@ -73,6 +73,7 @@ The same as the clip edit (`docs/clip-edit-format.md`):
 | `teams` | The two teams' kit colours: `{"team-a": "#rrggbb", "team-b": "#rrggbb"}` (null when no teams could be told apart). |
 | `tracks` | Every person followed through the clip (see "Tracks"). |
 | `lastTrackId` | The highest track id this clip ever used, written once a stretch was tracked again. An id that no track has any more is never given to someone else. |
+| `renumbered` | `[{track, from, to}]` in source seconds, left out when empty: where the person once measured as `track` is still in the picture but goes by another number, because a stretch was tracked again (see "Tracking a stretch again"). |
 | `ball` | The ball's positions and a note on how much of it was found (see "Ball"). |
 
 ### Shots
@@ -194,6 +195,9 @@ The rules, on the frames of the stretch where both tracks were detected (predict
   That part becomes a track of its own: under the other person's old id when nobody else continues it (the new run joined what the old one kept apart), else under a new id, drawn without a name.
 - Anyone else gets a new id, above every id the clip ever used.
   An unmatched player is better than a wrong name.
+
+Where an old track's person is still seen under another id (somebody else's box sits on the old one for 3 frames or more, and nobody has the old id there), the merge records the stretch in `renumbered`.
+From the tracks alone that would look the same as a person who left the picture, who is not recorded.
 
 A matched track that also lived outside the stretch is one track again with its new part, unless a cut lies between them; then the part just measured keeps the id.
 

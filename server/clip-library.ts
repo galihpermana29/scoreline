@@ -41,7 +41,7 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import type { Stats } from "node:fs";
-import { readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { copyFile, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -99,6 +99,12 @@ export type EditOutcome =
   | { kind: "no-clip" };
 
 export type Scene3dOutcome = { kind: "saved"; scene: Scene3d } | { kind: "invalid"; problems: SceneProblem[] } | { kind: "no-clip" };
+
+/** A fingerprint of a document's content. */
+const valueFingerprint = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 32);
+
+/** The version of a 3D scene as its route's `etag` carries it: a save can ask to land only on the one it was made from. */
+export const sceneVersion = (scene: Scene3d): string => `"${valueFingerprint(scene)}"`;
 
 export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } = { ffmpeg: "ffmpeg" }) => {
   const videoPath = (id: string): string => join(libraryDir, `${id}.mp4`);
@@ -175,8 +181,23 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     return { scene: emptyScene3d(id), saved: false };
   };
 
+  /** Changes to one clip's 3D scene, one after the other: each reads what the one before it saved. */
+  const sceneTurns = new Map<string, Promise<unknown>>();
+  const inTurn = <T>(id: string, work: () => Promise<T>): Promise<T> => {
+    const mine = (sceneTurns.get(id) ?? Promise.resolve()).then(work);
+    const settled = mine.then(
+      () => undefined,
+      () => undefined,
+    );
+    sceneTurns.set(id, settled);
+    void settled.then(() => {
+      if (sceneTurns.get(id) === settled) sceneTurns.delete(id);
+    });
+    return mine;
+  };
+
   /** Validates against the clip and writes atomically (temp file + rename). */
-  const writeScene3d = async (id: string, value: unknown): Promise<Scene3dOutcome> => {
+  const saveScene3d = async (id: string, value: unknown): Promise<Scene3dOutcome> => {
     const description = await describe(id);
     if (description === null) return { kind: "no-clip" };
     const problems = validateScene3d(value, { clipId: id, durationSeconds: description.clip.durationSeconds });
@@ -188,13 +209,37 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
   };
 
   /**
+   * Saves the whole 3D scene. With `expected` (a `sceneVersion`) only over
+   * that very version: someone else's save in between answers "changed"
+   * instead of being lost under this one.
+   */
+  const writeScene3d = (id: string, value: unknown, expected: string | null = null): Promise<Scene3dOutcome | { kind: "changed" }> =>
+    inTurn(id, async () => {
+      if (expected !== null) {
+        const now = await readScene3d(id);
+        if (now !== null && sceneVersion(now.scene) !== expected) return { kind: "changed" };
+      }
+      return saveScene3d(id, value);
+    });
+
+  /** Reads the 3D scene, changes it and saves it, with no other save in between; null from `change` saves nothing. */
+  const updateScene3d = (id: string, change: (scene: Scene3d) => Scene3d | null): Promise<Scene3dOutcome | { kind: "unchanged" }> =>
+    inTurn(id, async () => {
+      const found = await readScene3d(id);
+      if (found === null) return { kind: "no-clip" };
+      const next = change(found.scene);
+      return next === null ? { kind: "unchanged" } : saveScene3d(id, next);
+    });
+
+  /**
    * Saves one moment entry into the clip's 3D scene (ticket scl-99s.3, the
    * director agent's write): every saved entry overlapping it is replaced,
    * the rest are kept, and the whole document is validated as one. A
    * problem's path names the entry itself (`callouts[2].track`), not its
    * place in the document.
    */
-  const writeScene3dMoment = async (id: string, entry: unknown): Promise<Scene3dOutcome> => {
+  const writeScene3dMoment = (id: string, entry: unknown): Promise<Scene3dOutcome> => inTurn(id, () => saveScene3dMoment(id, entry));
+  const saveScene3dMoment = async (id: string, entry: unknown): Promise<Scene3dOutcome> => {
     const found = await readScene3d(id);
     if (found === null) return { kind: "no-clip" };
     const span =
@@ -213,7 +258,7 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     const saved = directed === undefined ? written : { ...written, directed };
     const moments = [...kept, saved].sort((a, b) => a.from - b.from);
     const at = moments.indexOf(saved);
-    const outcome = await writeScene3d(id, { ...found.scene, moments });
+    const outcome = await saveScene3d(id, { ...found.scene, moments });
     if (outcome.kind !== "invalid") return outcome;
     const prefix = `moments[${at}]`;
     return {
@@ -310,8 +355,6 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     digests.set(id, { hash, digest });
     return digest;
   };
-
-  const valueFingerprint = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 32);
 
   /** Which documents a render of this clip edit reads: the 3D scene and the tracking only draw 3D moments, the ball pass only moves a crop frame that follows the ball. */
   const documentsOf = (edit: ClipEdit): Record<RenderDocument, boolean> => {
@@ -467,6 +510,28 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     return video === true;
   };
 
+  /**
+   * Takes over what a run made in its snapshot (ticket scl-hyt.5), a folder
+   * of this library's layout on the same disk: the tracking as a copy (the
+   * run still reads its own), written as a hidden part file and renamed into
+   * place unless `wanted` says the run ended meanwhile.
+   */
+  const adoptTracking = async (from: string, id: string, wanted: () => boolean): Promise<void> => {
+    const part = join(libraryDir, `.${id}.tracking.run.part`);
+    try {
+      await copyFile(from, part);
+      if (wanted()) await rename(part, trackingPath(id));
+    } finally {
+      await unlink(part).catch(() => undefined);
+    }
+  };
+
+  /** The same for an edited video and its notes, moved here: the video first, and never beside the previous video's notes. */
+  const adoptEdited = async (from: { video: string; notes: string }, id: string, resolution: Resolution): Promise<void> => {
+    await rename(from.video, editedPath(id, resolution));
+    await rename(from.notes, editedNotesPath(id, resolution)).catch(() => unlink(editedNotesPath(id, resolution)).catch(() => undefined));
+  };
+
   /** Answers an edited video's notes JSON (`filename`: as an attachment), or 404 when there are none. */
   const serveNotes = async (req: IncomingMessage, res: ServerResponse, id: string, resolution: Resolution, filename: string | null): Promise<void> => {
     const text = (await readNotes(id, resolution))?.text ?? null;
@@ -589,7 +654,10 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     writeEdit,
     readScene3d,
     writeScene3d,
+    updateScene3d,
     writeScene3dMoment,
+    adoptTracking,
+    adoptEdited,
     frame,
     videoPath,
     editPath,

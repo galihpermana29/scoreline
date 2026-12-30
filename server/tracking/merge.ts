@@ -12,6 +12,11 @@
  * unless a cut lies between them. A new track without a match gets an id no
  * track of this clip ever had.
  *
+ * Where a person measured before is still in the picture but goes by another
+ * number now (one of the two runs swapped two players and the boxes cannot say
+ * which), the document records it (`renumbered`): from the tracking alone it
+ * would look the same as a person who left the picture.
+ *
  * An old shot the stretch cuts through is split in two at it, so shots never
  * overlap. Team labels stay consistent: the new run's "team-a"/"team-b" are
  * swapped when its kit colours match the old document's the other way round.
@@ -20,7 +25,8 @@
 import { highestNamedTrack } from "../../shared/clip-scene3d-tracks.js";
 import type { MomentScene } from "../../shared/clip-scene3d.js";
 import type { ClipTracking, Shot, Track, TrackRole } from "../../shared/clip-tracking.js";
-import { matchTracks, type Matched } from "./match.js";
+import { iou } from "./detect.js";
+import { BOX_OVERLAP, matchTracks, SWAPPED_FRAMES, type Matched } from "./match.js";
 
 type Range = { from: number; to: number };
 
@@ -83,6 +89,56 @@ const joinedTracks = (old: readonly Track[], next: readonly Track[], matches: Re
   return out.sort((a, b) => a.id - b.id);
 };
 
+/**
+ * The stretches where an old track's person is still seen, but under another
+ * id: on each of these frames nobody has the old id any more, and somebody
+ * else's box sits where the old one was. `to` is where that somebody ends.
+ */
+const renumberedAfter = (old: ClipTracking, tracks: readonly Track[], inside: (f: number) => boolean): NonNullable<ClipTracking["renumbered"]> => {
+  const { fps } = old.analysis;
+  const byFrame = new Map<number, { id: number; box: Track["samples"][number]["box"] }[]>();
+  const framesOf = new Map<number, Set<number>>();
+  for (const track of tracks) {
+    framesOf.set(track.id, new Set(track.samples.map((sample) => sample.f)));
+    for (const sample of track.samples) {
+      if (sample.predicted === true || !inside(sample.f)) continue;
+      const seen = byFrame.get(sample.f) ?? [];
+      seen.push({ id: track.id, box: sample.box });
+      byFrame.set(sample.f, seen);
+    }
+  }
+  const found = [...(old.renumbered ?? [])];
+  for (const track of old.tracks) {
+    const has = framesOf.get(track.id);
+    const runs: { other: number; first: number; seen: number }[] = [];
+    let open: (typeof runs)[number] | null = null;
+    for (const sample of track.samples) {
+      if (!inside(sample.f) || sample.predicted === true) continue;
+      const other = has?.has(sample.f) === true ? undefined : byFrame.get(sample.f)?.find((candidate) => iou(candidate.box, sample.box) >= BOX_OVERLAP)?.id;
+      if (has?.has(sample.f) === true) open = null;
+      if (other === undefined) continue;
+      if (open === null || open.other !== other) runs.push((open = { other, first: sample.f, seen: 0 }));
+      open.seen += 1;
+    }
+    for (const { other, first, seen } of runs) {
+      if (seen < SWAPPED_FRAMES) continue;
+      // Up to where the old id comes back, or the other number ends.
+      const last = Math.min(tracks.find((candidate) => candidate.id === other)!.lastFrame, ...[...(has ?? [])].filter((f) => f > first).map((f) => f - 1));
+      found.push({ track: track.id, from: r2(first / fps), to: r2(last / fps) });
+    }
+  }
+  // One entry per stretch however often it was tracked again.
+  const out: typeof found = [];
+  for (const entry of found.sort((a, b) => a.track - b.track || a.from - b.from)) {
+    const last = out[out.length - 1];
+    if (last !== undefined && last.track === entry.track && entry.from <= last.to + 0.05) last.to = Math.max(last.to, entry.to);
+    else out.push({ ...entry });
+  }
+  return out;
+};
+
+const withRenumbered = (list: NonNullable<ClipTracking["renumbered"]>): Pick<ClipTracking, "renumbered"> => (list.length === 0 ? {} : { renumbered: list });
+
 /** `scene`: the entries of the clip's 3D scene: the tracks they join as one person, and the ids they still name. */
 export const mergeTracking = (old: ClipTracking | null, next: ClipTracking, scene: readonly MomentScene[] = []): ClipTracking => {
   // The highest id this clip ever gave: one the story still names must never come back as someone else.
@@ -97,7 +153,7 @@ export const mergeTracking = (old: ClipTracking | null, next: ClipTracking, scen
   const range = next.ranges?.[0];
   if (range === undefined || !comparable) {
     const tracks = joinedTracks(old.tracks, matched.tracks, matched.ids, () => false, [], highest(old) + 1);
-    return { ...next, tracks, lastTrackId: highest(old, { ...next, tracks }) };
+    return { ...next, tracks, lastTrackId: highest(old, { ...next, tracks }), ...withRenumbered(comparable ? renumberedAfter(old, tracks, () => true) : []) };
   }
   const fps = next.analysis.fps;
   const lo = Math.round(range.from * fps);
@@ -178,6 +234,7 @@ export const mergeTracking = (old: ClipTracking | null, next: ClipTracking, scen
     teams: oa !== null && ob !== null ? old.teams : next.teams,
     tracks,
     lastTrackId: Math.max(highest(old), ...tracks.map((track) => track.id)),
+    ...withRenumbered(renumberedAfter(old, tracks, (f) => !outside(f))),
     ball: {
       samples: ballSamples,
       note:

@@ -195,7 +195,7 @@ const Strip = ({
           </>
         ) : error !== null ? (
           <>
-            <strong>Render failed</strong>
+            <strong>Not rendered</strong>
             <span>
               {error}
               {stale ? ` The ${name} here is still the old one.` : ""}

@@ -102,9 +102,14 @@ export const highestNamedTrack = (entries: readonly MomentScene[]): number =>
 /** Where one track can be drawn: the stretches of its samples with a pitch position. */
 export type TrackSpans = { id: number; spans: TimeRange[] };
 
-/** A player the story names who is not in the tracking when the story uses them. */
+/** A player the story names who is not in the tracking when the story uses them, or only up to a point. */
 export type MissingPlayer = {
   track: number;
+  /**
+   * The source second from which they go by another number, because tracking again split them off (ticket scl-hyt.5);
+   * null when they are missing altogether.
+   */
+  from: number | null;
   /** Their label in the story, else their shirt number; null when the story gives neither. */
   name: string | null;
   /** What will not show, in time order. */
@@ -130,6 +135,18 @@ const covered = (spans: readonly TimeRange[], parts: readonly TimeRange[]): numb
   return there.reduce((sum, value) => sum + value, 0) / length;
 };
 
+/** The parts of a range the spans leave open. */
+const without = (range: TimeRange, spans: readonly TimeRange[]): TimeRange[] => {
+  const gaps: TimeRange[] = [];
+  let reached = range.from;
+  for (const other of [...spans].sort((a, b) => a.from - b.from)) {
+    if (other.from > reached) gaps.push({ from: reached, to: Math.min(other.from, range.to) });
+    reached = Math.max(reached, other.to);
+  }
+  if (reached < range.to) gaps.push({ from: reached, to: range.to });
+  return gaps.filter((gap) => gap.to > gap.from);
+};
+
 const nameOf = (entry: MomentScene, track: number): string | null => {
   const identities = (entry.identities ?? []).filter((identity) => identity.track === track);
   const labels = [...new Set(identities.flatMap((identity) => identity.label ?? []))];
@@ -143,9 +160,18 @@ const nameOf = (entry: MomentScene, track: number): string | null => {
  * Derived from the saved documents alone, so it holds until one of them is
  * put right. `cameras`: the stretches with a pitch camera; a use outside
  * them or outside the moment draws nothing whoever it names, and is not the
- * player's fault (the plan asks for Tracking there).
+ * player's fault (the plan asks for Tracking there). `renumbered`: where the
+ * tracking says a person goes by another number than before: someone the
+ * story uses there loses their number part of the way, which leaving the
+ * picture does not do.
  */
-export const missingPlayers = (entry: MomentScene | undefined, moment: TimeRange, tracks: readonly TrackSpans[], cameras: readonly TimeRange[]): MissingPlayer[] => {
+export const missingPlayers = (
+  entry: MomentScene | undefined,
+  moment: TimeRange,
+  tracks: readonly TrackSpans[],
+  cameras: readonly TimeRange[],
+  renumbered: readonly (TimeRange & { track: number })[],
+): MissingPlayer[] => {
   if (entry === undefined) return [];
   const spansOf = new Map(tracks.map((track) => [track.id, track.spans]));
   // Merged tracks are one person: any of them being there is that person being there.
@@ -184,6 +210,25 @@ export const missingPlayers = (entry: MomentScene | undefined, moment: TimeRange
       at(use.track).lost.push({ at: use.from, shows: use.shows });
     }
   }
+  // Who goes by another number for a part the story uses them in, and nobody the story gives the same name stands in.
+  const from = new Map<number, number>();
+  const uses = trackUses(entry)
+    .filter((use) => use.kind !== "hide" && use.kind !== "merge" && !hidden.has(use.track) && spansOf.has(use.track))
+    // A name without times is drawn through the whole moment, also where it was made longer than its story.
+    .map((use) => (use.kind === "identity" && use.whole ? { ...use, from: Math.min(use.from, moment.from), to: Math.max(use.to, moment.to) } : use));
+  for (const use of uses) {
+    const name = nameOf(entry, use.track);
+    const namesakes = name === null ? [] : [...spansOf].filter(([id]) => nameOf(entry, id) === name).flatMap(([, spans]) => spans);
+    const there = [...personSpans(use.track), ...namesakes];
+    for (const part of shownPart(use)) {
+      for (const stretch of renumbered) {
+        if (root(stretch.track) !== root(use.track)) continue;
+        const gone = without({ from: Math.max(part.from, stretch.from), to: Math.min(part.to, stretch.to) }, there).find((gap) => gap.to - gap.from > NEAR);
+        if (gone !== undefined) from.set(use.track, Math.min(from.get(use.track) ?? Infinity, gone.from));
+      }
+    }
+  }
+  for (const track of from.keys()) at(track);
   /** An identity split at a time is one loss when every part of it is lost. */
   const identityLost = (track: number, lost: { shows: string }[]): boolean => {
     const parts = trackUses(entry).filter((use) => use.kind === "identity" && use.track === track && shownPart(use).length > 0);
@@ -193,6 +238,7 @@ export const missingPlayers = (entry: MomentScene | undefined, moment: TimeRange
     .sort(([a], [b]) => a - b)
     .map(([track, { lost, extra }]) => ({
       track,
+      from: from.get(track) ?? null,
       name: nameOf(entry, track) ?? nameOf(entry, root(track)),
       // In time order; the same words once (an arrow with several points on the same player).
       lost: [...new Set(lost.sort((a, b) => a.at - b.at).map(({ shows }) => (shows.startsWith(NAMED) && identityLost(track, lost) ? NAMED : shows)))],

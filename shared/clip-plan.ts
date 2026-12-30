@@ -46,6 +46,19 @@ export type ClipPlan = {
   cameras: TimeRange[];
 };
 
+/**
+ * What the editor's one button offers. "Make 3D": a moment that would show
+ * was never made (never tracked, or without a story) and can be. Else it
+ * speaks of the video rendered last: `stale` is null without one.
+ */
+export type PipelineAction = "Make 3D" | "Update video" | "Render" | "Up to date";
+export const pipelineAction = (moments: readonly MomentPlan[], stale: boolean | null): PipelineAction => {
+  const shown = moments.filter((moment) => moment.shows !== "outside");
+  if (shown.some((moment) => moment.direction.state === "needed" || (moment.shows === "footage" && moment.tracking.state === "needed"))) return "Make 3D";
+  if (stale === null) return "Render";
+  return stale || shown.some((moment) => moment.tracking.state === "needed") ? "Update video" : "Up to date";
+};
+
 /** The plan of one 3D moment, or undefined when the saved clip edit does not have it (a change not saved yet). */
 export const momentPlanOf = (plan: ClipPlan | null, moment: TimeRange): MomentPlan | undefined =>
   plan?.moments.find((candidate) => Math.abs(candidate.from - moment.from) < 1e-3 && Math.abs(candidate.to - moment.to) < 1e-3);
@@ -53,9 +66,12 @@ export const momentPlanOf = (plan: ClipPlan | null, moment: TimeRange): MomentPl
 /** A missing player as the warning names them: "Man Utd 2 (#56)", or "Player #56" without a name. */
 export const missingName = ({ name, track }: MissingPlayer): string => (name === null ? `Player #${track}` : `${name} (#${track})`);
 
+/** What is wrong with a missing player: "is missing from the tracking", or from when they go by another number. */
+export const missingWhat = ({ from }: MissingPlayer): string => (from === null ? "is missing from the tracking" : `loses their number from ${(Math.round(from * 10) / 10).toFixed(1)} s`);
+
 /** What the edited video leaves out (or may add) because of a missing player, as one sentence. */
-export const missingEffect = ({ lost, extra }: MissingPlayer): string =>
-  [lost.length > 0 ? `Will not show: ${lost.join(", ")}.` : null, extra].filter((part) => part !== null).join(" ");
+export const missingEffect = ({ from, lost, extra }: MissingPlayer): string =>
+  [from === null ? null : "After that they show without their name and number.", lost.length > 0 ? `Will not show: ${lost.join(", ")}.` : null, extra].filter((part) => part !== null).join(" ");
 
 const CHANGED_NAMES: Record<RenderDocument, string> = {
   edit: "the clip edit",

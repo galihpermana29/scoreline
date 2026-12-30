@@ -1433,6 +1433,10 @@ kbd {
   .ce-render-watch:hover {
     text-decoration: underline;
   }
+
+  .ce-run-chip:hover {
+    background: var(--fill-hover);
+  }
 }
 
 .ce-render-error {
@@ -1470,6 +1474,76 @@ kbd {
 /* What each 3D moment needs (ticket scl-hyt.4). */
 .ce-plan {
   margin-top: 16px;
+}
+
+/* A tick beside what it switches on. */
+.ce-plan-tick {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.ce-plan-tick:has(:disabled) {
+  cursor: default;
+}
+
+.ce-plan-tick input {
+  flex: none;
+  margin: 0;
+  /* On the words' baseline, optically centred on them. */
+  transform: translateY(2px);
+  accent-color: var(--label);
+}
+
+.ce-plan-steps .ce-plan-tick {
+  gap: 6px;
+}
+
+.ce-plan-state.is-run-done {
+  color: var(--label);
+}
+
+.ce-plan-state.is-run-failed {
+  color: var(--red);
+}
+
+.ce-plan-state.is-run-skipped,
+.ce-plan-state.is-run-stopped,
+.ce-run-warning {
+  color: var(--orange);
+}
+
+.ce-plan-reason .ce-render-bar {
+  display: inline-block;
+  margin-right: 8px;
+  vertical-align: middle;
+}
+
+.ce-run-warning {
+  display: block;
+}
+
+/* The run in the top bar: opens its steps. */
+.ce-run-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 8px;
+  background: var(--fill);
+  color: var(--label);
+  font: var(--style-footnote-em);
+  font-variant-numeric: tabular-nums;
+}
+
+.ce-run-chip.is-warning {
+  color: var(--orange);
+}
+
+.ce-run-chip.is-error {
+  color: var(--red);
 }
 
 /* Start stays in reach however many moments the list holds. */
@@ -1534,7 +1608,7 @@ kbd {
 
 .ce-plan-steps > li {
   display: grid;
-  grid-template-columns: 44px 82px 1fr;
+  grid-template-columns: 62px 82px 1fr;
   align-items: baseline;
   gap: 8px;
   font: var(--style-footnote);

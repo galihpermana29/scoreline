@@ -21,7 +21,7 @@ import type { Vec2 } from "../../shared/clip-pitch";
 import { BALL_LEAD, clampToSurround, offPitch } from "../../shared/clip-ball";
 import { buildTimeline, playheadSource, type TimelinePiece } from "../../shared/clip-timeline";
 import { saveClipEdit } from "../api/clipEdit";
-import { fetchGrass, fetchScene3d, fetchTrackingSlice, saveScene3d } from "../api/scene3d";
+import { fetchGrass, fetchScene3d, fetchScene3dVersion, fetchTrackingSlice, saveScene3d, type Scene3dSave } from "../api/scene3d";
 import { Moments3d } from "../scene3d/runtime";
 import { clipTitle, clipVideoUrl, fetchPlan, matchLine, type LibraryClip } from "../api/clips";
 import type { ClipPlan } from "../../shared/clip-plan";
@@ -34,6 +34,7 @@ import { Inspector, Swatches } from "./Inspector";
 import { FreeCamera } from "./freeCamera";
 import { MissingBar } from "./MissingPlayers";
 import { RenderControl } from "./RenderControl";
+import { useRun } from "./useRun";
 import { freeTime, MIN_GAP, pairRanges, rangeKey, withCustomAngle, type Range } from "./povs";
 import { flightNeeds, FLIGHT_HINTS, flightSetMessage, inAirStretch, KICK_TOUCH, refusalMessage, SAME_KEY, settleAir, TOUCH_HEIGHT, withKeyAir, withKeyAt, touchMessage, withKeyToucher, withoutPart, withStretch, type BallPart, type BallPick } from "./ball";
 import { Stage } from "./Stage";
@@ -73,22 +74,32 @@ export const ClipEditor = ({ clip, initial, initialPlan }: { clip: LibraryClip; 
   const duration = clip.clip.durationSeconds;
   // The clip's 3D scene (written by the analysis agent, docs/clip-scene3d-format.md): read on open and whenever the window regains focus.
   const [scene3d, setScene3d] = useState<Scene3d | null>(null);
+  /** The scene's saves, one at a time in the order made (`updateScene`), and how many there were. */
+  const sceneQueue = useRef<Promise<string | null>>(Promise.resolve(null));
+  const sceneChanges = useRef(0);
   // Bumped when the director agent saved a moment's entry: the scene reloads at once.
   const [sceneTick, setSceneTick] = useState(0);
   useEffect(() => {
     let cancelled = false;
-    const load = () =>
-      fetchScene3d(clip.id).then(
+    const load = async (): Promise<void> => {
+      // A change made here and not saved yet is not in the server's scene: read it after that, or the change would vanish.
+      const changes = sceneChanges.current;
+      await sceneQueue.current;
+      return fetchScene3d(clip.id).then(
         (scene) => {
-          if (!cancelled) setScene3d((current) => (current !== null && JSON.stringify(current) === JSON.stringify(scene) ? current : scene));
+          if (cancelled) return;
+          if (changes !== sceneChanges.current) return void load();
+          setScene3d((current) => (current !== null && JSON.stringify(current) === JSON.stringify(scene) ? current : scene));
         },
         () => undefined,
       );
+    };
+    const onFocus = () => void load();
     void load();
-    window.addEventListener("focus", load);
+    window.addEventListener("focus", onFocus);
     return () => {
       cancelled = true;
-      window.removeEventListener("focus", load);
+      window.removeEventListener("focus", onFocus);
     };
   }, [clip.id, sceneTick]);
   // What each 3D moment needs, as the server judges the saved documents (ticket scl-hyt.4). Its `cameras` also say which
@@ -109,6 +120,8 @@ export const ClipEditor = ({ clip, initial, initialPlan }: { clip: LibraryClip; 
     setSceneTick((value) => value + 1);
     setTrackedTick((value) => value + 1);
   }, []);
+  // The one-press run (ticket scl-hyt.5): each step it finishes brings a new tracking, story or video.
+  const clipRun = useRun(clip.id, onDirected);
   const [savedTick, setSavedTick] = useState(0);
   const planAsked = useRef(0);
   useEffect(() => {
@@ -134,15 +147,20 @@ export const ClipEditor = ({ clip, initial, initialPlan }: { clip: LibraryClip; 
   // takes it at once; when persisted it is applied again to the latest saved scene (so an agent's or another tab's
   // entries are kept) and saved, one save at a time in the order made. Each change is a pure transform, so applying it
   // again on a fresh copy is safe.
-  const sceneQueue = useRef<Promise<string | null>>(Promise.resolve(null));
   const updateScene = useCallback(
     (transform: (scene: Scene3d) => Scene3d, persist = true): Promise<string | null> => {
       setScene3d((current) => transform(current ?? emptyScene3d(clip.id)));
       if (!persist) return Promise.resolve(null);
+      sceneChanges.current += 1;
       const run = sceneQueue.current.then(async (): Promise<string | null> => {
         try {
-          const next = transform(await fetchScene3d(clip.id));
-          const outcome = await saveScene3d(next);
+          let outcome: Scene3dSave;
+          let tries = 0;
+          do {
+            const { scene, version } = await fetchScene3dVersion(clip.id);
+            outcome = await saveScene3d(transform(scene), version);
+            tries += 1;
+          } while (outcome.kind === "changed" && tries < 5);
           if (outcome.kind === "saved") {
             // The render status and the grass refresh as after an edit save (a finished render is now stale).
             setSavedTick((value) => value + 1);
@@ -151,7 +169,7 @@ export const ClipEditor = ({ clip, initial, initialPlan }: { clip: LibraryClip; 
           setSceneTick((value) => value + 1);
           return outcome.kind === "invalid"
             ? `Not saved: ${outcome.problems[0]?.path ?? ""} ${outcome.problems[0]?.message ?? "is not valid"}`.trim()
-            : `Not saved: ${outcome.message}`;
+            : `Not saved: ${outcome.kind === "failed" ? outcome.message : "the 3D scene keeps changing on the server"}`;
         } catch (error) {
           setSceneTick((value) => value + 1);
           return `Not saved: ${error instanceof Error ? error.message : String(error)}`;
@@ -1042,7 +1060,7 @@ export const ClipEditor = ({ clip, initial, initialPlan }: { clip: LibraryClip; 
             ↷
           </button>
         </span>
-        <RenderControl clipId={clip.id} flush={flush} savedTick={savedTick} onCalibrate={calibrateMoment} />
+        <RenderControl clipId={clip.id} flush={flush} savedTick={savedTick} plan={plan} clipRun={clipRun} onCalibrate={calibrateMoment} />
       </header>
 
       <nav className="ce-rail" aria-label="Drawing tools">
@@ -1229,6 +1247,7 @@ export const ClipEditor = ({ clip, initial, initialPlan }: { clip: LibraryClip; 
           scene={scene3d}
           moments3d={moments3d}
           plan={plan}
+          runGoing={clipRun.run?.state === "running"}
           onTracked={onTracked}
           onDirected={onDirected}
           styleMoment={styleMoment}

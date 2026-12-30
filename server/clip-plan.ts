@@ -38,6 +38,8 @@ export type TrackingDigest = {
   cuts: number[];
   /** Where every tracked person has a pitch position. */
   tracks: TrackSpans[];
+  /** Where a person goes by another number than before (shared/clip-tracking.ts). */
+  renumbered: (TimeRange & { track: number })[];
   shots: {
     from: number;
     to: number;
@@ -71,6 +73,7 @@ export const digestTracking = (tracking: ClipTracking): TrackingDigest => {
     cameras: pitchCameraRanges(tracking),
     cuts: tracking.cuts,
     tracks: tracking.tracks.map((track) => ({ id: track.id, spans: drawnSpans(track, fps) })),
+    renumbered: tracking.renumbered ?? [],
     shots: tracking.shots.map((shot) => ({
       from: shot.firstFrame / fps,
       to: shot.lastFrame / fps,
@@ -221,7 +224,7 @@ export const planClip = (input: {
       shows: shown.has(index) ? "3d" : moment.to <= edit.trim.start || moment.from >= edit.trim.end ? "outside" : "footage",
       ...steps,
       direction: planDirection(edit, entry, range, steps.calibration.state === "ready"),
-      missing: missingPlayers(entry, range, tracking?.tracks ?? [], cameras),
+      missing: missingPlayers(entry, range, tracking?.tracks ?? [], cameras, tracking?.renumbered ?? []),
     };
   });
   const waiting = moments.some((moment) => moment.shows !== "outside" && (moment.tracking.state === "needed" || moment.direction.state === "needed"));

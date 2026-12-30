@@ -72,7 +72,11 @@
  *   - the director agent (ticket scl-99s.3, server/clip-direct.ts):
  *     POST /api/clips/<id>/direct {from, to} runs `claude -p` to write that
  *     3D moment's scene entry, GET reports availability and progress;
- *     `frame?tracks=1` draws the tracking's ids on a source frame.
+ *     `frame?tracks=1` draws the tracking's ids on a source frame;
+ *   - the run (ticket scl-hyt.5, server/clip-run.ts): POST
+ *     /api/clips/<id>/run does the ticked Tracks and agent runs and one
+ *     render from a snapshot of the clip, GET reports every step, DELETE
+ *     stops it. Its agent works on `/api/runs/<run id>/api/clips/<id>/...`.
  *
  * The whole point of this shape is EGRESS: the source's media CDN only
  * serves video segments to clean residential IPs (measured 2026-12-13 -
@@ -105,8 +109,10 @@ import { once } from "node:events";
 import { configEndpoint, probePlayerEndpoint, resolveRedirectEndpoint } from "./endpoints.js";
 import { workerRouter } from "./media-worker.js";
 import { createRecorder, recorderConfigFrom, type ClipOutcome, type ClipRequest } from "./recorder.js";
-import { createClipLibrary, isPackageId, safeDownloadBase, safeDownloadName } from "./clip-library.js";
-import { createRenderer } from "./clip-render.js";
+import { createClipLibrary, isPackageId, sceneVersion, safeDownloadBase, safeDownloadName } from "./clip-library.js";
+import { createRenderer, type RendererConfig } from "./clip-render.js";
+import { createRuns } from "./clip-run.js";
+import type { RunRequest } from "../shared/clip-run.js";
 import { FPS_3D_VALUES, RESOLUTIONS, type Fps3d, type Resolution } from "../shared/clip-render-options.js";
 import { planClip } from "./clip-plan.js";
 import { createTrackingJobs, modelsDirFrom } from "./clip-track.js";
@@ -132,22 +138,20 @@ const PAGE_ROUTE = /^\/[a-z][a-z]\/player\.html$/;
 
 const recorderConfig = recorderConfigFrom(process.env, REPO_ROOT);
 const recorder = createRecorder(recorderConfig);
-const library = createClipLibrary(recorderConfig.libraryDir, { ffmpeg: recorderConfig.ffmpeg });
+const clipLibrary = createClipLibrary(recorderConfig.libraryDir, { ffmpeg: recorderConfig.ffmpeg });
 
 /** The one text font of clip edits: the client build's copy, or public/ when running from a checkout without a build. */
 const CLIP_FONT_PATH = [join(STATIC_DIR, CLIP_FONT_FILE), join(REPO_ROOT, "public", CLIP_FONT_FILE)].find((file) => existsSync(file)) ?? join(STATIC_DIR, CLIP_FONT_FILE);
-const renderer = createRenderer(
-  {
-    ffmpeg: recorderConfig.ffmpeg,
-    ffprobe: recorderConfig.ffprobe,
-    fontFile: CLIP_FONT_PATH,
-    libraryDir: recorderConfig.libraryDir,
-    // 3D moments are drawn by this server's own /scene3d.html in headless Chromium.
-    scenePageUrl: `http://127.0.0.1:${PORT}/scene3d.html`,
-    chromium: (process.env["SCORELINE_CHROMIUM"] ?? "").trim() || null,
-  },
-  library,
-);
+const rendererConfig: RendererConfig = {
+  ffmpeg: recorderConfig.ffmpeg,
+  ffprobe: recorderConfig.ffprobe,
+  fontFile: CLIP_FONT_PATH,
+  libraryDir: recorderConfig.libraryDir,
+  // 3D moments are drawn by this server's own /scene3d.html in headless Chromium.
+  scenePageUrl: `http://127.0.0.1:${PORT}/scene3d.html`,
+  chromium: (process.env["SCORELINE_CHROMIUM"] ?? "").trim() || null,
+};
+const clipRenderer = createRenderer(rendererConfig, clipLibrary);
 
 /** Import (ticket scl-7rb.23, server/clip-import.ts): resumable uploads of video files, converted into Clip packages one at a time. */
 const imports = createImports({ ffmpeg: recorderConfig.ffmpeg, ffprobe: recorderConfig.ffprobe, libraryDir: recorderConfig.libraryDir, minFreeBytes: recorderConfig.minFreeBytes });
@@ -157,10 +161,10 @@ const macWorkers = createTrackWorkerHub();
 
 /** The tracking job (ticket scl-99s.1, server/clip-track.ts): `<id>.tracking.json` next to the clip. */
 const trackerConfig = { ffmpeg: recorderConfig.ffmpeg, ffprobe: recorderConfig.ffprobe, modelsDir: modelsDirFrom(process.env, REPO_ROOT), libraryDir: recorderConfig.libraryDir };
-const tracking = createTrackingJobs(trackerConfig, library, macWorkers);
+const tracking = createTrackingJobs(trackerConfig, clipLibrary, macWorkers);
 
 /** The ball pass (ticket scl-7rb.21, server/clip-ballpass.ts): `<id>.ballpass.json`, what the crop frame's Follow ball follows. */
-const ballPasses = createBallPassJobs(trackerConfig, library, macWorkers);
+const ballPasses = createBallPassJobs(trackerConfig, clipLibrary, macWorkers);
 
 /**
  * Tracks a stretch for the director (ticket scl-99s.3) through the same
@@ -192,7 +196,11 @@ const ensureTracking: EnsureTracking = async (id, range, onProgress, isCancelled
 };
 
 /** The director agent (ticket scl-99s.3, server/clip-direct.ts): `claude -p` writes a 3D moment's scene entry through this server's API. */
-const director = createDirectorJobs(directorConfigFrom(process.env, REPO_ROOT, `http://127.0.0.1:${PORT}`), library, ensureTracking);
+const OWN_ORIGIN = `http://127.0.0.1:${PORT}`;
+const director = createDirectorJobs(directorConfigFrom(process.env, REPO_ROOT, OWN_ORIGIN), clipLibrary, ensureTracking);
+
+/** The one-press run (ticket scl-hyt.5, server/clip-run.ts): Track, the agent and one render from a snapshot of the clip. */
+const runs = createRuns({ library: clipLibrary, rendererConfig, tracking, director, renderer: clipRenderer, origin: OWN_ORIGIN });
 
 /** `/api/clips/<id>/video` and `/api/clips/<id>`: one package of the Clip library. */
 const CLIP_VIDEO_ROUTE = /^\/api\/clips\/([^/]+)\/video$/;
@@ -216,6 +224,13 @@ const CLIP_SCENE3D_MOMENT_ROUTE = /^\/api\/clips\/([^/]+)\/scene3d\/moment$/;
 /** `/api/clips/<id>/plan`: what each 3D moment and each edited video needs, and why (server/clip-plan.ts). */
 const CLIP_PLAN_ROUTE = /^\/api\/clips\/([^/]+)\/plan$/;
 const CLIP_DIRECT_ROUTE = /^\/api\/clips\/([^/]+)\/direct$/;
+const CLIP_RUN_ROUTE = /^\/api\/clips\/([^/]+)\/run$/;
+/**
+ * `/api/runs/<run id>/api/clips/<id>/...`: what a run's agent is given instead of the live clip's address. The same
+ * handlers answer it over the run's snapshot, for the routes its brief names and no others.
+ */
+const RUN_SCOPE_ROUTE = /^\/api\/runs\/([0-9a-f-]{36})(\/api\/clips\/([^/]+)\/(frame|tracking|scene3d|scene3d\/moment|edit|grass))$/;
+const RUN_BUSY = "This clip has a run going (Make 3D / Update video). Wait for it, or stop it first.";
 
 /** Extension -> content-type for the static build's outputs and public/. */
 const MIME_TYPES: Record<string, string> = {
@@ -400,6 +415,20 @@ const renderRequestFrom = (body: unknown): { resolution: Resolution; fps3d: Fps3
   return resolution === undefined || fps3d === undefined ? null : { resolution, fps3d };
 };
 
+/** What Start asks a run for (shared/clip-run.ts); null when it does not read. */
+const runRequestFrom = (body: unknown): RunRequest | null => {
+  if (typeof body !== "object" || body === null) return null;
+  const { moments, render, where } = body as { moments?: unknown; render?: unknown; where?: unknown };
+  const video = render === null ? null : renderRequestFrom(render);
+  if (!Array.isArray(moments) || moments.length > 100 || render === undefined || (render !== null && (video === null || video.fps3d === null)) || (where !== "server" && where !== "mac")) return null;
+  const wanted = moments.map((value: unknown) => {
+    const { from, to, track, direct } = (typeof value === "object" && value !== null ? value : {}) as Record<string, unknown>;
+    return typeof from === "number" && typeof to === "number" && typeof track === "boolean" && typeof direct === "boolean" ? { from, to, track, direct } : null;
+  });
+  if (wanted.some((moment) => moment === null)) return null;
+  return { moments: wanted.flatMap((moment) => moment ?? []), render: video === null ? null : { resolution: video.resolution, fps3d: video.fps3d! }, where };
+};
+
 const text = (value: unknown, max = 200): string | null =>
   typeof value === "string" && value.trim() !== "" ? value.trim().slice(0, max) : null;
 const count = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) ? value : null);
@@ -467,13 +496,32 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
   const startedAt = Date.now();
   const url = req.url ?? "/";
   const rawPath = url.split("?")[0] ?? "/";
-  const pathname = rawPath === "/" ? "/" : rawPath.replace(/\/+$/, "") || "/";
+  const asked = rawPath === "/" ? "/" : rawPath.replace(/\/+$/, "") || "/";
+  // A run's agent works on that run's snapshot, everyone else on the Clip library.
+  const scoped = RUN_SCOPE_ROUTE.exec(asked);
+  const scope = scoped === null ? null : runs.scopeOf(scoped[1]!);
+  const pathname = scoped?.[2] ?? asked;
+  const { library, renderer } = scope ?? { library: clipLibrary, renderer: clipRenderer };
   res.on("finish", () => {
     const length = res.getHeader("content-length");
     logRequest(req, res.statusCode, typeof length === "string" ? Number.parseInt(length, 10) || 0 : 0, Date.now() - startedAt);
   });
 
   try {
+    if (asked.startsWith("/api/runs/")) {
+      if (scoped === null) {
+        json(res, 404, { message: "Not found." });
+        return;
+      }
+      if (scope === null || scope.clipId !== scoped[3]) {
+        json(res, 410, { message: "This run is over: nothing more is read or saved for it." });
+        return;
+      }
+      if (req.method !== "GET" && !(req.method === "PUT" && scoped[4] === "scene3d/moment" && scope.takesSaves)) {
+        json(res, 405, { message: "A run's agent reads its clip and saves only its moment's entry, while it is directing." });
+        return;
+      }
+    }
     // 0. The tim proxy (server/tim-proxy.ts): its own routes, and the
     //    root-relative requests a proxied tim page makes on this origin
     //    (recognised by their Referer), forwarded to its play host.
@@ -605,6 +653,10 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
         return;
       }
       const wanted = renderRequestFrom(await readJson(req));
+      if (runs.isActive(id)) {
+        json(res, 409, { message: RUN_BUSY });
+        return;
+      }
       if (wanted === null) {
         json(res, 400, { message: `A render is {"resolution": "full" | "draft", "fps3d": 30 | 50}; both may be left out.` });
         return;
@@ -614,6 +666,39 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
       else if (started.kind === "no-draft") json(res, 422, { message: "This clip's video is 720p or smaller already, so it has no draft: render it at full resolution." });
       else if (started.kind === "busy") json(res, 409, { message: "This clip is already rendering.", ...started.status });
       else json(res, 202, started.status);
+      return;
+    }
+    const runRoute = CLIP_RUN_ROUTE.exec(pathname);
+    if (runRoute !== null) {
+      const id = runRoute[1] ?? "";
+      if (req.method !== "GET" && req.method !== "POST" && req.method !== "DELETE") {
+        res.setHeader("allow", "GET, POST, DELETE");
+        json(res, 405, { message: "GET, POST or DELETE only." });
+        return;
+      }
+      if (!isPackageId(id) || (await library.describe(id)) === null) {
+        json(res, 404, { message: "No such clip." });
+        return;
+      }
+      if (req.method === "GET") {
+        json(res, 200, { run: runs.status(id) });
+        return;
+      }
+      if (req.method === "DELETE") {
+        // Stops the run: it reads as `stopping` until its active step is gone, then as `stopped`.
+        runs.stop(id);
+        json(res, 200, { run: runs.status(id) });
+        return;
+      }
+      const request = runRequestFrom(await readJson(req));
+      if (request === null) {
+        json(res, 400, { message: `A run is {"moments": [{"from", "to", "track", "direct"}], "render": {"resolution", "fps3d"} | null, "where": "server" | "mac"}.` });
+        return;
+      }
+      const started = await runs.start(id, request);
+      if (started.kind === "started") json(res, 202, { run: started.run });
+      else if (started.kind === "no-clip") json(res, 404, { message: "No such clip." });
+      else json(res, started.kind === "busy" ? 409 : started.kind === "invalid" ? 422 : 503, { message: started.message });
       return;
     }
     const planRoute = CLIP_PLAN_ROUTE.exec(pathname);
@@ -651,6 +736,10 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
       if (req.method === "GET") {
         // `mac`: whether a Mac track worker is connected (the editor's "Run on" choice).
         json(res, 200, { ...(await tracking.status(id)), mac: tracking.macWorker() });
+        return;
+      }
+      if (runs.isActive(id)) {
+        json(res, 409, { message: RUN_BUSY });
         return;
       }
       if (req.method === "DELETE") {
@@ -842,6 +931,10 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
         json(res, 200, await director.status(id));
         return;
       }
+      if (runs.isActive(id)) {
+        json(res, 409, { message: RUN_BUSY });
+        return;
+      }
       // The body names the 3D moment of the clip edit: {from, to}.
       const body = await readJsonBody(req, 4096);
       const value = body.ok && typeof body.value === "object" && body.value !== null ? (body.value as { from?: unknown; to?: unknown }) : {};
@@ -876,6 +969,7 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
         if (found === null) json(res, 404, { message: "No such clip." });
         else {
           res.setHeader("x-scene3d", found.saved ? "saved" : "empty");
+          res.setHeader("etag", sceneVersion(found.scene));
           json(res, 200, found.scene);
         }
         return;
@@ -886,8 +980,10 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
         else json(res, 400, { message: "The body is not JSON.", problems: [{ path: "", message: "must be a JSON object" }] });
         return;
       }
-      const outcome = await library.writeScene3d(id, body.value);
+      // `if-match` with the version it was made from: a story or an edit saved in between is never overwritten unseen.
+      const outcome = await library.writeScene3d(id, body.value, req.headers["if-match"] ?? null);
       if (outcome.kind === "no-clip") json(res, 404, { message: "No such clip." });
+      else if (outcome.kind === "changed") json(res, 412, { message: "The 3D scene changed since it was read; read it again." });
       else if (outcome.kind === "invalid") json(res, 422, { message: "The 3D scene is not valid.", problems: outcome.problems });
       else json(res, 200, outcome.scene);
       return;
@@ -1000,6 +1096,7 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
       }
       // A render of a clip being deleted stops first, so its file never reappears.
       if (isPackageId(id)) {
+        await runs.forget(id);
         renderer.cancel(id);
         tracking.cancel(id);
         ballPasses.cancel(id);
@@ -1076,6 +1173,9 @@ const main = async (): Promise<void> => {
   });
   await imports.start().catch((error: unknown) => {
     console.error("clip imports could not start:", error);
+  });
+  await runs.recover().catch((error: unknown) => {
+    console.error("interrupted runs could not be cleaned up:", error);
   });
   const server = createServer((req, res) => {
     void handle(req, res);

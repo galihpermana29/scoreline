@@ -78,17 +78,27 @@ export type DirectStatus = {
     | { state: "failed"; range: DirectRange; finishedAt: string; message: string; workspace: string | null };
 };
 
-export type DirectStart = { kind: "started"; status: DirectStatus } | { kind: "busy"; clipId: string; status: DirectStatus } | { kind: "unavailable"; message: string } | { kind: "no-moment" } | { kind: "no-clip" };
+/** How an agent run ended, once its process is gone. */
+export type DirectEnd = Extract<DirectStatus["job"], { state: "done" | "failed" }>;
+
+export type DirectStart = { kind: "started"; status: DirectStatus; finished: Promise<DirectEnd> } | { kind: "busy"; clipId: string; status: DirectStatus } | { kind: "unavailable"; message: string } | { kind: "no-moment" } | { kind: "no-clip" };
 
 export type DirectLibrary = {
   describe: (id: string) => Promise<ClipDescription | null>;
   readEdit: (id: string) => Promise<{ edit: ClipEdit; saved: boolean } | null>;
   readScene3d: (id: string) => Promise<{ scene: Scene3d; saved: boolean } | null>;
-  writeScene3d: (id: string, value: unknown) => Promise<{ kind: "saved" } | { kind: "invalid"; problems: { path: string; message: string }[] } | { kind: "no-clip" }>;
+  updateScene3d: (id: string, change: (scene: Scene3d) => Scene3d | null) => Promise<{ kind: "saved" | "unchanged" | "no-clip" } | { kind: "invalid"; problems: { path: string; message: string }[] }>;
   trackingPath: (id: string) => string;
   trackingDigest: (id: string) => Promise<TrackingDigest | null>;
   scene3dPath: (id: string) => string;
 };
+
+/**
+ * A run's snapshot (server/clip-run.ts): the agent reads and writes there,
+ * through its own base address, and never reaches the live clip. Tracking is
+ * the run's own step, so a scoped agent never starts one.
+ */
+export type DirectScope = { library: DirectLibrary; apiOrigin: string };
 
 export type DirectorConfig = {
   /** The Claude Code executable (`SCORELINE_CLAUDE`). */
@@ -653,6 +663,18 @@ const plainText = (text: string): string =>
 
 type AgentOutcome = { ok: true; costUsd: number | null; turns: number | null; summary: string } | { ok: false; message: string };
 
+/**
+ * Runs `$0 "$@"` for as long as this server lives: the server holds the other
+ * end of its stdin, and when it goes down the whole process group is killed, so no
+ * agent keeps spending for a server that is not there to take its work.
+ */
+const WITH_SERVER = `exec 3<&0
+"$0" "$@" 3<&- </dev/null & agent=$!
+(read -r _ <&3; kill -9 -$$) >/dev/null 2>&1 & guard=$!
+wait $agent; code=$?
+kill -9 $guard 2>/dev/null
+exit $code`;
+
 /** Runs `claude -p` in the workspace; the transcript goes to `transcript.jsonl` there. */
 const runAgent = async (
   config: DirectorConfig,
@@ -702,7 +724,7 @@ const runAgent = async (
       stderrLog.end();
       resolve(outcome);
     };
-    const child = spawn(config.claude, args, { cwd: workspace, stdio: ["ignore", "pipe", "pipe"], env: agentEnv(), detached: true });
+    const child = spawn("/bin/sh", ["-c", WITH_SERVER, config.claude, ...args], { cwd: workspace, stdio: ["pipe", "pipe", "pipe"], env: agentEnv(), detached: true });
     const kill = () => {
       try {
         if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
@@ -715,11 +737,9 @@ const runAgent = async (
       finish({ ok: false, message: `The agent ran past its time limit of ${Math.round(config.timeoutMs / 60_000)} minutes and was stopped.` });
     }, config.timeoutMs);
     const cancelPoll = setInterval(() => {
-      if (isCancelled()) {
-        kill();
-        finish({ ok: false, message: "Cancelled." });
-      }
-    }, 1000);
+      // It ends when the process is really gone (`close` below).
+      if (isCancelled()) kill();
+    }, 250);
     let steps = 0;
     let buffer = "";
     let result: { is_error?: boolean; result?: string; total_cost_usd?: number; num_turns?: number; subtype?: string } | null = null;
@@ -750,23 +770,23 @@ const runAgent = async (
       }
     });
     child.stderr.on("data", (chunk: Buffer) => stderrLog.write(chunk));
-    child.on("error", (error: NodeJS.ErrnoException) =>
-      finish({ ok: false, message: error.code === "ENOENT" ? `The agent command "${config.claude}" was not found on this server (SCORELINE_CLAUDE).` : error.message }),
-    );
+    child.on("error", (error) => finish({ ok: false, message: error.message }));
     child.on("close", (code) => {
-      if (result !== null && result.is_error !== true && result.subtype === "success") {
+      if (isCancelled()) finish({ ok: false, message: "The agent was stopped." });
+      else if (result !== null && result.is_error !== true && result.subtype === "success") {
         finish({ ok: true, costUsd: result.total_cost_usd ?? null, turns: result.num_turns ?? null, summary: plainText(result.result ?? lastText) });
       } else if (result !== null) {
         const why = result.subtype === "error_max_budget_usd" ? `it reached its spending cap of $${config.budgetUsd}` : (result.result ?? result.subtype ?? "an error");
         finish({ ok: false, message: `The agent stopped: ${why}.` });
-      } else finish({ ok: false, message: `The agent exited ${code ?? "abnormally"} without a result (see stderr.log in its workspace).` });
+      } else if (code === 127) finish({ ok: false, message: `The agent command "${config.claude}" was not found on this server (SCORELINE_CLAUDE).` });
+      else finish({ ok: false, message: `The agent exited ${code ?? "abnormally"} without a result (see stderr.log in its workspace).` });
     });
   });
 };
 
 // ---------- the jobs ----------
 
-type Job = { status: DirectStatus["job"]; cancelled: boolean };
+type Job = { status: DirectStatus["job"]; cancelled: boolean; finished: Promise<DirectEnd> | null };
 
 export const createDirectorJobs = (config: DirectorConfig, library: DirectLibrary, ensureTracking: EnsureTracking) => {
   const jobs = new Map<string, Job>();
@@ -789,34 +809,38 @@ export const createDirectorJobs = (config: DirectorConfig, library: DirectLibrar
     return { available: why === null, unavailable: why, job: jobs.get(id)?.status ?? { state: "idle" } };
   };
 
-  const readTracking = (id: string): Promise<ClipTracking | null> =>
+  const readTracking = (library: DirectLibrary, id: string): Promise<ClipTracking | null> =>
     readFile(library.trackingPath(id), "utf8").then(
       (text) => JSON.parse(text) as ClipTracking,
       () => null,
     );
 
-  const run = async (id: string, range: DirectRange, job: Job): Promise<void> => {
+  const run = async (id: string, range: DirectRange, job: Job, scope: DirectScope | null): Promise<DirectEnd> => {
+    const source = scope?.library ?? library;
     const startedAt = new Date();
     const set = (patch: Partial<Extract<DirectStatus["job"], { state: "running" }>>) => {
       if (job.status.state === "running") job.status = { ...job.status, ...patch };
     };
     let workspace: string | null = null;
     try {
-      const found = await library.readEdit(id);
-      const clip = await library.describe(id);
+      const found = await source.readEdit(id);
+      const clip = await source.describe(id);
       if (found === null || clip === null) throw new Error("No such clip.");
       // 1. The tracking the moment needs, measured first when the planner says so.
       const uncalibrated = (reason: string) => new Error(`${reason} Without it the players cannot be placed on the pitch (Clip edit · Pitch calibration).`);
-      const plan = planTracking(found.edit, await library.trackingDigest(id), range);
-      if (plan.calibration.state === "needed") throw uncalibrated(plan.calibration.reason);
-      if (plan.tracking.state === "needed") {
+      const digest = await source.trackingDigest(id);
+      const plan = planTracking(found.edit, digest, range);
+      if (scope !== null) {
+        if (digest === null || !hasPitchCamera(digest.cameras, range)) throw new Error("The moment has no tracking the agent can use.");
+      } else if (plan.calibration.state === "needed") throw uncalibrated(plan.calibration.reason);
+      else if (plan.tracking.state === "needed") {
         set({ phase: "tracking", stage: "Tracking the moment first", progress: 0 });
         await ensureTracking(id, { from: Math.max(0, range.from - MOMENT_LEAD), to: range.to + MARGIN }, (progress, stage) => set({ progress, stage: `Tracking: ${stage}` }), () => job.cancelled);
         if (job.cancelled) throw new Error("Cancelled.");
-        const measured = await library.trackingDigest(id);
+        const measured = await source.trackingDigest(id);
         if (measured === null || !hasPitchCamera(measured.cameras, range)) throw uncalibrated("The moment was tracked, but no pitch calibration belongs to its shot. Set one inside the moment.");
       }
-      const tracking = await readTracking(id);
+      const tracking = await readTracking(source, id);
       if (tracking === null) throw new Error("The moment has no tracking.");
       set({ phase: "directing", stage: "Preparing the brief", progress: null });
       // 2. The workspace.
@@ -824,17 +848,18 @@ export const createDirectorJobs = (config: DirectorConfig, library: DirectLibrar
       workspace = join(config.workDir, id, `${range.from}-${range.to}-${stamp}`);
       await mkdir(join(workspace, "frames"), { recursive: true });
       await mkdir(join(workspace, "check"), { recursive: true });
-      const scene = (await library.readScene3d(id))?.scene ?? { version: 1 as const, clipId: id, moments: [] };
+      const scene = (await source.readScene3d(id))?.scene ?? { version: 1 as const, clipId: id, moments: [] };
       const summary = summariseTracking(tracking, range);
       await writeFile(join(workspace, "tracking-summary.json"), `${JSON.stringify(summary)}\n`);
       const drawings = describeDrawings(found.edit, scene, range, tracking);
       await writeFile(join(workspace, "drawings.json"), `${JSON.stringify(drawings, null, 1)}\n`);
-      await writeFile(join(workspace, "brief.md"), writeBrief({ clip, edit: found.edit, scene, range, apiOrigin: config.apiOrigin, tracking, summary, drawings }));
+      await writeFile(join(workspace, "brief.md"), writeBrief({ clip, edit: found.edit, scene, range, apiOrigin: scope?.apiOrigin ?? config.apiOrigin, tracking, summary, drawings }));
       for (const file of config.formatFiles) await writeFile(join(workspace, basename(file)), await readFile(file, "utf8"));
       const prompt = await readFile(config.promptFile, "utf8");
       // 3. The agent.
       set({ stage: "Starting the agent" });
-      const before = await stat(library.scene3dPath(id)).catch(() => null);
+      if (job.cancelled) throw new Error("The agent was stopped.");
+      const before = await stat(source.scene3dPath(id)).catch(() => null);
       const outcome = await runAgent(
         config,
         workspace,
@@ -845,15 +870,15 @@ export const createDirectorJobs = (config: DirectorConfig, library: DirectLibrar
       );
       if (!outcome.ok) throw new Error(outcome.message);
       // 4. It must actually have saved this moment's entry.
-      const after = await stat(library.scene3dPath(id)).catch(() => null);
-      const saved = (await library.readScene3d(id))?.scene;
+      const after = await stat(source.scene3dPath(id)).catch(() => null);
+      const saved = (await source.readScene3d(id))?.scene;
       const entry: MomentScene | undefined = saved === undefined ? undefined : sceneFor(saved, range);
       if (after === null || (before !== null && after.mtimeMs <= before.mtimeMs) || entry === undefined) {
         throw new Error("The agent finished without saving a scene entry for this moment.");
       }
       // 5. Its closing words stay with the entry it wrote (the edited video's notes carry them), and so does what it was
       // given: notes and drawings saved while it worked were not, so they read as a change.
-      await keepRecord(id, saved!, entry, outcome.summary, { ...range, brief: briefFingerprint(found.edit, range) });
+      await keepRecord(source, id, range, outcome.summary, { ...range, brief: briefFingerprint(found.edit, range) });
       const result: Extract<DirectStatus["job"], { state: "done" }> = {
         state: "done",
         range,
@@ -867,11 +892,14 @@ export const createDirectorJobs = (config: DirectorConfig, library: DirectLibrar
       await writeFile(join(workspace, "result.json"), `${JSON.stringify(result, null, 2)}\n`);
       job.status = result;
       console.log(`${result.finishedAt} directed ${id} ${range.from}-${range.to}: ${result.seconds}s, $${result.costUsd ?? "?"}, ${result.turns ?? "?"} turns (${workspace})`);
+      return result;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      job.status = { state: "failed", range, finishedAt: new Date().toISOString(), message, workspace };
-      if (workspace !== null) await writeFile(join(workspace, "result.json"), `${JSON.stringify(job.status, null, 2)}\n`).catch(() => undefined);
+      const failed: DirectEnd = { state: "failed", range, finishedAt: new Date().toISOString(), message, workspace };
+      job.status = failed;
+      if (workspace !== null) await writeFile(join(workspace, "result.json"), `${JSON.stringify(failed, null, 2)}\n`).catch(() => undefined);
       console.error(`${new Date().toISOString()} directing failed for ${id} ${range.from}-${range.to}: ${message}`);
+      return failed;
     }
   };
 
@@ -881,19 +909,23 @@ export const createDirectorJobs = (config: DirectorConfig, library: DirectLibrar
    * limit; a write that still fails is logged and the run stays done - the
    * scene the agent wrote is what matters.
    */
-  const keepRecord = async (id: string, scene: Scene3d, entry: MomentScene, summary: string, directed: DirectedFrom): Promise<void> => {
+  const keepRecord = async (library: DirectLibrary, id: string, range: DirectRange, summary: string, directed: DirectedFrom): Promise<void> => {
     const words = summary.trim();
     const kept = words.length > MAX_SUMMARY ? `${words.slice(0, MAX_SUMMARY - 1)}…` : words;
-    const next = { ...entry, directed };
-    if (kept === "") delete next.summary;
-    else next.summary = kept;
-    const outcome = await library.writeScene3d(id, { ...scene, moments: scene.moments.map((candidate) => (candidate === entry ? next : candidate)) });
+    const outcome = await library.updateScene3d(id, (scene) => {
+      const entry = sceneFor(scene, range);
+      if (entry === undefined) return null;
+      const next = { ...entry, directed };
+      if (kept === "") delete next.summary;
+      else next.summary = kept;
+      return { ...scene, moments: scene.moments.map((candidate) => (candidate === entry ? next : candidate)) };
+    });
     if (outcome.kind !== "saved") console.error(`${new Date().toISOString()} could not keep the director's record for ${id}: ${JSON.stringify(outcome)}`);
   };
 
   /** Starts directing one 3D moment of the clip edit (`range` must be one). */
-  const start = async (id: string, range: DirectRange): Promise<DirectStart> => {
-    const found = await library.readEdit(id);
+  const start = async (id: string, range: DirectRange, scope: DirectScope | null = null): Promise<DirectStart> => {
+    const found = await (scope?.library ?? library).readEdit(id);
     if (found === null) return { kind: "no-clip" };
     const moment = found.edit.time.find((effect) => effect.kind === "3d" && Math.abs(effect.from - range.from) < 1e-3 && Math.abs(effect.to - range.to) < 1e-3);
     if (moment === undefined) return { kind: "no-moment" };
@@ -906,21 +938,36 @@ export const createDirectorJobs = (config: DirectorConfig, library: DirectLibrar
     const job: Job = {
       status: { state: "running", range, startedAt: new Date().toISOString(), phase: "directing", stage: "Starting", progress: null, steps: 0 },
       cancelled: false,
+      finished: null,
     };
     jobs.set(id, job);
-    void run(id, range, job);
-    return { kind: "started", status: { available: true, unavailable: null, job: job.status } };
+    const begun = job.status;
+    job.finished = run(id, range, job, scope);
+    return { kind: "started", status: { available: true, unavailable: null, job: begun }, finished: job.finished };
+  };
+
+  /** The clip's agent run while it is going, else null. */
+  const active = (id: string): Extract<DirectStatus["job"], { state: "running" }> | null => {
+    const now = jobs.get(id)?.status;
+    return now?.state === "running" ? now : null;
+  };
+
+  /** Stops the clip's agent; its `finished` settles once the process is gone. What it did stays in its workspace. */
+  const stop = (id: string): void => {
+    const job = jobs.get(id);
+    if (job !== undefined) job.cancelled = true;
   };
 
   /** Stops the clip's run (it is being deleted) and removes its workspaces. */
   const cancel = async (id: string): Promise<void> => {
     const job = jobs.get(id);
-    if (job !== undefined) job.cancelled = true;
+    stop(id);
+    await job?.finished;
     jobs.delete(id);
     await rm(join(config.workDir, id), { recursive: true, force: true }).catch(() => undefined);
   };
 
-  return { start, status, cancel };
+  return { start, status, active, available, stop, cancel };
 };
 
 export type DirectorJobs = ReturnType<typeof createDirectorJobs>;

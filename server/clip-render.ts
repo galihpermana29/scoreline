@@ -78,7 +78,17 @@ export type RenderState =
 /** The job, both edited videos as they are now, and what the render dialog offers (null when the clip's video cannot be read). */
 export type RenderStatus = RenderState & { videos: Record<Resolution, EditedVideo | null>; options: RenderOptions | null };
 
-export type RenderStart = { kind: "started" | "busy"; status: RenderStatus } | { kind: "no-clip" } | { kind: "no-draft" };
+export type RenderStart = { kind: "started"; status: RenderStatus; finished: Promise<RenderEnd> } | { kind: "busy"; status: RenderStatus } | { kind: "no-clip" } | { kind: "no-draft" };
+
+/** How a render ended, once nothing of it runs any more. */
+export type RenderEnd = { ok: true; renderSeconds: number } | { ok: false; message: string };
+
+/**
+ * A run's snapshot (server/clip-run.ts): the render reads everything there
+ * and writes its video there; `land` then moves it into the Clip library
+ * (or throws when the run ended meanwhile), before the job counts as done.
+ */
+export type RenderScope = { library: RenderLibrary; libraryDir: string; land: () => Promise<void> };
 
 /** What the renderer needs from the Clip library. */
 export type RenderLibrary = {
@@ -888,48 +898,57 @@ export const createRenderer = (config: RendererConfig, library: RenderLibrary) =
    * Starts a render of the clip's saved edit (or the starter: the trimmed
    * clip as is). Without `fps3d` that video's own last choice is used.
    */
-  const start = async (id: string, wanted: { resolution: Resolution; fps3d: Fps3d | null }): Promise<RenderStart> => {
+  const start = async (id: string, wanted: { resolution: Resolution; fps3d: Fps3d | null }, scope: RenderScope | null = null): Promise<RenderStart> => {
     const { resolution } = wanted;
+    const source = scope?.library ?? library;
+    const jobConfig = scope === null ? config : { ...config, libraryDir: scope.libraryDir };
     if ((await library.readEdit(id)) === null) return { kind: "no-clip" };
     const before = await status(id);
     // Asked after the last await: two quick POSTs must not start two renders.
     const running = jobs.get(id);
     if (running?.status.state === "running") return { kind: "busy", status: { ...before, ...running.status } };
-    if (resolution === "draft" && before.options !== null && before.options.draft === null) return { kind: "no-draft" };
+    // A run checked its choice against its own snapshot at Start.
+    if (scope === null && resolution === "draft" && before.options !== null && before.options.draft === null) return { kind: "no-draft" };
     const settings: RenderSettings = { resolution, fps3d: wanted.fps3d ?? before.options?.last.fps3d[resolution] ?? DEFAULT_FPS_3D[resolution] };
     const startedAt = new Date().toISOString();
     const job: Job = { status: { state: "running", resolution, progress: 0, startedAt }, process: null };
     jobs.set(id, job);
-    const child = startJobProcess<RenderResult>({ kind: "render", config, id, settings }, (message) => {
+    const child = startJobProcess<RenderResult>({ kind: "render", config: jobConfig, id, settings }, (message) => {
       if (message.type === "progress" && job.status.state === "running") {
         job.status = { state: "running", resolution, progress: Math.round(message.progress * 1000) / 1000, startedAt };
       }
     });
     job.process = child;
-    child.result.then(
-      (result) => {
-        if (jobs.get(id) !== job) return;
+    const landed = child.result.then(async (result) => {
+      await scope?.land();
+      return result;
+    });
+    const ended = landed.then(
+      (result): RenderEnd => {
+        if (jobs.get(id) !== job) return { ok: true, renderSeconds: result.renderSeconds };
         finished.set(finishedKey(id, resolution), { durationSeconds: result.durationSeconds, renderSeconds: result.renderSeconds });
         console.log(`${new Date().toISOString()} rendered ${id} (${resolution}, 3D at most ${settings.fps3d} fps): ${result.totalFrames} frames, ${result.durationSeconds.toFixed(2)}s of video in ${result.renderSeconds}s`);
         jobs.delete(id);
+        return { ok: true, renderSeconds: result.renderSeconds };
       },
-      async (error: unknown) => {
+      async (error: unknown): Promise<RenderEnd> => {
         // A killed process cannot clean up after itself: its part file goes here.
-        await unlink(partPath(library.editedPath(id, resolution))).catch(() => undefined);
-        await unlink(partPath(library.editedNotesPath(id, resolution))).catch(() => undefined);
+        await unlink(partPath(source.editedPath(id, resolution))).catch(() => undefined);
+        await unlink(partPath(source.editedNotesPath(id, resolution))).catch(() => undefined);
         if (child.killed || jobs.get(id) !== job) {
           if (jobs.get(id) === job) jobs.delete(id);
-          return;
+          return { ok: false, message: "The render was stopped." };
         }
         const message = error instanceof Error ? error.message : String(error);
         console.error(`${new Date().toISOString()} render failed for ${id} (${resolution}): ${message}`);
         job.status = { state: "failed", resolution, message, finishedAt: new Date().toISOString() };
+        return { ok: false, message };
       },
     );
-    return { kind: "started", status: { ...before, ...job.status } };
+    return { kind: "started", status: { ...before, ...job.status }, finished: ended };
   };
 
-  /** Stops a running render (the clip is being deleted): its job process is killed and its part file removed. */
+  /** Stops a running render (the clip is being deleted, or its run was stopped): its job process is killed and its part file removed. */
   const cancel = (id: string): void => {
     const job = jobs.get(id);
     job?.process?.kill();
