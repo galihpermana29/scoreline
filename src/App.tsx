@@ -9,7 +9,7 @@ import { Sidebar, TabBar } from "./components/Sidebar";
 import { EASE_OUT, type OpenMatch } from "./components/tv";
 import { TOP_CATEGORIES, byPriority, categoryForSlug } from "./domain/categories";
 import { byKickoff, type Match } from "./domain/match";
-import { canWatch, matchHref } from "./lib/route";
+import { canWatch, matchFromRoute, matchHref } from "./lib/route";
 import { navigate, useLocation, type BrowseRoute, type Route } from "./lib/router";
 import { useAsync } from "./lib/useAsync";
 import { useMediaQuery } from "./lib/useMediaQuery";
@@ -252,6 +252,10 @@ export const App = () => {
   const lastStreamMatch = useRef<{ href: string; match: Match } | null>(null);
   if (watching !== null && streamMatchLive !== null) {
     lastStreamMatch.current = { href: watching.href, match: streamMatchLive };
+  } else if (watching !== null && feed.error !== null && lastStreamMatch.current?.href !== watching.href) {
+    // The feed itself is down (not: the match is gone from it). The link names the match, and the
+    // second source can still play it; the feed's own row takes over as soon as there is one.
+    lastStreamMatch.current = { href: watching.href, match: matchFromRoute(watching.match) };
   }
   const streamMatch =
     watching === null

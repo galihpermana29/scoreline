@@ -1,4 +1,6 @@
-import { matchPath } from "../../shared/route";
+import { matchPath, sportIdOfPath } from "../../shared/route";
+import { sportLabel } from "../api/aelive";
+import { sportThumb } from "../domain/artwork";
 import type { Match } from "../domain/match";
 
 /**
@@ -51,4 +53,44 @@ export const parseMatchRoute = (pathname: string): MatchRoute | null => {
   const [lang, sportPath, competitionSlug, idText, matchSlug] = hit.slice(1);
   if (!lang || !sportPath || !competitionSlug || !idText || !matchSlug) return null;
   return { lang, sportPath, competitionSlug, matchId: Number(idText), matchSlug };
+};
+
+/** "manchester-united" -> "Manchester United". */
+const nameOfSlug = (slug: string): string =>
+  slug
+    .split("-")
+    .filter(Boolean)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(" ");
+
+/**
+ * The match a deep link names, for when the feed does not answer: the link
+ * carries the sport and both teams, which is enough to open the watch screen
+ * and find the match's channels on the second source. Taken as live, since
+ * nothing says otherwise.
+ */
+export const matchFromRoute = (route: MatchRoute): Match => {
+  const sportId = sportIdOfPath(route.sportPath);
+  const [homeSlug = "", awaySlug = ""] = route.matchSlug.split(/-vs?-/);
+  const team = (slug: string) => ({ id: slug, name: nameOfSlug(slug), badge: null });
+  const home = team(homeSlug);
+  return {
+    id: `ae-${route.matchId}`,
+    sport: sportId === undefined ? nameOfSlug(route.sportPath) : sportLabel(sportId),
+    league: { id: route.competitionSlug, name: nameOfSlug(route.competitionSlug), badge: null },
+    home,
+    away: awaySlug === "" ? home : team(awaySlug),
+    homeScore: null,
+    awayScore: null,
+    kickoff: null,
+    status: { kind: "live", label: "LIVE" },
+    venue: null,
+    country: null,
+    round: null,
+    thumb: sportId === undefined ? null : sportThumb(sportId, String(route.matchId), `${home.name} ${nameOfSlug(awaySlug)}`),
+    ...(sportId === undefined ? {} : { sportId }),
+    slugs: { match: route.matchSlug, competition: route.competitionSlug },
+    ...(awaySlug === "" ? { titleOnly: true } : {}),
+    fromLink: true,
+  };
 };

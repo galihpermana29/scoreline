@@ -309,6 +309,15 @@ The full log of what was true when; re-verify before relying on any of it.
 - 2026-12-31: a drawing goes through the tracked camera on every tracked frame, also the one a calibration was set on (ticket scl-hyt.9, `groundMappingAt` in `shared/clip-ground.ts`).
   The rule of scl-7rb.9 let a calibration win on its own frame, but the tracker snaps it onto the painted lines and the players stand through that camera: on efae an arrow drawn at two players' feet missed them by up to 3.1 m (0.24 m now).
   The median distance fell at all 15 calibration frames of the 12 tracked clips; a drawing keeps the old tracked camera until the moment is tracked again, like the players.
+- 2026-12-31 (~02:25 WIB): the feed's path token is checked now, so the 2026-10-16 fact that the backend ignores it no longer holds.
+  Both data hosts answer our placeholder path with 423 and the text `Locked` for `/api/match/live` (every sport) and `/api/match/detail`, while `/api/common/params` still answers 200 without a token.
+  Host discovery is fine: the entry page lists the same two data hosts as `.env`.
+  The source's own page asks the same host with a 29-character token after `sfver` and gets 200, so the feed itself is alive.
+  Effect: the app's match list is empty; the match alerts use the same path and are expected to fail too (not checked). The token itself is not handled.
+  One browser run did get a match's server list while curl and Python still got 423, not explained.
+  What still works: a match link opens from its own words when the feed errors (`matchFromRoute` in `src/lib/route.ts`), and its tim channels are found by name among events on now (`fromLink` in `src/domain/timMatch.ts`).
+  Verified on Fulham v Arsenal: both tim channels in the menu, 1920x1080 through the proxy, a 30 s clip saved.
+  The tim player no longer starts by itself: it waits for a click, the first one can go to an ad tab, and with no playback within 30 s the app falls back to the direct embed, which cannot record.
 
 ## Environment quirks that look like bugs but are not
 

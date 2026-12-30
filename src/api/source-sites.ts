@@ -27,11 +27,11 @@ import { resolveRedirect } from "./redirect";
  */
 
 /**
- * Feed path on any data host. Stable across generations so far: the
- * `sfver%3Ctoken%3E` segment is ignored by the backend (the placeholder from
- * the originally discovered URL still answers today), so only the host moves.
+ * Feed path on any data host. Stable across generations so far: only the
+ * host moves, and since 2026-12-31 the request is signed by prepending
+ * `/sfver<token>` (shared/body-signature.ts) on the way out.
  */
-export const FEED_PATH = "/sfver%3Ctoken%3E/api/match/live";
+export const FEED_PATH = "/api/match/live";
 
 /**
  * The last-resort fallback host lists, served by the dev middleware

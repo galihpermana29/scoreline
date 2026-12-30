@@ -1,16 +1,23 @@
 import type { Match, MatchStatus, Team } from "../domain/match";
 import { sportThumb } from "../domain/artwork";
 import { parseFeed, type RawRow } from "../../shared/feed";
+import {
+  bodySignatureSpec,
+  parseBodySignature,
+  signedPath,
+  type BodySignatureSpec,
+} from "../../shared/body-signature";
 import { FEED_PATH, resetApiHosts, resolveApiHosts } from "./source-sites";
 
 /**
  * Client for the AE live-match feed, discovered by endpoint analysis
- * (2026-10-15). Plain HTTPS, no auth - the segment after `/sfver` is ignored
- * by the backend, so the literal placeholder from the discovered URL is kept
- * (see FEED_PATH in source-sites.ts). The feed host is NOT hardcoded: the
- * host family is discovered at runtime from the entry page and requests fail
- * over across it, so a host rotation keeps the feed alive. CORS is open and a
- * regular browser fetch passes the Cloudflare edge check.
+ * (2026-10-15). Plain HTTPS, no account auth - since 2026-12-31 the signed
+ * paths (`/sfver<token>/api/...`) take a short token minted by
+ * `/api/common/bs/<page>` right before the request (shared/body-signature.ts;
+ * the old placeholder now answers 423 Locked). The feed host is NOT hardcoded:
+ * the host family is discovered at runtime from the entry page and requests
+ * fail over across it, so a host rotation keeps the feed alive. CORS is open
+ * and a regular browser fetch passes the Cloudflare edge check.
  * Responses are binary protobuf (`PBMatchLiveResp`) with no published schema:
  * field numbers below were reconstructed from wire-format analysis.
  */
@@ -68,19 +75,76 @@ export const sportLabel = (sportId: number): string =>
  */
 let preferredHosts: readonly string[] | null = null;
 
+/** Signature tokens stay fresh for this long before we mint a new one. */
+const BODY_SIGNATURE_TTL_MS = 10 * 60_000;
+
+type CachedSignature = { token: string; at: number };
+
+/** Tokens by signing request (path + query), so repeated polls reuse one mint. */
+const bodySignatures = new Map<string, CachedSignature>();
+/** In-flight mint requests so parallel feed/sport loads share one call. */
+const bodySignatureRequests = new Map<string, Promise<string>>();
+
+const signatureKey = (spec: BodySignatureSpec): string => `${spec.path}?${spec.query}`;
+
+const fetchBodySignature = async (spec: BodySignatureSpec, hosts: readonly string[]): Promise<string> => {
+  let lastError: unknown = null;
+  for (const host of hosts) {
+    try {
+      const response = await fetch(`https://${host}${spec.path}?${spec.query}`);
+      if (!response.ok) throw new Error(`Signature request returned ${response.status}.`);
+      const token = parseBodySignature(new Uint8Array(await response.arrayBuffer()), spec.code);
+      if (token === null) throw new Error(`Signature response carried no code ${spec.code}.`);
+      bodySignatures.set(signatureKey(spec), { token, at: Date.now() });
+      return token;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("No data host signed the request.");
+};
+
+const getBodySignature = (spec: BodySignatureSpec, hosts: readonly string[], fresh = false): Promise<string> => {
+  const key = signatureKey(spec);
+  if (!fresh) {
+    const cached = bodySignatures.get(key);
+    if (cached !== undefined && Date.now() - cached.at < BODY_SIGNATURE_TTL_MS) return Promise.resolve(cached.token);
+    const pending = bodySignatureRequests.get(key);
+    if (pending !== undefined) return pending;
+  } else {
+    bodySignatures.delete(key);
+  }
+  let request: Promise<string>;
+  request = fetchBodySignature(spec, hosts).finally(() => {
+    if (bodySignatureRequests.get(key) === request) bodySignatureRequests.delete(key);
+  });
+  bodySignatureRequests.set(key, request);
+  return request;
+};
+
 /**
  * Raw protobuf bytes from the rotating data-host family, with the sticky
  * host preference and last-resort re-discovery that the live feed rides.
  * The stream-list reader in streams.ts fetches the same family (verified
  * live 2026-10-17: /api/match/detail answers on the feed's hosts with the
  * same open CORS), so a data-host rotation heals both without code changes.
+ * The signed paths get their token from the same host family; a 423 means
+ * the token rotated or expired, so one fresh mint retries the request.
  */
 export const fetchDataHostBytes = async (path: string, query: string): Promise<Uint8Array> => {
   const hosts = preferredHosts ?? (await resolveApiHosts());
+  const spec = bodySignatureSpec(path, query);
   let lastError: unknown = null;
   for (const host of hosts) {
     try {
-      const response = await fetch(`https://${host}${path}?${query}`);
+      let requestPath = path;
+      if (spec !== null) requestPath = signedPath(await getBodySignature(spec, hosts), path);
+      let response = await fetch(`https://${host}${requestPath}?${query}`);
+      if (response.status === 423 && spec !== null) {
+        await response.body?.cancel().catch(() => undefined);
+        requestPath = signedPath(await getBodySignature(spec, hosts, true), path);
+        response = await fetch(`https://${host}${requestPath}?${query}`);
+      }
       if (!response.ok) throw new Error(`Live feed returned ${response.status}.`);
       // The host family also carries non-feed hosts (the apis-live* pair
       // answers a tiny text marker, verified 2026-10-16), so the content type

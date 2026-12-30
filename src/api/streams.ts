@@ -8,7 +8,7 @@ import { num, parseProto, sub, subs, text } from "../../shared/protobuf";
  * AGENTS.md under the dated facts).
  *
  * The list: their `/api/match/detail` (same rotating data hosts as the live
- * feed, same open CORS, same ignored `sfver` placeholder segment) answers a
+ * feed, same open CORS, same signed `sfver<token>` path) answers a
  * protobuf envelope whose data block (root field 10) carries one field-2
  * entry per stream channel - {1: streamId, 2: sportType, 3: label, 9:
  * siteType, 50: matchId} plus a second site-ish code at field 8 that is NOT
