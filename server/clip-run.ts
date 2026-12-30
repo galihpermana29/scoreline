@@ -29,7 +29,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { copyFile, link, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, link, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { moments3dOf } from "../shared/clip-edit.js";
 import { momentPlanOf } from "../shared/clip-plan.js";
@@ -101,7 +101,16 @@ export const createRuns = (deps: {
   /** Each clip's last ended run. */
   const ended = new Map<string, ClipRun>();
 
-  const record = (run: Run): Promise<void> => writeFile(join(run.dir, RECORD), JSON.stringify(run.status)).catch(() => undefined);
+  /** Renamed into place, so a server that dies mid-write still leaves a record to report as interrupted. */
+  const record = async (run: Run): Promise<void> => {
+    const part = join(run.dir, `.${RECORD}.part`);
+    try {
+      await writeFile(part, JSON.stringify(run.status));
+      await rename(part, join(run.dir, RECORD));
+    } catch (error) {
+      console.error(`${new Date().toISOString()} run ${run.status.id}: its record could not be written: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
 
   const clipName = async (id: string): Promise<string> => {
     const clip = await library.describe(id);

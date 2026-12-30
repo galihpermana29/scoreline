@@ -903,6 +903,12 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
         json(res, 404, { message: "No such clip." });
         return;
       }
+      // This route replaces the whole entry, and a run's agent knows its plain address from the format doc:
+      // during a run it may save only to the run's snapshot, never over what the person edits meanwhile.
+      if (scope === null && runs.isActive(id)) {
+        json(res, 409, { message: RUN_BUSY });
+        return;
+      }
       const body = await readJsonBody(req, MAX_EDIT_BYTES);
       if (!body.ok) {
         if (body.reason === "too-large") json(res, 413, { message: `A 3D scene may be at most ${MAX_EDIT_BYTES / 1024 / 1024} MB.` });
