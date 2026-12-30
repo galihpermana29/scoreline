@@ -242,7 +242,7 @@ A calibration without `camera` (every one set before this field existed) opens e
 Four points that no real camera could see (possible with hand-placed points) still draw as stored; the first move then starts from the centre-circle view.
 
 Pitch drawings keep their points in the picture, like every other drawing: their shape is built on the ground through the camera of the frame on screen.
-That camera is, in order: a calibration set on that very frame (its `at` within 0.02 s); else the tracking's measured camera of the frame (within 0.25 s), wherever a 3D moment's tracking covers it (the moment plus a second each side - the stretch the editor and the render both hold); else the calibration in force then (see "Several calibrations").
+That camera is, in order: the tracking's measured camera of the frame (within 0.25 s), wherever a 3D moment's tracking covers it (the moment plus a second each side - the stretch the editor and the render both hold); else the calibration in force then (see "Several calibrations").
 So on a frame the broadcast camera has panned to since the calibration, a rectangle still runs along that frame's own pitch lines, and the 3D lays the shape on the same players (`docs/clip-scene3d-format.md`, "The person's drawings in 3D").
 What changes on the ground:
 

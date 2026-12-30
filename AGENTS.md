@@ -306,6 +306,9 @@ The full log of what was true when; re-verify before relying on any of it.
   Compared on efae, b702, 25e6, deaa, 69ae and c0ca (the last three also lengthened): two new joins, both right on the footage, and every other track unchanged.
   Not changed: the live tracking still loses such a player at the moment he comes back (1.38 body heights off, 1.20 allowed); only the join afterwards repairs it.
   Rig: `.scratch/hidden-player/run.mjs` with the cached detections in `raw/`.
+- 2026-12-31: a drawing goes through the tracked camera on every tracked frame, also the one a calibration was set on (ticket scl-hyt.9, `groundMappingAt` in `shared/clip-ground.ts`).
+  The rule of scl-7rb.9 let a calibration win on its own frame, but the tracker snaps it onto the painted lines and the players stand through that camera: on efae an arrow drawn at two players' feet missed them by up to 3.1 m (0.24 m now).
+  The median distance fell at all 15 calibration frames of the 12 tracked clips; a drawing keeps the old tracked camera until the moment is tracked again, like the players.
 
 ## Environment quirks that look like bugs but are not
 

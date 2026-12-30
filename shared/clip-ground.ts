@@ -5,12 +5,15 @@
  * frame it was set on, while the tracking measured the camera of every
  * frame it covers. So, for the frame at a source time:
  *
- * 1. a pitch calibration set on that very frame (its `at` within
- *    CALIBRATION_FRAME) - the person's own line-up of that picture;
- * 2. else the tracking's measured camera of the frame nearest the time
- *    (within FRAME_WINDOW) - the camera the 3D players stand through;
- * 3. else the clip edit's calibration in force then (`calibrationAt`), the
+ * 1. the tracking's measured camera of the frame nearest the time (within
+ *    FRAME_WINDOW) - the camera the 3D players stand through;
+ * 2. else the clip edit's calibration in force then (`calibrationAt`), the
  *    only mapping left where nothing was tracked.
+ *
+ * A calibration never beats the tracking on its own frame: the tracker
+ * starts from it and then snaps it onto the painted lines, so the two can
+ * lie metres apart there, and a drawing placed through the calibration
+ * missed the players it was drawn on by up to 3 m (ticket scl-hyt.9).
  *
  * The 2D overlay (shared/clip-scene.ts) and the 3D drawings
  * (shared/clip-drawings3d.ts) both ask here, so a shape lands on the same
@@ -19,14 +22,12 @@
  * Pure functions only: imported by the app and the server.
  */
 
-import { calibrationAt, calibrationsOf, type ClipEdit } from "./clip-edit.js";
+import { calibrationAt, type ClipEdit } from "./clip-edit.js";
 import { invert, pitchMapping, type Mat3, type PitchMapping } from "./clip-pitch.js";
 import type { ClipTracking, TrackingFrame } from "./clip-tracking.js";
 
 /** Seconds within which a tracking frame stands for a time. */
 export const FRAME_WINDOW = 0.25;
-/** Seconds within which a calibration's `at` counts as set on the frame at a time (about half a frame at 25 fps). */
-export const CALIBRATION_FRAME = 0.02;
 
 /** A tracking, or the tracking slices of a clip's 3D moments (the editor and the render hold only those). */
 export type GroundTracking = Pick<ClipTracking, "frames"> | null;
@@ -78,16 +79,6 @@ export const trackingToPitchAt = (tracking: GroundTracking, t: number): Mat3 | n
 /** The mapping a drawing on the frame at source time `t` goes through (the rule at the top of this file), or null when nothing maps that frame. */
 export const groundMappingAt = (edit: Pick<ClipEdit, "pitch" | "pitches">, trackings: readonly GroundTracking[], t: number): PitchMapping | null => {
   const both = (mapping: PitchMapping | null): PitchMapping | null => (mapping === null ? null : { toPitch: facingForward(mapping.toPitch), toImage: mapping.toImage });
-  let own: PitchMapping | null = null;
-  let ownGap = CALIBRATION_FRAME;
-  for (const calibration of calibrationsOf(edit)) {
-    const mapping = calibration.at === undefined ? null : pitchMapping(calibration);
-    if (mapping !== null && Math.abs(calibration.at! - t) <= ownGap) {
-      ownGap = Math.abs(calibration.at! - t);
-      own = mapping;
-    }
-  }
-  if (own !== null) return both(own);
   const frame = trackedFrameAt(trackings, t);
   const tracked = frame === null ? null : frameMapping(frame);
   if (tracked !== null) return tracked;
