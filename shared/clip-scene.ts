@@ -31,6 +31,7 @@
  * text boxes are measured with that font's own advance widths below.
  */
 
+import { airPathInPicture, airPeakOf } from "./clip-air.js";
 import { cameraAt, clamp, FULL_FRAME, pointsAt, type CameraRect, type ClipEdit, type EditItem, type Point } from "./clip-edit.js";
 import { groundMappingAt, type GroundTracking } from "./clip-ground.js";
 import { groundCircle, groundEllipse, groundScaleAt, project, type PitchMapping } from "./clip-pitch.js";
@@ -163,6 +164,9 @@ const toScreen = (ctx: Ctx, [x, y]: Point): Point => [
   ((x - ctx.camera.x) / ctx.camera.w) * ctx.width,
   ((y - ctx.camera.y) / ctx.camera.h) * ctx.height,
 ];
+
+/** The picture's own width / height (the output's may differ: a cropped format). */
+const pictureAspect = (ctx: Pick<Ctx, "width" | "height" | "camera">): number => ctx.width / ctx.camera.w / (ctx.height / ctx.camera.h);
 
 /** A frame-width length in output pixels. */
 const frameLength = (ctx: Ctx, length: number): number => (length / ctx.camera.w) * ctx.width;
@@ -322,6 +326,38 @@ const imagePolygonToScreen = (ctx: Ctx, points: readonly Point[]): Point[] => po
 
 const smoothClosed = (points: readonly Point[]): string => polyline([...points], true);
 
+/** An arrow along a path of output pixels, its label at `end`. */
+const arrowAlong = (item: EditItem, screenPath: readonly Point[], end: Point, ctx: Ctx): Drawn | null => {
+  if (screenPath.length < 2) return null;
+  const sw = item.style.width * ctx.u;
+  const label = item.text;
+  // The head keeps its screen size (a head flattened by perspective would vanish on a far
+  // touchline) and points along the end of the path.
+  const tip = screenPath[screenPath.length - 1]!;
+  const length = Math.max(sw * 3.6, 14 * ctx.u);
+  let back = screenPath.length - 2;
+  while (back > 0 && Math.hypot(tip[0] - screenPath[back]![0], tip[1] - screenPath[back]![1]) < length) back -= 1;
+  const { head: headPath, base } = arrowHead(tip, screenPath[Math.max(0, back)]!, item, ctx);
+  const cut = length * 0.75;
+  const bodyScreen = screenPath.filter((point) => Math.hypot(tip[0] - point[0], tip[1] - point[1]) > cut);
+  bodyScreen.push(base);
+  const d = polyline(bodyScreen);
+  return {
+    body: halo(d, item, ctx) + `<path d="${d}" fill="none" ${strokeAttrs(item, ctx)}/>` + headPath + hit(d, ctx) + labelBelow(label, end[0], end[1] - sw * 3, item, ctx),
+    lens: null,
+    spot: { anchor: tip, ends: [screenPath[0]!, tip], avoid: labelBoxes(label, end[0], end[1] - sw * 3, ctx) },
+  };
+};
+
+/** An arrow in the air (shared/clip-air.ts), `peak` metres high, through the frame's own camera. Null when that camera cannot be worked out. */
+const drawInAir = (item: EditItem, points: readonly Point[], peak: number, ctx: Ctx): Drawn | null => {
+  const [tail] = points;
+  const tip = points[points.length - 1];
+  if (ctx.ground === null || tail === undefined || tip === undefined) return null;
+  const path = airPathInPicture(tail, tip, peak, ctx.ground, pictureAspect(ctx));
+  return path === null ? null : arrowAlong(item, path.map((point) => toScreen(ctx, point)), toScreen(ctx, tip), ctx);
+};
+
 /**
  * A drawing on the grass. Null when its shape cannot be built (a point past
  * the horizon, a kind whose strokes are already ground-true) - the caller
@@ -349,26 +385,8 @@ const drawOnPitch = (item: EditItem, points: Point[], ctx: Ctx): Drawn | null =>
           path.push([u * u * a![0] + 2 * u * t * control[0] + t * t * c[0], u * u * a![1] + 2 * u * t * control[1] + t * t * c[1]]);
         }
       }
-      const tipImage = points[points.length - 1]!;
       const screenPath = allScreen(ctx, path);
-      if (screenPath === null || screenPath.length < 2) return null;
-      // The head keeps its screen size (a head flattened by perspective would vanish on a far
-      // touchline) and points along the end of the ground path.
-      const tip = screenPath[screenPath.length - 1]!;
-      const length = Math.max(sw * 3.6, 14 * ctx.u);
-      let back = screenPath.length - 2;
-      while (back > 0 && Math.hypot(tip[0] - screenPath[back]![0], tip[1] - screenPath[back]![1]) < length) back -= 1;
-      const { head: headPath, base } = arrowHead(tip, screenPath[Math.max(0, back)]!, item, ctx);
-      const cut = length * 0.75;
-      const bodyScreen = screenPath.filter((point) => Math.hypot(tip[0] - point[0], tip[1] - point[1]) > cut);
-      bodyScreen.push(base);
-      const d = polyline(bodyScreen);
-      const end = toScreen(ctx, tipImage);
-      return {
-        body: halo(d, item, ctx) + `<path d="${d}" fill="none" ${strokeAttrs(item, ctx)}/>` + headPath + hit(d, ctx) + labelBelow(label, end[0], end[1] - sw * 3, item, ctx),
-        lens: null,
-        spot: { anchor: tip, ends: [screenPath[0]!, tip], avoid: labelBoxes(label, end[0], end[1] - sw * 3, ctx) },
-      };
+      return screenPath === null ? null : arrowAlong(item, screenPath, toScreen(ctx, points[points.length - 1]!), ctx);
     }
     case "chain": {
       const screen = imagePolygonToScreen(ctx, points);
@@ -620,8 +638,7 @@ const drawItem = (item: EditItem, points: Point[], ctx: Ctx): Drawn => {
       const zoom = item.zoom ?? 2;
       const r = frameLength(ctx, radius);
       const sourceR = radius / zoom;
-      // The picture's own width / height (the output's may differ: a cropped format).
-      const aspect = ctx.width / ctx.camera.w / (ctx.height / ctx.camera.h);
+      const aspect = pictureAspect(ctx);
       const regionR = r / zoom;
       const dx = lensCenter[0] - region[0];
       const dy = lensCenter[1] - region[1];
@@ -669,7 +686,8 @@ export const renderScene = (edit: ClipEdit, timeline: Timeline, moment: Moment, 
     if (opacity <= 0 && options.ghost?.has(item.id) === true) opacity = 0.35;
     if (opacity <= 0) continue;
     const points = pointsAt(item, moment.source);
-    const drawn = drawItem(item, points, ctx);
+    const peak = airPeakOf(item, (t) => groundMappingAt(edit, options.tracking ?? [], t), pictureAspect(ctx));
+    const drawn = (peak === null ? null : drawInAir(item, points, peak, ctx)) ?? drawItem(item, points, ctx);
     if (drawn.body === "") continue;
     shown.push({ item, drawn, alpha: opacity * item.style.opacity });
   }

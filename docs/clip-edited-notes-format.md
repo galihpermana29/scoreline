@@ -78,11 +78,12 @@ With a cropped format, picture points are 0..1 of the cropped video, so a point 
 One entry per clip-edit drawing, in document order (later ones are drawn on top):
 
 - `id`, `kind` (`arrow`, `line`, `pen`, `chain`, `ellipse`, `rect`, `zone`, `spotlight`, `tag`, `text`, `magnifier`), `colour`, `plane` (`screen` or `pitch`), `text` (a tag's or text's words, or a shape's label), `source` (`{from, to}`, its window in clip seconds).
+- `air` (only on an arrow in the air): `{peak, author}`, its highest point in metres; `author` is `person` when they set the height and `default` when it follows the drawn bend.
 - `note`: the person's note on the shape (their instruction about it to the director agent), or null; `noteOnScreen`: whether the video also shows it as a label beside the shape.
 - `footage`: each stretch it is drawn on the footage, `{from, to, points}`, where `points` lists its picture points at the stretch's first frame, at each of its keyframes inside the stretch and at its last frame: `{t, source, points}`.
   These are the drawing's own control points (for a pitch-plane shape, the points the person placed; the video draws the perspective shape through them).
   A drawing inside a 3D moment shows on the footage only during the cross-fades.
-- `threeD`: for each 3D moment its window overlaps, either `{moment, shown: true, from, to, pitch}` - a stretch it is drawn on the 3D pitch, with `pitch` its points in metres per keyframe (`{t, source, points}`); the 3D camera may frame only part of it, or none while it looks elsewhere (a screen-plane curved arrow's `points` is its sampled curve, not only its three control points) - or `{moment, shown: false, reason}`: the 3D scene hides it (`hideDrawings`), or it could not be carried onto the grass (off the pitch in the picture, a magnifier, no calibration).
+- `threeD`: for each 3D moment its window overlaps, either `{moment, shown: true, from, to, pitch}` - a stretch it is drawn on the 3D pitch, with `pitch` its points in metres per keyframe (`{t, source, points}`); the 3D camera may frame only part of it, or none while it looks elsewhere (a screen-plane curved arrow's `points` is its sampled curve, not only its three control points; an arrow in the air has only its tail and tip) - or `{moment, shown: false, reason}`: the 3D scene hides it (`hideDrawings`), or it could not be carried onto the grass (off the pitch in the picture, a magnifier, no calibration).
 
 An empty `footage` and `threeD` means the drawing is not in the video (outside the trim).
 

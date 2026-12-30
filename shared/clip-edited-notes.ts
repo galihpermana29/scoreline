@@ -33,7 +33,8 @@ import {
   type MomentScene,
   type Scene3d,
 } from "./clip-scene3d.js";
-import { groundDrawingOpacity, groundDrawings, toPitchFor, type GroundDrawing } from "./clip-drawings3d.js";
+import { airPeakOf } from "./clip-air.js";
+import { groundDrawingOpacity, groundDrawings, mappingFor, type GroundDrawing } from "./clip-drawings3d.js";
 import { prepareMoment, type Prepared } from "./clip-scene3d-state.js";
 import { buildTimeline, momentAtOutput, outputAtSource, type Timeline, type TimelinePiece } from "./clip-timeline.js";
 import { pitchCameraRanges, sliceTracking, type ClipTracking } from "./clip-tracking.js";
@@ -79,6 +80,8 @@ export type NotesDrawing = {
   kind: EditItem["kind"];
   colour: string;
   plane: EditItem["plane"];
+  /** An arrow in the air: its highest point in metres, and whether the person set it or it follows the drawn bend. Left out for anything else. */
+  air?: { peak: number; author: "person" | "default" };
   text: string | null;
   note: string | null;
   noteOnScreen: boolean;
@@ -231,7 +234,7 @@ export const buildEditedNotes = (args: {
       const carried = moment.drawings.find((drawing) => drawing.id === item.id);
       if (carried === undefined) {
         const hidden = (entry?.hideDrawings ?? []).includes(item.id);
-        const skipped = groundDrawings(edit, piece, toPitchFor(edit, prepared.get(piece.index)!.slice)).skipped.find((entry2) => entry2.id === item.id);
+        const skipped = groundDrawings(edit, piece, mappingFor(edit, prepared.get(piece.index)!.slice), sourceAspect).skipped.find((entry2) => entry2.id === item.id);
         const reason = hidden
           ? "the 3D scene hides it (hideDrawings)"
           : (skipped?.reason ?? "it does not show inside this moment");
@@ -243,6 +246,7 @@ export const buildEditedNotes = (args: {
       }
       if (!threeD.some((entry2) => entry2.moment === piece.index)) threeD.push({ moment: piece.index, shown: false, reason: "its time does not come up in the 3D play" });
     }
+    const peak = airPeakOf(item, mappingFor(edit, tracking), sourceAspect);
     const note = (item.note ?? "").trim();
     const text = (item.text ?? "").trim();
     return {
@@ -251,6 +255,7 @@ export const buildEditedNotes = (args: {
       kind: item.kind,
       colour: item.style.color,
       plane: item.plane,
+      ...(peak === null ? {} : { air: { peak: round3(peak), author: item.air?.peak === undefined ? ("default" as const) : ("person" as const) } }),
       text: text === "" ? null : text,
       note: note === "" ? null : note,
       noteOnScreen: note !== "" && item.noteOnScreen === true,
