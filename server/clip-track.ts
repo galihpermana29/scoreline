@@ -43,8 +43,6 @@ export type TrackStatus =
       /** Wall-clock seconds and analysed frames per second of the last run in this process (null after a restart). */
       seconds: number | null;
       framesPerSecond: number | null;
-      /** The clip edit changed after the tracking: its calibrations may differ. */
-      stale: boolean;
       /** The stretches tracked (source seconds); null = the whole clip. */
       ranges: TrackRange[] | null;
     }
@@ -60,7 +58,6 @@ export type TrackStart =
 export type TrackLibrary = {
   readEdit: (id: string) => Promise<{ edit: ClipEdit; saved: boolean } | null>;
   videoPath: (id: string) => string;
-  editPath: (id: string) => string;
   trackingPath: (id: string) => string;
 };
 
@@ -158,7 +155,6 @@ export const createTrackingJobs = (config: TrackerConfig, library: TrackLibrary,
     const file = await stat(library.trackingPath(id)).catch(() => null);
     if (job !== undefined && job.status.state === "failed" && (file === null || Date.parse(job.status.finishedAt) > file.mtimeMs)) return job.status;
     if (file !== null && file.isFile()) {
-      const edit = await stat(library.editPath(id)).catch(() => null);
       const last = finished.get(id);
       const ranges = await readFile(library.trackingPath(id), "utf8").then(
         (text) => (JSON.parse(text) as ClipTracking).ranges ?? null,
@@ -170,7 +166,6 @@ export const createTrackingJobs = (config: TrackerConfig, library: TrackLibrary,
         sizeBytes: file.size,
         seconds: last?.seconds ?? null,
         framesPerSecond: last?.framesPerSecond ?? null,
-        stale: edit !== null && edit.mtimeMs > file.mtimeMs,
         ranges,
       };
     }

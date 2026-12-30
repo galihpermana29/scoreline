@@ -18,6 +18,12 @@
  *   shared/clip-scene3d.ts `momentBeats`); the footage then continues from
  *   `to`. A moment crossing a trim edge is cut there; one shorter than half a
  *   second after the cut plays as footage.
+ * - A 3D moment without usable tracking (`cameras`, the stretches with a
+ *   measured pitch camera, has nothing inside it; ticket scl-hyt.4) plays as
+ *   footage as a whole, exactly as if it were not marked: freezes inside it
+ *   hold the footage, and it keeps its sound, zoom, crop and drawings. This
+ *   is the only place that decides it, so the preview, the render, the
+ *   length and the notes agree.
  * - A freeze strictly inside a 3D moment (ticket scl-45d.4) holds the 3D
  *   play at its instant for its hold (`footageFreezesIn`); a freeze exactly
  *   at a moment's `from` holds the footage before the 3D fades in, one at
@@ -25,6 +31,7 @@
  */
 
 import type { ClipEdit, Moment3d, Slow } from "./clip-edit.js";
+import { hasPitchCamera, type TimeRange } from "./clip-tracking.js";
 import { beatAt, footageFreezesIn, localAtScene, momentBeats, SAME_INSTANT, sceneFor, type BeatMoment, type Beats, type Scene3d } from "./clip-scene3d.js";
 
 export type TimelinePiece =
@@ -50,14 +57,15 @@ export type Moment = { source: number; output: number; held: number; frozen: boo
 const EPSILON = 1e-6;
 const MIN_MOMENT = 0.5;
 
-export const buildTimeline = (edit: Pick<ClipEdit, "trim" | "time">, scene?: Scene3d | null): Timeline => {
+/** `cameras`: `pitchCameraRanges` of the clip's tracking (empty when it was never tracked). */
+export const buildTimeline = (edit: Pick<ClipEdit, "trim" | "time">, scene: Scene3d | null, cameras: readonly TimeRange[]): Timeline => {
   const start = edit.trim.start;
   const end = Math.max(start, edit.trim.end);
   const moments = edit.time
     .filter((effect): effect is Moment3d => effect.kind === "3d")
     .sort((a, b) => a.from - b.from)
     .map((moment, index) => ({ index, from: Math.max(start, moment.from), to: Math.min(end, moment.to), entry: sceneFor(scene, moment) }))
-    .filter((moment) => moment.to - moment.from >= MIN_MOMENT);
+    .filter((moment) => moment.to - moment.from >= MIN_MOMENT && hasPitchCamera(cameras, moment));
   const insideMoment = (t: number): boolean => moments.some((moment) => t > moment.from + EPSILON && t < moment.to - EPSILON);
   const slows = edit.time
     .filter((effect): effect is Slow => effect.kind === "slow")

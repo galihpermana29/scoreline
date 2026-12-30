@@ -10,6 +10,8 @@
 
 import { outputSize } from "./clip-format.js";
 import type { ClipEdit } from "./clip-edit.js";
+import { buildTimeline } from "./clip-timeline.js";
+import type { TimeRange } from "./clip-tracking.js";
 
 /** Which of a clip's two edited videos: `full` at the clip's own resolution, `draft` the 720p Draft video. */
 export const RESOLUTIONS = ["full", "draft"] as const;
@@ -48,7 +50,7 @@ export type RenderOptions = {
   draft: Size | null;
   /** The clip's own frame rate, which every edited video keeps. */
   fps: number;
-  /** Whether the 3D frame rate changes anything: the clip runs above 30 fps and has a 3D moment. */
+  /** Whether the 3D frame rate changes anything: the clip runs above 30 fps and a moment plays in 3D. */
   choosesFps3d: boolean;
   /** The choices used last on this clip, read from its edited videos; the defaults without one. */
   last: { resolution: Resolution; fps3d: Record<Resolution, Fps3d> };
@@ -56,12 +58,15 @@ export type RenderOptions = {
 
 /**
  * The choices for a clip. `videos`: what its edited videos say about
- * themselves (when each was rendered and the rate its 3D was drawn at).
+ * themselves (when each was rendered and the rate its 3D was drawn at);
+ * `cameras`: the stretches with a measured pitch camera, which decide what
+ * plays in 3D (shared/clip-timeline.ts).
  */
 export const renderOptions = (
   edit: ClipEdit,
   source: Size & { fps: number },
   videos: Record<Resolution, { renderedAt: string; fps3d: number | null } | null>,
+  cameras: readonly TimeRange[],
 ): RenderOptions => {
   const { width, height } = outputSize(edit.format?.ratio ?? "original", source);
   const full = { width, height };
@@ -71,7 +76,7 @@ export const renderOptions = (
     full,
     draft,
     fps: source.fps,
-    choosesFps3d: source.fps > 30.01 && edit.time.some((effect) => effect.kind === "3d"),
+    choosesFps3d: source.fps > 30.01 && buildTimeline(edit, null, cameras).pieces.some((piece) => piece.kind === "3d"),
     last: {
       resolution: draft === null ? "full" : latest,
       fps3d: { full: chosenFps3d(videos.full?.fps3d ?? null) ?? DEFAULT_FPS_3D.full, draft: chosenFps3d(videos.draft?.fps3d ?? null) ?? DEFAULT_FPS_3D.draft },

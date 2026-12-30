@@ -62,6 +62,21 @@ export type Shot = {
   lastFrame: number;
   /** Source times of the clip-edit calibrations that anchor this shot (empty = uncalibrated). */
   anchors: number[];
+  /**
+   * Every calibration the run could reach when it measured this shot, by content (ticket scl-hyt.4): a later change to
+   * one that matters here makes the tracking out of date (server/clip-plan.ts). Absent in trackings made before that,
+   * which are compared by the calibrations' times alone.
+   */
+  calibrations?: ShotCalibration[];
+};
+
+export type ShotCalibration = {
+  /** Its `at` in the clip edit; null for one without a moment. */
+  at: number | null;
+  /** A fingerprint of its four points. */
+  fingerprint: string;
+  /** Whether it anchored this shot's camera; false: it was reached for, but belongs to another shot. */
+  anchors: boolean;
 };
 
 export type TrackSample = {
@@ -140,6 +155,31 @@ export type ClipTracking = {
   tracks: Track[];
   ball: { samples: BallSample[]; note: string };
 };
+
+/** A stretch of source seconds. */
+export type TimeRange = { from: number; to: number };
+
+/** The stretches of the clip whose frames have a measured pitch camera (from their first to their last frame). */
+export const pitchCameraRanges = (tracking: Pick<ClipTracking, "frames" | "analysis"> | null): TimeRange[] => {
+  if (tracking === null) return [];
+  const fps = tracking.analysis.fps;
+  const out: { first: number; last: number }[] = [];
+  for (const frame of [...tracking.frames].sort((a, b) => a.i - b.i)) {
+    if (frame.toImage === null || frame.toPitch === null) continue;
+    const open = out[out.length - 1];
+    if (open !== undefined && frame.i === open.last + 1) open.last = frame.i;
+    else out.push({ first: frame.i, last: frame.i });
+  }
+  return out.map(({ first, last }) => ({ from: first / fps, to: last / fps }));
+};
+
+/**
+ * Whether a 3D moment has usable tracking: at least one frame inside the
+ * moment itself (not its lead or margin) has a pitch camera. `cameras`:
+ * `pitchCameraRanges` of the clip's tracking. Out-of-date tracking counts.
+ */
+export const hasPitchCamera = (cameras: readonly TimeRange[], range: TimeRange): boolean =>
+  cameras.some((camera) => camera.from <= range.to + 1e-6 && camera.to >= range.from - 1e-6);
 
 /** Seconds tracked (and sliced) after a 3D moment. */
 export const MOMENT_MARGIN = 1;

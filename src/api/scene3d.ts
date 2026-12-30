@@ -66,7 +66,7 @@ export type TrackWhere = "server" | "mac";
 export type TrackStatus =
   | { state: "idle" }
   | { state: "running"; progress: number; stage: string; startedAt: string; range: TrackRange | null; where: TrackWhere }
-  | { state: "done"; trackedAt: string; seconds: number | null; stale: boolean; ranges: TrackRange[] | null }
+  | { state: "done"; trackedAt: string; seconds: number | null; ranges: TrackRange[] | null }
   | { state: "failed"; message: string; finishedAt: string; where: TrackWhere };
 
 /** Whether a Mac track worker is connected to the server right now, and its machine name. */
@@ -101,17 +101,6 @@ export const startTrack = async (
 export const stopTrack = async (id: string): Promise<void> => {
   const response = await fetch(clipUrl(id, "track"), { method: "DELETE", cache: "no-store" });
   if (!response.ok) throw new Error(`The clip library answered ${response.status}.`);
-};
-
-/** Whether a tracking covers the whole of [from, to]. */
-export const tracksCover = (ranges: TrackRange[] | null, from: number, to: number): boolean => {
-  if (ranges === null) return true;
-  let reached = from;
-  for (const range of [...ranges].sort((a, b) => a.from - b.from)) {
-    if (range.from > reached + 0.05) break;
-    reached = Math.max(reached, range.to);
-  }
-  return reached >= to - 0.05;
 };
 
 /** The director agent's run for one 3D moment (server/clip-direct.ts, docs/clip-3d-director.md). */

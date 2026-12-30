@@ -271,6 +271,13 @@ The full log of what was true when; re-verify before relying on any of it.
   The full-resolution 69ae video came out byte-identical to the one rendered before this change, and a render of either resolution left the clip and the other video byte-identical.
   A draft decodes the footage no larger than it can show (`decodeSize` in `server/clip-render.ts`), except with a magnifier.
   Rig: playwright-core launching Brave headless (`.scratch/draft-video/ui.mjs`) plays the H.264 videos and gives each run a fresh browser profile; Playwright's own headless shell has no H.264.
+- 2026-12-30: the render dialog says what each 3D moment needs, from one planner on the server (ticket scl-hyt.4, `server/clip-plan.ts`, `GET /api/clips/<id>/plan`, rules in `docs/clip-tracking-format.md` "When a moment needs tracking" and `docs/clip-edit-format.md` "What a render needs").
+  The director agent and the Track panel use the same answer; the old checks (`trackingIsFresh`, `trackingCalibratesMoment`, `tracksCover`, the tracking status' `stale`) are gone.
+  Each tracked shot records the calibrations it could reach, by content (`shots[].calibrations`), so moved calibration lines now ask for Track and a note or a drawing never does; trackings made before this are compared by time, and none of the five real clips checked asked for a new Track.
+  A finished agent run records what it was given as `directed: {from, to, brief}` in the scene entry; the agent's own save cannot set or drop it, and an entry without it gives no "notes changed" reason.
+  A 3D moment without a pitch camera on any frame inside it plays as footage as a whole, decided only in `buildTimeline` (its third argument, the tracked stretches with a camera): the same edit with and without the 3D mark (freeze, slow stretch, drawing, zoom, 9:16 Follow ball) rendered byte-identical draft videos of 7.2 s, and a plain moment matched the clip's own frames at 40 dB PSNR.
+  Known limit: a cut between a calibration and a moment is only known once that stretch was tracked, so a never-tracked moment within 15 s of another shot's calibration asks for Track first, and for a calibration after it.
+  Rig: `.scratch/render-plan/` (`claude.mjs` is a free stand-in for `SCORELINE_CLAUDE`, `matrix.mjs` walks the change matrix over HTTP).
 
 ## Environment quirks that look like bugs but are not
 

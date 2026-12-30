@@ -37,6 +37,7 @@ Code shared by the browser and the server lives in `shared/`, server-only code i
 - Ball mode: `src/editor/ball.ts`, `src/editor/BallPanel.tsx`, the ball model itself `shared/clip-ball.ts`.
 - Camera POVs and the free camera: `src/editor/PovPanel.tsx`, `src/editor/PovCone.tsx`, `src/editor/povs.ts`, `src/editor/freeCamera.ts`.
 - The Render button and its dialog: `src/editor/RenderControl.tsx`, `src/editor/RenderDialog.tsx`.
+- What each 3D moment and video still needs, and why (one planner for the dialog, the Track panel and the agent): `server/clip-plan.ts`, answer type `shared/clip-plan.ts`.
 
 ## Tracking (where players and the ball come from)
 
@@ -51,6 +52,7 @@ Format: `docs/clip-tracking-format.md`.
 | Which models, their download URL and SHA-256 | `server/tracking/models.ts` |
 | Keeping ids through a shot: matching, lost tracks, prediction, colour gate, rejoining | `server/tracking/tracker.ts` |
 | Team split by shirt colour | `server/tracking/teams.ts` |
+| Which pitch calibrations reach a stretch, and their fingerprints | `server/tracking/calibrations.ts` |
 | Ball detection inside the tracking | `server/tracking/ball.ts` |
 | The camera, frame by frame, from the pitch lines | `server/tracking/camera.ts`, `server/tracking/geometry.ts` |
 | The ball pass over the whole clip (for Follow ball crops) | `server/tracking/ballpass.ts`, `server/clip-ballpass.ts`, format `docs/clip-ballpass-format.md` |

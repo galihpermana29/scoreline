@@ -15,7 +15,7 @@ The tracking runs on the self-hosted server (it needs ffmpeg, the ONNX runtime a
 | Request | Answer |
 |---|---|
 | `POST /api/clips/<id>/track` | Starts tracking the clip. With a JSON body `{from, to}` (a 3D moment, source seconds) it tracks only that stretch plus two seconds before it (the Ball mode keys a ball kicked that far before the 3D bar) and one second after, and merges it into the clip's tracking (below); a bad range answers 422. 202 with the status. 409 with `{message, clipId, ...status}` while a tracking runs (one at a time across the whole library: it keeps every core busy). 404 when the clip does not exist. |
-| `GET /api/clips/<id>/track` | The status: `{state: "idle"}`, `{state: "running", progress: 0..1, stage, startedAt, range}`, `{state: "done", trackedAt, sizeBytes, seconds, framesPerSecond, stale, ranges}` or `{state: "failed", message, finishedAt}`. `stale` is true when the clip edit was saved after the tracking (its calibrations may have changed: track again). `seconds` and `framesPerSecond` are null after a server restart. |
+| `GET /api/clips/<id>/track` | The status: `{state: "idle"}`, `{state: "running", progress: 0..1, stage, startedAt, range}`, `{state: "done", trackedAt, sizeBytes, seconds, framesPerSecond, ranges}` or `{state: "failed", message, finishedAt}`. Whether a 3D moment must be tracked again is not here: `GET /api/clips/<id>/plan` says so (see "When a moment needs tracking"). `seconds` and `framesPerSecond` are null after a server restart. |
 | `GET /api/clips/<id>/tracking` | The tracking document. 404 when the clip was never tracked. `?from=A&to=B` answers only that stretch plus two seconds before and one after (frames, tracks and ball trimmed to it, frame indices and times unchanged). |
 | `DELETE /api/clips/<id>` | Deletes the clip with all its files, its tracking included (a running tracking of it is stopped). |
 
@@ -86,6 +86,9 @@ A cut is detected when the picture's colour histogram jumps, or when it jumps le
 `anchors` lists the source times of the clip-edit calibrations inside the shot; a shot with none is **uncalibrated**: its frames have no homography and its people no pitch positions.
 Tracks never continue across a cut: the same player after a cut is a new track.
 
+`calibrations` lists every calibration the run could reach when it measured the shot, as `{at, fingerprint, anchors}`: its `at` (null for one without a moment), a fingerprint of its four points, and whether it anchored this shot (`false`: it belongs to another shot).
+A tracking made before 2026-12-30 has none.
+
 ### Camera
 
 ```json
@@ -116,6 +119,19 @@ How it is measured:
 
 To get a shot measured, calibrate at least once inside it; on a long pan from one end to the other, calibrate again where the view has moved far.
 A calibration every five seconds or so, wherever markings are in view, keeps the drift between anchors small.
+
+### When a moment needs tracking
+
+`server/clip-plan.ts` decides it for every 3D moment, and `GET /api/clips/<id>/plan` answers it with a reason (`docs/clip-edit-format.md`, "What a render needs").
+
+- **Needed**: the tracked `ranges` do not cover the moment, or a calibration its camera came from was moved, removed or added since.
+  Calibrations are compared by content through the shot's `calibrations`; a tracking without them is compared by their times alone.
+- **Ready** otherwise: notes, drawings, trim, freezes, zoom and format never matter, and neither does a calibration in another shot.
+- **A pitch calibration first**: nothing lies inside the moment's stretch or within 15 s of it (the tracker's own reach), a known cut separates it from the moment, or the moment was tracked with the current calibrations and still has no pitch camera.
+  Tracking it (again) would give nothing.
+
+A moment has **usable tracking** when at least one frame inside it has a pitch camera; out-of-date tracking still counts.
+Without it the moment plays as footage.
 
 ### Tracks
 

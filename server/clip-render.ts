@@ -31,6 +31,7 @@
  * headless Chromium (server/scene3d-frames.ts), with the moment's footage
  * pasted into its inset here - and, during the cross-fades in and out, it
  * is blended over the footage frame at the moment's first or last frame.
+ * A moment without usable tracking plays as footage instead (shared/clip-timeline.ts).
  * The sound of a 3D moment is silence. A render with no 3D moment never
  * starts a browser and makes exactly the video it made before.
  *
@@ -52,7 +53,7 @@ import { CLIP_FONT_FAMILY, renderScene, type Lens, type Scene } from "../shared/
 import type { Scene3d } from "../shared/clip-scene3d.js";
 import { insetRect } from "../shared/clip-scene3d-state.js";
 import { buildTimeline, momentAtOutput, momentAtSource, type Moment, type Timeline } from "../shared/clip-timeline.js";
-import { sliceTracking, type ClipTracking } from "../shared/clip-tracking.js";
+import { pitchCameraRanges, sliceTracking, type ClipTracking } from "../shared/clip-tracking.js";
 import { runProcess } from "./recorder.js";
 import { startJobProcess, type JobProcess } from "./job-process.js";
 import type { GrassLook } from "../shared/clip-grass.js";
@@ -62,6 +63,7 @@ import { activeFormat, ballPassProblem, cropAt, cropSize, followPath, momentFram
 import type { CameraRect } from "../shared/clip-edit.js";
 import { DEFAULT_FPS_3D, draftSize, drawnFps3d, latestResolution, renderOptions, RESOLUTIONS, type Fps3d, type RenderOptions, type Resolution } from "../shared/clip-render-options.js";
 import type { EditedVideo } from "./clip-library.js";
+import type { TrackingDigest } from "./clip-plan.js";
 
 /** What one render makes: which edited video, and how often its 3D is drawn at most. */
 export type RenderSettings = { resolution: Resolution; fps3d: Fps3d };
@@ -84,13 +86,14 @@ export type RenderLibrary = {
   readScene3d: (id: string) => Promise<{ scene: Scene3d; saved: boolean } | null>;
   describe: (id: string) => Promise<NotesClip | null>;
   videoPath: (id: string) => string;
-  editPath: (id: string) => string;
   /** The edited video of a resolution: `<id>.edited.mp4`, or the draft's `<id>.draft.mp4`. */
   editedPath: (id: string, resolution: Resolution) => string;
   /** That video's notes (`<id>.edited.json`, `<id>.draft.json`, ticket scl-7rb.16). */
   editedNotesPath: (id: string, resolution: Resolution) => string;
   trackingPath: (id: string) => string;
   scene3dPath: (id: string) => string;
+  /** The stretches with a measured pitch camera, among what the planner reads of the tracking (server/clip-plan.ts). */
+  trackingDigest: (id: string) => Promise<TrackingDigest | null>;
   /** The ball pass the crop frame's Follow ball follows (`<id>.ballpass.json`, ticket scl-7rb.21). */
   ballPassPath: (id: string) => string;
   /** Fingerprints of what a render would read now, and both edited videos with what changed since each was drawn (ticket scl-7rb.24). */
@@ -543,6 +546,7 @@ const setupThree = async (
     ...(framing.width === info.width && framing.height === info.height ? {} : { output: { width: framing.width, height: framing.height } }),
     edit,
     scene,
+    cameras: pitchCameraRanges(tracking),
     slices,
   });
   try {
@@ -673,7 +677,7 @@ export const renderEditedVideo = async (
   try {
     const info = await probeVideo(config.ffprobe, input);
     const { width, height, fps } = info;
-    const timeline = buildTimeline(edit, scene);
+    const timeline = buildTimeline(edit, scene, pitchCameraRanges(notesTracking));
     const tracking = await momentTrackings(library, id, timeline);
     const framing = await framingFor(library, id, edit, scene, info, tracking, resolution);
     const output = { width: framing.width, height: framing.height };
@@ -837,7 +841,7 @@ export const createRenderer = (config: RendererConfig, library: RenderLibrary) =
     try {
       const info = probed.get(id) ?? (await probeVideo(config.ffprobe, library.videoPath(id)));
       probed.set(id, info);
-      return renderOptions(found.edit, info, videos);
+      return renderOptions(found.edit, info, videos, (await library.trackingDigest(id))?.cameras ?? []);
     } catch {
       return null;
     }
@@ -946,7 +950,7 @@ export const createRenderer = (config: RendererConfig, library: RenderLibrary) =
     const input = library.videoPath(id);
     const info = await probeVideo(config.ffprobe, input);
     const { width, height, fps } = info;
-    const timeline = buildTimeline(found.edit, scene);
+    const timeline = buildTimeline(found.edit, scene, (await library.trackingDigest(id))?.cameras ?? []);
     const moment = "output" in at ? momentAtOutput(timeline, at.output) : momentAtSource(timeline, at.source);
     // The render's own frame choice: the source frame at the clip's rate, from the trim's start.
     const inside = moment.source >= timeline.trim.start && moment.source <= timeline.trim.end;

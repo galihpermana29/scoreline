@@ -96,6 +96,7 @@ An empty `footage` and `threeD` means the drawing is not in the video (outside t
 
 ### `moments3d`: each 3D moment
 
+A 3D moment that played as footage (no usable tracking) has no entry: its stretch is described like any other footage.
 One entry per 3D moment the video plays, in time order (`index` is the order; `drawings[].threeD[].moment` points here):
 
 - `author` (`person`: the moment itself is the person's), `from`, `to` (where the 3D plays in the video, cross-fades included), `source` (its stretch of the clip).

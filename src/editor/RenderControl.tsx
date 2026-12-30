@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { VIDEO_NAME, changedWords, editedWatchUrl, fetchRenderStatus, startRender, type RenderStatus } from "../api/clips";
+import type { ClipPlan } from "../../shared/clip-plan";
+import type { TimeRange } from "../../shared/clip-tracking";
+import { VIDEO_NAME, changedWords, editedWatchUrl, fetchPlan, fetchRenderStatus, startRender, type RenderStatus } from "../api/clips";
 import { Icon } from "../components/icons";
 import { RenderDialog, type RenderChoice } from "./RenderDialog";
 
@@ -8,7 +10,8 @@ import { RenderDialog, type RenderChoice } from "./RenderDialog";
  * (ticket scl-hyt.3), saves the clip edit, asks the server to render it into
  * the chosen video, and shows the progress. When done, that video is one
  * click away (it also lists in the Clips screen). The button speaks of the
- * video rendered last; the dialog shows the state of both. When anything the video is drawn from
+ * video rendered last; the dialog shows the state of both, and what each 3D
+ * moment needs (ticket scl-hyt.4). When anything the video is drawn from
  * changes after a render - the clip edit, the 3D scene and its cameras, the
  * tracking, the ball pass - the button says so and offers to render again
  * (ticket scl-7rb.24).
@@ -18,7 +21,18 @@ const POLL_MS = 800;
 /** Changes made elsewhere (the agent, Track, another tab) show without a save here. */
 const IDLE_POLL_MS = 5000;
 
-export const RenderControl = ({ clipId, flush, savedTick }: { clipId: string; flush: () => Promise<boolean>; savedTick: number }) => {
+export const RenderControl = ({
+  clipId,
+  flush,
+  savedTick,
+  onCalibrate,
+}: {
+  clipId: string;
+  flush: () => Promise<boolean>;
+  savedTick: number;
+  /** Opens the calibration tool inside a 3D moment. */
+  onCalibrate: (moment: TimeRange) => void;
+}) => {
   const [status, setStatus] = useState<RenderStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
@@ -65,7 +79,7 @@ export const RenderControl = ({ clipId, flush, savedTick }: { clipId: string; fl
   // ---------- the dialog ----------
   const [open, setOpen] = useState(false);
   /** The dialog's own view: read only after the open edit is saved, so its choices fit what will be rendered. */
-  const [offered, setOffered] = useState<RenderStatus | null>(null);
+  const [offered, setOffered] = useState<{ status: RenderStatus; plan: ClipPlan } | null>(null);
   const opening = useRef(0);
   const openDialog = async () => {
     const mine = ++opening.current;
@@ -78,10 +92,10 @@ export const RenderControl = ({ clipId, flush, savedTick }: { clipId: string; fl
       setError("The last change could not be saved, so it cannot be rendered yet. Close this and try again.");
       return;
     }
-    const answer = await fetchRenderStatus(clipId).catch(() => null);
+    const answer = await Promise.all([fetchRenderStatus(clipId), fetchPlan(clipId)]).catch(() => null);
     if (!alive.current || mine !== opening.current) return;
-    if (answer === null || answer.options === null) setError(answer === null ? "The server did not answer. Close this and try again." : "The server cannot read this clip's video.");
-    else setOffered(answer);
+    if (answer === null || answer[0].options === null) setError(answer === null ? "The server did not answer. Close this and try again." : "The server cannot read this clip's video.");
+    else setOffered({ status: answer[0], plan: answer[1] });
   };
   const closeDialog = () => {
     opening.current += 1;
@@ -154,7 +168,21 @@ export const RenderControl = ({ clipId, flush, savedTick }: { clipId: string; fl
         {done?.stale === true ? <span className="ce-render-dot" aria-hidden /> : null}
         {label}
       </button>
-      {open ? <RenderDialog clipId={clipId} status={offered} problem={error} busy={starting} onStart={(choice) => void render(choice)} onClose={closeDialog} /> : null}
+      {open ? (
+        <RenderDialog
+          clipId={clipId}
+          status={offered?.status ?? null}
+          plan={offered?.plan ?? null}
+          problem={error}
+          busy={starting}
+          onStart={(choice) => void render(choice)}
+          onClose={closeDialog}
+          onCalibrate={(moment) => {
+            closeDialog();
+            onCalibrate(moment);
+          }}
+        />
+      ) : null}
     </span>
   );
 };

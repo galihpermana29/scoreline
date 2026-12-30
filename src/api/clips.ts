@@ -1,3 +1,4 @@
+import type { ClipPlan } from "../../shared/clip-plan";
 import type { Match } from "../domain/match";
 import type { StreamOption } from "./streams";
 import type { RenderDocument } from "../../shared/clip-edited-notes";
@@ -321,18 +322,13 @@ export type RenderStatus = (
   | { state: "failed"; resolution: Resolution; message: string; finishedAt: string }
 ) & { videos: Record<Resolution, EditedVideo | null>; options: RenderOptions | null };
 
-const CHANGED_NAMES: Record<RenderDocument, string> = {
-  edit: "the clip edit",
-  scene3d: "the 3D scene",
-  tracking: "the tracking",
-  ballPass: "the ball pass",
-};
+export { changedWords } from "../../shared/clip-plan";
 
-/** What changed after a render, in words: "the clip edit and the 3D scene". */
-export const changedWords = (changed: readonly RenderDocument[] | undefined): string => {
-  const names = (changed ?? []).map((name) => CHANGED_NAMES[name]);
-  if (names.length === 0) return "the clip edit";
-  return names.length === 1 ? names[0]! : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]!}`;
+/** What each 3D moment and each edited video of the clip needs, judged by the server on the saved documents. */
+export const fetchPlan = async (id: string): Promise<ClipPlan> => {
+  const response = await fetch(`/api/clips/${encodeURIComponent(id)}/plan`, { cache: "no-store" });
+  if (!response.ok) throw new Error(`The clip library answered ${response.status}.`);
+  return (await response.json()) as ClipPlan;
 };
 
 const renderUrl = (id: string): string => `/api/clips/${encodeURIComponent(id)}/render`;

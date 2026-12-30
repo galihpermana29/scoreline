@@ -5,7 +5,9 @@ import type { Range } from "./povs";
 import type { FreeCamera } from "./freeCamera";
 import type { Moments3d } from "../scene3d/runtime";
 import { MAX_NOTE } from "../../shared/clip-note";
-import { entrySpansMoment, sceneFor, styleOnlyEntry, type CameraShot, type Identity, type MomentScene, type MomentStyle, type PlayerStyle, type Scene3d, type SceneLook } from "../../shared/clip-scene3d";
+import { momentPlanOf, type ClipPlan } from "../../shared/clip-plan";
+import { hasPitchCamera } from "../../shared/clip-tracking";
+import { hasStory, sceneFor, storyRange, storySpansMoment, type CameraShot, type Identity, type MomentScene, type MomentStyle, type PlayerStyle, type Scene3d, type SceneLook } from "../../shared/clip-scene3d";
 import { identityAtTime } from "../../shared/clip-scene3d-state";
 import type { TrackRole } from "../../shared/clip-tracking";
 import {
@@ -14,7 +16,6 @@ import {
   startDirect,
   startTrack,
   stopTrack,
-  tracksCover,
   type DirectStatus,
   type MacWorker,
   type TrackStatus,
@@ -23,7 +24,6 @@ import {
 import { browsePath } from "../lib/router";
 import {
   attachedAt,
-  calibrationsOf,
   clampCamera,
   holdAt,
   MAX_FREEZE_HOLD,
@@ -93,6 +93,8 @@ type Props = {
   scene: Scene3d | null;
   /** The 3D moments as the preview draws them (the Shot list's thumbnails and targets). */
   moments3d: Moments3d;
+  /** What each 3D moment needs, as the server judges the saved documents. */
+  plan: ClipPlan;
   /** A tracking run finished: the 3D moments reload their tracking. */
   onTracked: () => void;
   /** The director agent saved a moment's scene entry: the scene (and tracking) reload. */
@@ -1044,7 +1046,7 @@ const IdentityCard = ({
   );
 };
 
-const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, scene, onTracked, onDirected, styleMoment, writeIdentities, moments3d, now, povs, ball, seek }: Props & { index: number }) => {
+const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, scene, plan, onTracked, onDirected, styleMoment, writeIdentities, moments3d, now, povs, ball, seek }: Props & { index: number }) => {
   const effect = doc.time[index]!;
   const [status, setStatus] = useState<TrackStatus | null>(null);
   const [mac, setMac] = useState<MacWorker>({ connected: false, name: null });
@@ -1081,22 +1083,11 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
   const replace = (field: string, next: typeof effect) =>
     change({ ...doc, time: doc.time.map((candidate, effectIndex) => (effectIndex === index ? next : candidate)) }, { coalesce: `time-${index}-${field}` });
   const entry = sceneFor(scene, effect);
-  const covered = status?.state === "done" && tracksCover(status.ranges, effect.from, effect.to);
-  const slice = moments3d.sliceOf(effect.from, effect.to);
-  const calibrated =
-    covered &&
-    slice !== null &&
-    slice.frames.some((frame) => {
-      const t = frame.i / slice.analysis.fps;
-      return t >= effect.from - 0.05 && t <= effect.to + 0.05 && frame.toImage !== null;
-    });
-  const uncalibrated = covered && !calibrated;
-  const noPitchCalibration = calibrationsOf(doc).length === 0;
-  const calibrationBlock = uncalibrated
-    ? "This moment's tracking has no pitch positions: set a pitch calibration on the footage inside it (Clip edit · Pitch calibration), then track the moment again before asking the agent."
-    : noPitchCalibration
-      ? "This clip has no pitch calibration yet: set one inside the moment (Clip edit · Pitch calibration), then track the moment before asking the agent."
-      : null;
+  // Judged on the saved clip edit: undefined for the moment a change takes to save.
+  const steps = momentPlanOf(plan, effect);
+  const needsCalibration = steps?.calibration.state === "needed";
+  const needsTrack = steps?.tracking.state === "needed";
+  const tracked = hasPitchCamera(plan.cameras, effect);
   // Mac only while a worker is connected: a pick of Mac falls back to Server when it goes away.
   const runOn: TrackWhere = runOnPick === "mac" ? (mac.connected ? "mac" : "server") : (runOnPick ?? (mac.connected ? "mac" : "server"));
   const track = async (where: TrackWhere = runOn) => {
@@ -1110,8 +1101,8 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
     await stopTrack(clipId).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : String(reason)));
   };
   const percent = running ? Math.round(status.progress * 100) : 0;
-  // The agent's entry no longer spans the moment (the moment was moved or widened after it ran).
-  const mismatch = entry !== undefined && !styleOnlyEntry(entry) && !entrySpansMoment(entry, effect);
+  // The story no longer covers the moment (the moment was moved or widened after it was told).
+  const told = hasStory(entry) && !storySpansMoment(entry, effect) ? storyRange(entry) : null;
   const look = entry?.look ?? "grey";
   const players = entry?.players ?? "solid";
   const overlays = entry?.overlays ?? {};
@@ -1166,8 +1157,8 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
       <h3 className="ce-subhead">Player identities</h3>
       {identityInfo === null ? (
         <p className="ce-help">
-          {uncalibrated
-            ? "The players have no pitch positions until this moment is calibrated and tracked again."
+          {needsCalibration
+            ? "The players have no pitch positions until this moment is calibrated and tracked."
             : "Track this moment first to edit the players' teams, shirts and identity splits."}
         </p>
       ) : (
@@ -1276,14 +1267,16 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
           Tracking {percent}% · {status.stage}
         </p>
       ) : (
-        <p className={status?.state === "failed" || uncalibrated ? (uncalibrated ? "ce-help is-warning" : "ce-help is-error") : "ce-help"} role={status?.state === "failed" ? "alert" : undefined}>
+        <p className={status?.state === "failed" ? "ce-help is-error" : needsCalibration || (needsTrack && tracked) ? "ce-help is-warning" : "ce-help"} role={status?.state === "failed" ? "alert" : undefined}>
           {status?.state === "failed"
             ? `The last tracking failed: ${status.message}`
-            : uncalibrated
-              ? "Tracked without a pitch calibration: the players have no pitch positions, so the 3D shows only the pitch and the ball. Set a pitch calibration on the footage inside this moment (Clip edit · Pitch calibration), then track this moment again."
-              : covered
-                ? `Tracked${status?.state === "done" && status.stale ? " (the pitch calibration changed since)" : ""}: the players and ball of this moment are measured.`
-                : "Not tracked yet: the 3D picture shows the pitch only until this moment is tracked (about a second of work per frame)."}
+            : steps === undefined
+              ? "Checking what this moment needs..."
+              : needsCalibration
+                ? `${steps.calibration.reason} ${tracked ? steps.tracking.reason : "It plays as footage until then."}`
+                : needsTrack
+                  ? `${steps.tracking.reason} ${tracked ? "Track it again to bring its 3D up to date." : "It plays as footage until then (about a second of work per frame)."}`
+                  : steps.tracking.reason}
         </p>
       )}
       {error !== null ? (
@@ -1323,11 +1316,11 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
         <button
           type="button"
           className="ce-wide"
-          disabled={noPitchCalibration}
-          title={noPitchCalibration ? "Set a pitch calibration on the footage inside this moment first" : undefined}
+          disabled={needsCalibration}
+          title={needsCalibration ? "Set a pitch calibration on the footage inside this moment first" : undefined}
           onClick={() => void track()}
         >
-          {covered ? "Track this moment again" : "Track this moment"}
+          {tracked ? "Track this moment again" : "Track this moment"}
           {runOn === "mac" ? " on the Mac" : " on the server"}
         </button>
       )}
@@ -1338,13 +1331,13 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
       ) : null}
       <h3 className="ce-subhead">Scene</h3>
       <p className="ce-help">
-        {entry === undefined || styleOnlyEntry(entry)
+        {!hasStory(entry)
           ? "No scene story yet: drawn with defaults (every tracked player, the ball and a default camera). Events, rings and measurements come from the clip's 3D scene (docs/clip-scene3d-format.md)."
           : `Scene entry: ${entry.events?.length ?? 0} events, ${entry.rings?.length ?? 0} rings, ${entry.measurements?.length ?? 0} measurements, ${entry.marks?.length ?? 0} marks.`}
       </p>
-      {mismatch ? (
+      {told !== null ? (
         <p className="ce-help is-warning" role="status">
-          The scene was directed for {round3(entry.from)}-{round3(entry.to)} s, but this moment now runs {round3(effect.from)}-{round3(effect.to)} s: outside the directed part
+          The scene was directed for {round3(told.from)}-{round3(told.to)} s, but this moment now runs {round3(effect.from)}-{round3(effect.to)} s: outside the directed part
           the camera holds the broadcast view and nothing is explained. Ask the agent again to direct the whole moment.
         </p>
       ) : null}
@@ -1353,7 +1346,7 @@ const Moment3dPanel = ({ doc, index, duration, change, seal, actions, clipId, sc
         from={effect.from}
         to={effect.to}
         notes={doc.notes.filter((note) => note.t >= effect.from && note.t <= effect.to).length}
-        blockedReason={calibrationBlock}
+        blockedReason={needsCalibration ? `${steps.calibration.reason} Then ask the agent.` : null}
         onDirected={onDirected}
       />
       <a className="ce-wide" href={browsePath({ kind: "clip-3d", id: clipId })} target="_blank" rel="noreferrer">

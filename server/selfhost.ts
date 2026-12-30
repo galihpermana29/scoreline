@@ -66,6 +66,9 @@
  *     the edited-video render draws the clip edit's 3D moments from it
  *     through `/scene3d.html` in headless Chromium; PUT
  *     /api/clips/<id>/scene3d/moment saves one moment's entry alone;
+ *   - the plan (ticket scl-hyt.4, server/clip-plan.ts): GET
+ *     /api/clips/<id>/plan answers what each 3D moment (pitch calibration,
+ *     Tracking, the agent) and each edited video needs, and why;
  *   - the director agent (ticket scl-99s.3, server/clip-direct.ts):
  *     POST /api/clips/<id>/direct {from, to} runs `claude -p` to write that
  *     3D moment's scene entry, GET reports availability and progress;
@@ -105,6 +108,7 @@ import { createRecorder, recorderConfigFrom, type ClipOutcome, type ClipRequest 
 import { createClipLibrary, isPackageId, safeDownloadBase, safeDownloadName } from "./clip-library.js";
 import { createRenderer } from "./clip-render.js";
 import { FPS_3D_VALUES, RESOLUTIONS, type Fps3d, type Resolution } from "../shared/clip-render-options.js";
+import { planClip } from "./clip-plan.js";
 import { createTrackingJobs, modelsDirFrom } from "./clip-track.js";
 import { createTrackWorkerHub } from "./track-remote.js";
 import { createBallPassJobs } from "./clip-ballpass.js";
@@ -209,6 +213,8 @@ const CLIP_BALLPASS_DOC_ROUTE = /^\/api\/clips\/([^/]+)\/ballpass\.json$/;
 const CLIP_GRASS_ROUTE = /^\/api\/clips\/([^/]+)\/grass$/;
 const CLIP_SCENE3D_ROUTE = /^\/api\/clips\/([^/]+)\/scene3d$/;
 const CLIP_SCENE3D_MOMENT_ROUTE = /^\/api\/clips\/([^/]+)\/scene3d\/moment$/;
+/** `/api/clips/<id>/plan`: what each 3D moment and each edited video needs, and why (server/clip-plan.ts). */
+const CLIP_PLAN_ROUTE = /^\/api\/clips\/([^/]+)\/plan$/;
 const CLIP_DIRECT_ROUTE = /^\/api\/clips\/([^/]+)\/direct$/;
 
 /** Extension -> content-type for the static build's outputs and public/. */
@@ -608,6 +614,24 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
       else if (started.kind === "no-draft") json(res, 422, { message: "This clip's video is 720p or smaller already, so it has no draft: render it at full resolution." });
       else if (started.kind === "busy") json(res, 409, { message: "This clip is already rendering.", ...started.status });
       else json(res, 202, started.status);
+      return;
+    }
+    const planRoute = CLIP_PLAN_ROUTE.exec(pathname);
+    if (planRoute !== null) {
+      const id = planRoute[1] ?? "";
+      if (req.method !== "GET") {
+        res.setHeader("allow", "GET");
+        json(res, 405, { message: "GET only." });
+        return;
+      }
+      const edit = isPackageId(id) ? await library.readEdit(id) : null;
+      const scene = edit === null ? null : await library.readScene3d(id);
+      if (edit === null || scene === null) {
+        json(res, 404, { message: "No such clip." });
+        return;
+      }
+      const { options, videos } = await renderer.status(id);
+      json(res, 200, planClip({ edit: edit.edit, scene: scene.scene, tracking: await library.trackingDigest(id), options, videos }));
       return;
     }
     if (await macWorkers.route(req, res, pathname)) return;

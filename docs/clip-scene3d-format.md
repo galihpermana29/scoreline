@@ -34,7 +34,7 @@ Identity and event labels stay allowed there: they are data, never drawn.
 | `GET /api/clips/<id>/scene3d` | The document. A clip without one answers an empty document (`moments: []`) with the header `x-scene3d: empty`; a saved one carries `x-scene3d: saved`. 404 when the clip does not exist. |
 | `PUT /api/clips/<id>/scene3d` | Saves the document. 200 with the saved document, or 422 with `{message, problems: [{path, message}]}` naming every problem (`moments[0].rings[2].track`: "must be a track id"). Nothing is saved while any problem remains. |
 | `PUT /api/clips/<id>/scene3d/moment` | Saves ONE moment entry (the body is the entry itself): every saved entry overlapping it is replaced, the others are kept. 200 with the whole saved document; 422 with problems whose paths name fields of the entry (`rings[2].track`). The director agent writes through this. |
-| `POST /api/clips/<id>/direct` | Asks the director agent to write the entry of one 3D moment: the body `{from, to}` must match a 3D moment of the saved clip edit (422 otherwise). It tracks the moment first when the tracking does not cover it or used other calibrations. 202 with the status; 409 while a run is going (one at a time); 503 with `{message}` when the agent command cannot be run on this server. |
+| `POST /api/clips/<id>/direct` | Asks the director agent to write the entry of one 3D moment: the body `{from, to}` must match a 3D moment of the saved clip edit (422 otherwise). It tracks the moment first when `GET /api/clips/<id>/plan` says Tracking is needed, and fails with the reason when the moment needs a pitch calibration. 202 with the status; 409 while a run is going (one at a time); 503 with `{message}` when the agent command cannot be run on this server. |
 | `GET /api/clips/<id>/direct` | `{available, unavailable, job}`: whether the agent command runs here (and why not), and the clip's last run: `idle`, `running` (`phase` tracking or directing, `stage` in plain words, `progress` 0..1 while tracking, `steps`), `done` (`seconds`, `costUsd`, `turns`, `summary` - the agent's closing words, `workspace`) or `failed` (`message`). |
 | `GET /api/clips/<id>/frame?t=<s>&w=<px>&tracks=1` | The source frame with the tracking drawn on it: every person's box in the team colour with their track id and role, the ball as a red circle. How the agent (or a person) ties a figure to a track id. |
 
@@ -50,6 +50,7 @@ It has only `curl` (against this server, one plain command at a time), Read, Wri
 The command is `SCORELINE_CLAUDE` (default `claude`) and the model `SCORELINE_DIRECTOR_MODEL` (default `opus`); when the command cannot be run the editor shows the agent as unavailable and the scene can still be written by hand.
 A run fails unless the agent actually saved an entry for its moment.
 When it succeeds, the server keeps the agent's closing words in that entry as `summary` (below), so they travel with the edited video's notes (`docs/clip-edited-notes-format.md`).
+It also keeps what the run was given as `directed` (below), so a later change to the notes or drawings can be seen.
 Deleting the clip stops its run and deletes its workspaces.
 
 ## Units
@@ -103,6 +104,7 @@ Entries must not overlap each other.
 | `players` | `"solid"` or `"stick"` | How the players are drawn (below). Default `"solid"`: rigged 3D footballers in their kits. `"stick"`: the earlier stick figures from the tracked skeletons. The editor's Players picker on each 3D moment writes it. |
 | `grass` | `{base, stripe, axis, width, phase}` | Overrides of the grass measured from the footage (below); any field, the rest stays measured. Only the `"grass"` look draws it. Leave it out unless the measured grass is wrong. |
 | `summary` | string (at most 8000 characters) | The director agent's closing words for this entry: what it did and decided, and its answers to the person's notes. Written by the server when an agent run finishes, never by the agent (the brief leaves it out of the entry it shows); the next run replaces it. Nothing draws it; the edited video's notes carry it. |
+| `directed` | `{from, to, brief}` | What the last finished agent run was given: the moment it directed, and a fingerprint of the notes and drawings inside it. Written by the server only; an entry saved through `/scene3d/moment` keeps the one already there, whatever it says itself. It is not part of the story: it only tells whether the notes or drawings changed since, and whether the story still covers the moment. |
 | `transition` | `{fade, fly, out}` | `fade`: seconds of the cross-fade (0.1 to 2, default 0.5). `fly`: seconds of the moves from and back to the broadcast camera (0.3 to 5; default by the move, see Camera). `out`: how the camera returns to the broadcast camera (`fly`, `whip`, `zoom-blur`, `cut`, `dissolve`; default `whip` from behind a goal, else `fly`). |
 
 ### Teams

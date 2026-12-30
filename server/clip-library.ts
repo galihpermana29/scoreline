@@ -47,11 +47,13 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { starterEdit, validateClipEdit, type ClipEdit, type EditProblem } from "../shared/clip-edit.js";
-import { agentTextProblems, emptyScene3d, validateScene3d, type Scene3d, type SceneProblem } from "../shared/clip-scene3d.js";
+import { agentTextProblems, emptyScene3d, sceneFor, validateScene3d, type Scene3d, type SceneProblem } from "../shared/clip-scene3d.js";
 import { cleanClipTitle } from "../shared/clip-package.js";
 import type { RenderDocument, RenderInputs } from "../shared/clip-edited-notes.js";
 import { activeFormat } from "../shared/clip-format.js";
 import { RESOLUTIONS, type Resolution } from "../shared/clip-render-options.js";
+import type { ClipTracking } from "../shared/clip-tracking.js";
+import { digestTracking, type TrackingDigest } from "./clip-plan.js";
 import { runProcess, type ClipDescription } from "./recorder.js";
 import { storedZip, zipLength, type ZipEntry } from "./zip.js";
 
@@ -204,8 +206,13 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     const words = agentTextProblems(entry);
     if (words.length > 0) return { kind: "invalid", problems: words };
     const kept = found.scene.moments.filter((moment) => moment.to <= span.from + 1e-6 || moment.from >= span.to - 1e-6);
-    const moments = [...kept, entry as Scene3d["moments"][number]].sort((a, b) => a.from - b.from);
-    const at = moments.indexOf(entry as Scene3d["moments"][number]);
+    // What the last finished run was given is the server's own record: the entry written here can neither set nor lose it.
+    const { directed: _sent, ...written } = entry as Scene3d["moments"][number];
+    void _sent;
+    const directed = sceneFor(found.scene, span)?.directed;
+    const saved = directed === undefined ? written : { ...written, directed };
+    const moments = [...kept, saved].sort((a, b) => a.from - b.from);
+    const at = moments.indexOf(saved);
     const outcome = await writeScene3d(id, { ...found.scene, moments });
     if (outcome.kind !== "invalid") return outcome;
     const prefix = `moments[${at}]`;
@@ -285,6 +292,25 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     fingerprints.set(file, { key, hash });
     return hash;
   };
+
+  const digests = new Map<string, { hash: string; digest: TrackingDigest | null }>();
+  /** What the planner and the output timeline read of the clip's tracking; null when it was never tracked (or does not read). */
+  const trackingDigest = async (id: string): Promise<TrackingDigest | null> => {
+    const file = trackingPath(id);
+    const hash = await fileFingerprint(file);
+    if (hash === null) return null;
+    const known = digests.get(id);
+    if (known?.hash === hash) return known.digest;
+    let digest: TrackingDigest | null = null;
+    try {
+      digest = digestTracking(JSON.parse(await readFile(file, "utf8")) as ClipTracking);
+    } catch {
+      // Not a tracking: as if there were none.
+    }
+    digests.set(id, { hash, digest });
+    return digest;
+  };
+
   const valueFingerprint = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 32);
 
   /** Which documents a render of this clip edit reads: the 3D scene and the tracking only draw 3D moments, the ball pass only moves a crop frame that follows the ball. */
@@ -570,6 +596,7 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     editedPath,
     editedNotesPath,
     trackingPath,
+    trackingDigest,
     scene3dPath,
     ballPassPath,
     renderInputs,

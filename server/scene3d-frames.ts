@@ -22,7 +22,7 @@ import { chromium, type Browser, type Page } from "playwright-core";
 import type { ClipEdit } from "../shared/clip-edit.js";
 import type { Scene3d } from "../shared/clip-scene3d.js";
 import type { GrassLook } from "../shared/clip-grass.js";
-import type { ClipTracking } from "../shared/clip-tracking.js";
+import type { ClipTracking, TimeRange } from "../shared/clip-tracking.js";
 import type { PictureWindow } from "../shared/clip-camera3d.js";
 
 export type ScenePageArgs = {
@@ -33,6 +33,8 @@ export type ScenePageArgs = {
   edit: ClipEdit;
   scene: Scene3d | null;
   /** `frame`: the moment's crop frame at its ends, as windows of the footage's picture (shared/clip-format.ts momentFrame). */
+  /** The stretches with a measured pitch camera: the page builds the same timeline from them. */
+  cameras: TimeRange[];
   slices: { from: number; to: number; tracking: ClipTracking | null; grass: GrassLook | null; frame?: { in: PictureWindow; out: PictureWindow } | null }[];
 };
 

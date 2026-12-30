@@ -8,9 +8,8 @@
  * video.
  *
  * A run (one per moment, one at a time across the library):
- *   1. makes sure the moment has fresh tracking (tracks it first when the
- *      tracking does not cover it or was measured against other pitch
- *      calibrations);
+ *   1. makes sure the moment has the tracking it needs (tracks it first
+ *      exactly when the planner says so, server/clip-plan.ts);
  *   2. prepares a workspace outside the Clip library
  *      (`SCORELINE_DIRECTOR_DIR`, default `<tmp>/scoreline-director/<clip
  *      id>/<from>-<to>-<time>/`): `brief.md` (the clip, the moment, the
@@ -20,7 +19,9 @@
  *      Read, Write and Edit, no MCP servers or user customisations (`--safe-mode`),
  *      a time limit and a spending cap; its stream-json transcript is kept
  *      in the workspace (`transcript.jsonl`) and feeds the progress line;
- *   4. succeeds only when the agent actually saved an entry for the moment.
+ *   4. succeeds only when the agent actually saved an entry for the moment,
+ *      and then records in it the agent's closing words (`summary`) and what
+ *      the run was given (`directed`).
  *
  * The command is `SCORELINE_CLAUDE` (default `claude`). When it cannot be
  * run or is not signed in (no login and no `CLAUDE_CODE_OAUTH_TOKEN`),
@@ -33,11 +34,12 @@ import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { describeShows, groundDrawings, groundPointsAt, toPitchFor, type DrawingTimes, type GroundDrawing, type SkippedDrawing } from "../shared/clip-drawings3d.js";
-import { calibrationsOf, clamp, freezesAt, type ClipEdit } from "../shared/clip-edit.js";
+import { clamp, freezesAt, type ClipEdit } from "../shared/clip-edit.js";
 import type { Vec2 } from "../shared/clip-pitch.js";
-import { footageFreezesIn, MAX_SUMMARY, momentBeats, momentFreezes, SAME_INSTANT, sceneFor, type MomentScene, type Scene3d } from "../shared/clip-scene3d.js";
-import { MOMENT_LEAD, sliceTracking, type ClipTracking } from "../shared/clip-tracking.js";
+import { footageFreezesIn, MAX_SUMMARY, momentBeats, momentFreezes, SAME_INSTANT, sceneFor, type DirectedFrom, type MomentScene, type Scene3d } from "../shared/clip-scene3d.js";
+import { hasPitchCamera, MOMENT_LEAD, pitchCameraRanges, sliceTracking, type ClipTracking } from "../shared/clip-tracking.js";
 import { buildTimeline } from "../shared/clip-timeline.js";
+import { briefFingerprint, planTracking, type TrackingDigest } from "./clip-plan.js";
 import type { ClipDescription } from "./recorder.js";
 
 export type DirectRange = { from: number; to: number };
@@ -84,6 +86,7 @@ export type DirectLibrary = {
   readScene3d: (id: string) => Promise<{ scene: Scene3d; saved: boolean } | null>;
   writeScene3d: (id: string, value: unknown) => Promise<{ kind: "saved" } | { kind: "invalid"; problems: { path: string; message: string }[] } | { kind: "no-clip" }>;
   trackingPath: (id: string) => string;
+  trackingDigest: (id: string) => Promise<TrackingDigest | null>;
   scene3dPath: (id: string) => string;
 };
 
@@ -214,37 +217,6 @@ const agentEnv = (): NodeJS.ProcessEnv => {
   const env = { ...process.env };
   for (const key of Object.keys(env)) if (key === "CLAUDECODE" || (key.startsWith("CLAUDE_CODE_") && !AUTH_VARIABLE.test(key))) delete env[key];
   return env;
-};
-
-// ---------- freshness ----------
-
-/**
- * Whether the clip's tracking can direct this moment: it covers the moment
- * and was measured with the clip edit's current calibrations (their times).
- */
-export const trackingIsFresh = (tracking: ClipTracking | null, edit: ClipEdit, range: DirectRange): boolean => {
-  if (tracking === null) return false;
-  const ranges = tracking.ranges ?? [{ from: 0, to: tracking.source.durationSeconds }];
-  let reached = range.from;
-  for (const stretch of [...ranges].sort((a, b) => a.from - b.from)) {
-    if (stretch.from > reached + 0.05) break;
-    reached = Math.max(reached, stretch.to);
-  }
-  if (reached < range.to - 0.05) return false;
-  const wanted = calibrationsOf(edit)
-    .map((calibration) => calibration.at ?? 0)
-    .sort((a, b) => a - b);
-  const used = tracking.analysis.calibrations.map((calibration) => calibration.at).sort((a, b) => a - b);
-  return wanted.length === used.length && wanted.every((at, index) => Math.abs(at - used[index]!) < 1e-3);
-};
-
-/** Whether the tracking actually has a measured pitch camera in this moment (not merely tracks in the picture). */
-export const trackingCalibratesMoment = (tracking: ClipTracking, range: DirectRange): boolean => {
-  const fps = tracking.analysis.fps;
-  return tracking.frames.some((frame) => {
-    const t = frame.i / fps;
-    return t >= range.from - 0.05 && t <= range.to + 0.05 && frame.toImage !== null && frame.toPitch !== null;
-  });
 };
 
 // ---------- the workspace ----------
@@ -477,11 +449,11 @@ const drawingLines = (brief: DrawingsBrief): string[] => {
 const describeNote = (note: ClipEdit["notes"][number]): string => `- at ${note.t} s: "${note.text}"${note.tags.length > 0 ? ` (tags: ${note.tags.join(", ")})` : ""}`;
 
 /**
- * An entry as the brief shows it: without the previous run's summary, which the server keeps and the agent never
- * writes, and without the retired per-moment draw rate, which nothing reads.
+ * An entry as the brief shows it: without the previous run's summary and record, which the server keeps and the agent
+ * never writes, and without the retired per-moment draw rate, which nothing reads.
  */
-const withoutSummary = (entry: MomentScene): MomentScene => {
-  const { summary: _summary, renderFps: _renderFps, ...rest } = entry;
+const withoutServerFields = (entry: MomentScene): MomentScene => {
+  const { summary: _summary, directed: _directed, renderFps: _renderFps, ...rest } = entry;
   return rest;
 };
 
@@ -552,6 +524,8 @@ export const writeBrief = (args: {
   scene: Scene3d;
   range: DirectRange;
   apiOrigin: string;
+  /** The clip's tracking, which decides what the edited video plays in 3D. */
+  tracking: ClipTracking;
   summary: Summary;
   drawings: DrawingsBrief;
 }): string => {
@@ -562,7 +536,7 @@ export const writeBrief = (args: {
     (note) => !inside.includes(note) && note.t >= range.from - NOTE_CONTEXT_SECONDS && note.t <= range.to + NOTE_CONTEXT_SECONDS,
   );
   const existing = sceneFor(scene, range);
-  const timeline = buildTimeline(edit, scene);
+  const timeline = buildTimeline(edit, scene, pitchCameraRanges(args.tracking));
   const piece = timeline.pieces.find((candidate) => candidate.kind === "3d" && Math.abs(candidate.from - range.from) < 1e-6);
   const beats = momentBeats(range, existing, footageFreezesIn(edit.time, range));
   const api = (path: string) => `${apiOrigin}/api/clips/${id}${path}`;
@@ -621,7 +595,7 @@ export const writeBrief = (args: {
     "",
     existing === undefined
       ? "- No scene entry for this moment yet: it plays with defaults (every tracked person, the ball, a default camera)."
-      : `- A scene entry already exists for this moment (below, with the words an earlier run wrote taken out: the 3D no longer draws them). Replace it with a better one; keep what is right in it.${keptStyle(existing)}\n\n\`\`\`json\n${JSON.stringify(withoutWords(withoutSummary(existing)), null, 1)}\n\`\`\``,
+      : `- A scene entry already exists for this moment (below, with the words an earlier run wrote taken out: the 3D no longer draws them). Replace it with a better one; keep what is right in it.${keptStyle(existing)}\n\n\`\`\`json\n${JSON.stringify(withoutWords(withoutServerFields(existing)), null, 1)}\n\`\`\``,
     "",
     "## Files here",
     "",
@@ -831,20 +805,19 @@ export const createDirectorJobs = (config: DirectorConfig, library: DirectLibrar
       const found = await library.readEdit(id);
       const clip = await library.describe(id);
       if (found === null || clip === null) throw new Error("No such clip.");
-      if (calibrationsOf(found.edit).length === 0) {
-        throw new Error("This 3D moment has no pitch calibration. Open Clip edit, line the pitch up on the footage inside the moment (Pitch calibration), then ask the agent again: without one the tracker cannot place players on the pitch and the 3D shows no players.");
-      }
-      // 1. Fresh tracking for the moment, measured first when missing.
-      if (!trackingIsFresh(await readTracking(id), found.edit, range)) {
+      // 1. The tracking the moment needs, measured first when the planner says so.
+      const uncalibrated = (reason: string) => new Error(`${reason} Without it the players cannot be placed on the pitch (Clip edit · Pitch calibration).`);
+      const plan = planTracking(found.edit, await library.trackingDigest(id), range);
+      if (plan.calibration.state === "needed") throw uncalibrated(plan.calibration.reason);
+      if (plan.tracking.state === "needed") {
         set({ phase: "tracking", stage: "Tracking the moment first", progress: 0 });
         await ensureTracking(id, { from: Math.max(0, range.from - MOMENT_LEAD), to: range.to + MARGIN }, (progress, stage) => set({ progress, stage: `Tracking: ${stage}` }), () => job.cancelled);
         if (job.cancelled) throw new Error("Cancelled.");
+        const measured = await library.trackingDigest(id);
+        if (measured === null || !hasPitchCamera(measured.cameras, range)) throw uncalibrated("The moment was tracked, but no pitch calibration belongs to its shot. Set one inside the moment.");
       }
       const tracking = await readTracking(id);
       if (tracking === null) throw new Error("The moment has no tracking.");
-      if (!trackingCalibratesMoment(tracking, range)) {
-        throw new Error("The tracking of this moment has no pitch positions. Set a pitch calibration on the footage inside the moment (Clip edit · Pitch calibration), then track this moment again.");
-      }
       set({ phase: "directing", stage: "Preparing the brief", progress: null });
       // 2. The workspace.
       const stamp = startedAt.toISOString().replace(/[:.]/g, "-");
@@ -856,7 +829,7 @@ export const createDirectorJobs = (config: DirectorConfig, library: DirectLibrar
       await writeFile(join(workspace, "tracking-summary.json"), `${JSON.stringify(summary)}\n`);
       const drawings = describeDrawings(found.edit, scene, range, tracking);
       await writeFile(join(workspace, "drawings.json"), `${JSON.stringify(drawings, null, 1)}\n`);
-      await writeFile(join(workspace, "brief.md"), writeBrief({ clip, edit: found.edit, scene, range, apiOrigin: config.apiOrigin, summary, drawings }));
+      await writeFile(join(workspace, "brief.md"), writeBrief({ clip, edit: found.edit, scene, range, apiOrigin: config.apiOrigin, tracking, summary, drawings }));
       for (const file of config.formatFiles) await writeFile(join(workspace, basename(file)), await readFile(file, "utf8"));
       const prompt = await readFile(config.promptFile, "utf8");
       // 3. The agent.
@@ -878,8 +851,9 @@ export const createDirectorJobs = (config: DirectorConfig, library: DirectLibrar
       if (after === null || (before !== null && after.mtimeMs <= before.mtimeMs) || entry === undefined) {
         throw new Error("The agent finished without saving a scene entry for this moment.");
       }
-      // 5. Its closing words stay with the entry it wrote (the edited video's notes carry them).
-      await keepSummary(id, saved!, entry, outcome.summary);
+      // 5. Its closing words stay with the entry it wrote (the edited video's notes carry them), and so does what it was
+      // given: notes and drawings saved while it worked were not, so they read as a change.
+      await keepRecord(id, saved!, entry, outcome.summary, { ...range, brief: briefFingerprint(found.edit, range) });
       const result: Extract<DirectStatus["job"], { state: "done" }> = {
         state: "done",
         range,
@@ -903,18 +877,18 @@ export const createDirectorJobs = (config: DirectorConfig, library: DirectLibrar
 
   /**
    * Stores the agent's summary in the entry it saved (`summary`, ticket
-   * scl-7rb.16). A summary that no longer validates (too long) is cut to the
+   * scl-7rb.16) and what the run was given (`directed`, ticket scl-hyt.4). A summary that no longer validates (too long) is cut to the
    * limit; a write that still fails is logged and the run stays done - the
    * scene the agent wrote is what matters.
    */
-  const keepSummary = async (id: string, scene: Scene3d, entry: MomentScene, summary: string): Promise<void> => {
+  const keepRecord = async (id: string, scene: Scene3d, entry: MomentScene, summary: string, directed: DirectedFrom): Promise<void> => {
     const words = summary.trim();
     const kept = words.length > MAX_SUMMARY ? `${words.slice(0, MAX_SUMMARY - 1)}…` : words;
-    const next = { ...entry };
+    const next = { ...entry, directed };
     if (kept === "") delete next.summary;
     else next.summary = kept;
     const outcome = await library.writeScene3d(id, { ...scene, moments: scene.moments.map((candidate) => (candidate === entry ? next : candidate)) });
-    if (outcome.kind !== "saved") console.error(`${new Date().toISOString()} could not keep the director's summary for ${id}: ${JSON.stringify(outcome)}`);
+    if (outcome.kind !== "saved") console.error(`${new Date().toISOString()} could not keep the director's record for ${id}: ${JSON.stringify(outcome)}`);
   };
 
   /** Starts directing one 3D moment of the clip edit (`range` must be one). */

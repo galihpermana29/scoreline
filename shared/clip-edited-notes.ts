@@ -36,7 +36,7 @@ import {
 import { groundDrawingOpacity, groundDrawings, toPitchFor, type GroundDrawing } from "./clip-drawings3d.js";
 import { prepareMoment, type Prepared } from "./clip-scene3d-state.js";
 import { buildTimeline, momentAtOutput, outputAtSource, type Timeline, type TimelinePiece } from "./clip-timeline.js";
-import { sliceTracking, type ClipTracking } from "./clip-tracking.js";
+import { pitchCameraRanges, sliceTracking, type ClipTracking } from "./clip-tracking.js";
 import { activeFormat, cropAt, outputSize, RATIO_USE, type FollowPath, type FormatRatio } from "./clip-format.js";
 import type { Resolution } from "./clip-render-options.js";
 
@@ -179,7 +179,7 @@ export const buildEditedNotes = (args: {
   // How much the picture was enlarged for this video's own size (below 1: made smaller, as a draft usually is).
   const enlarged = (ratio: FormatRatio): number => Math.round((video.height / outputSize(ratio, source).crop.height) * 100) / 100;
   const crop = (at: number) => cropAt(edit, args.follow ?? null, sourceAspect, at);
-  const timeline: Timeline = buildTimeline(edit, scene);
+  const timeline: Timeline = buildTimeline(edit, scene, pitchCameraRanges(tracking));
   const fps = video.fps;
   const totalFrames = Math.max(1, Math.round(timeline.duration * fps));
   const frameTimes = Array.from({ length: totalFrames }, (_, index) => index / fps);

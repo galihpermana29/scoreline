@@ -11,6 +11,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { deserialize, serialize } from "node:v8";
 import type { ClipEdit } from "../../shared/clip-edit.js";
 import { calibrationsOf } from "../../shared/clip-edit.js";
+import { calibrationFingerprint, reachingCalibrations } from "./calibrations.js";
 import { pitchMapping, type Mat3, type PitchCalibration, type Vec2 } from "../../shared/clip-pitch.js";
 import { TRACKING_VERSION, type BallSample, type ClipTracking, type Track, type TrackSample } from "../../shared/clip-tracking.js";
 import { frameReader, probeVideo } from "../clip-render.js";
@@ -43,8 +44,6 @@ const CUT_HISTOGRAM = 0.3;
 const CUT_HISTOGRAM_NO_MOTION = 0.05;
 /** Pitch margin (metres) outside which a person is a spectator, coach or ball kid, not a player or official. */
 const OFF_PITCH = 3;
-/** How far (seconds) a range tracking decodes beyond its stretch to reach a calibration to carry the camera from. */
-export const CARRY_SECONDS = 15;
 
 export type TrackOptions = {
   ffmpeg: string;
@@ -100,11 +99,9 @@ const decodeWindow = (options: TrackOptions, fps: number, fullDuration: number):
   }
   const detectFirst = Math.max(0, Math.floor(options.range.from * fps));
   const detectLast = Math.min(total - 1, Math.max(detectFirst, Math.ceil(options.range.to * fps)));
-  const ats = (options.edit === null ? [] : calibrationsOf(options.edit)).map((calibration) => calibration.at).filter((at): at is number => at !== undefined);
-  const before = ats.filter((at) => at * fps <= detectFirst && at * fps >= detectFirst - CARRY_SECONDS * fps).sort((a, b) => b - a)[0];
-  const after = ats.filter((at) => at * fps >= detectLast && at * fps <= detectLast + CARRY_SECONDS * fps).sort((a, b) => a - b)[0];
-  const first = before === undefined ? detectFirst : Math.max(0, Math.floor(before * fps));
-  const last = after === undefined ? detectLast : Math.min(total - 1, Math.ceil(after * fps));
+  const ats = reachingCalibrations(options.edit === null ? [] : calibrationsOf(options.edit), detectFirst / fps, detectLast / fps).flatMap((calibration) => calibration.at ?? []);
+  const first = Math.max(0, Math.min(detectFirst, ...ats.map((at) => Math.floor(at * fps))));
+  const last = Math.min(total - 1, Math.max(detectLast, ...ats.map((at) => Math.ceil(at * fps))));
   return { first, count: last - first + 1, detectFirst, detectLast };
 };
 
@@ -245,13 +242,22 @@ export const trackClip = async (options: TrackOptions): Promise<ClipTracking> =>
   const masked: MapBox[][] = people.map((list) => list.map((d) => toMapBox(d.box, factor, 1)));
   const calibrations = options.edit === null ? [] : calibrationsOf(options.edit);
   const anchors: { frame: number; toImage: Mat3; at: number; located: boolean }[] = [];
+  // Recorded with every shot, whether it could be placed or not: the planner compares them with the clip edit's (server/clip-plan.ts).
+  const reached = new Set(options.range === undefined ? calibrations : reachingCalibrations(calibrations, window.detectFirst / fps, window.detectLast / fps));
+  const considered: { at: number | null; fingerprint: string; frame: number | null }[] = [];
   for (const calibration of calibrations) {
     const mapping = pitchMapping(calibration);
     if (mapping === null) continue;
     // A calibration outside this run's decode window cannot anchor anything here.
-    if (calibration.at !== undefined && (calibration.at * fps < window.first - 0.5 || calibration.at * fps > window.first + frames - 0.5)) continue;
+    const outside = calibration.at !== undefined && (calibration.at * fps < window.first - 0.5 || calibration.at * fps > window.first + frames - 0.5);
+    if (outside && !reached.has(calibration)) continue;
+    const seen = { at: calibration.at ?? null, fingerprint: calibrationFingerprint(calibration), frame: null as number | null };
+    considered.push(seen);
+    if (outside) continue;
     const placed = placeCalibration(calibration, mapping.toImage, maps, masked, fps, window.first);
-    if (!anchors.some((anchor) => anchor.frame === placed.frame)) anchors.push({ ...placed, toImage: mapping.toImage });
+    if (anchors.some((anchor) => anchor.frame === placed.frame)) continue;
+    anchors.push({ ...placed, toImage: mapping.toImage });
+    seen.frame = placed.frame;
   }
   const camera = solveCamera({ frames: maps, motion, masked, shots, anchors });
   const toImage = camera.map((frame) => frame.toImage);
@@ -410,6 +416,7 @@ export const trackClip = async (options: TrackOptions): Promise<ClipTracking> =>
       firstFrame: shot.firstFrame,
       lastFrame: shot.lastFrame,
       anchors: anchors.filter((anchor) => anchor.frame >= shot.firstFrame && anchor.frame <= shot.lastFrame).map((anchor) => anchor.at),
+      calibrations: considered.map(({ at, fingerprint, frame }) => ({ at, fingerprint, anchors: frame !== null && frame >= shot.firstFrame && frame <= shot.lastFrame })),
     })),
     frames: camera.map((frame, i) => ({
       i,
@@ -452,7 +459,7 @@ const toClipFrames = (doc: ClipTracking, window: Window, fps: number, range: Tra
     const lastFrame = Math.min(shot.lastFrame, hi);
     if (lastFrame < firstFrame) continue;
     shotMap.set(shot.index, shots.length);
-    shots.push({ index: shots.length, from: at(firstFrame), to: at(lastFrame), firstFrame: firstFrame + shift, lastFrame: lastFrame + shift, anchors: shot.anchors });
+    shots.push({ ...shot, index: shots.length, from: at(firstFrame), to: at(lastFrame), firstFrame: firstFrame + shift, lastFrame: lastFrame + shift });
   }
   const frames = doc.frames.filter((frame) => keep(frame.i)).map((frame) => ({ ...frame, i: frame.i + shift, t: at(frame.i), shot: shotMap.get(frame.shot) ?? 0 }));
   const tracks = doc.tracks

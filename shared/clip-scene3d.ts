@@ -339,7 +339,16 @@ export type MomentScene = {
    * and a new run replaces it. The edited video's notes carry it.
    */
   summary?: string;
+  /**
+   * What the last finished agent run was given (ticket scl-hyt.4), written
+   * by the server next to `summary`, never by the agent: its save keeps the
+   * one already there. Absent on entries directed before that.
+   */
+  directed?: DirectedFrom;
 };
+
+/** The stretch an agent run directed, and a fingerprint of the person's notes and drawings inside it (`brief`). */
+export type DirectedFrom = { from: number; to: number; brief: string };
 
 export const SCENE_LOOKS = ["grey", "grass", "studio"] as const;
 export type SceneLook = (typeof SCENE_LOOKS)[number];
@@ -437,7 +446,7 @@ export const withMomentIdentities = (scene: Scene3d, moment: Pick<Moment3d, "fro
 };
 
 /** The fields of an entry that only style the moment (the editor's pickers, overlays and POV lane write an entry holding nothing else). */
-export const STYLE_ONLY_FIELDS: ReadonlySet<string> = new Set(["from", "to", "look", "players", "renderFps", "grass", "shots", "shotsBy", "ballBy", "overlays"]);
+export const STYLE_ONLY_FIELDS: ReadonlySet<string> = new Set(["from", "to", "look", "players", "renderFps", "grass", "shots", "shotsBy", "ballBy", "overlays", "directed"]);
 
 /** The correction fields the editor's Ball mode writes. */
 const BALL_FIELDS = ["ball", "ballWith", "ballAir"] as const;
@@ -449,25 +458,38 @@ const BALL_FIELDS = ["ball", "ballWith", "ballAir"] as const;
 export const styleOnlyEntry = (entry: MomentScene): boolean =>
   Object.keys(entry).every((key) => STYLE_ONLY_FIELDS.has(key) || (key === "corrections" && entry.ballBy === "person" && Object.keys(entry.corrections ?? {}).every((field) => (BALL_FIELDS as readonly string[]).includes(field))));
 
+/** Whether a field holds anything (an empty list or object says nothing). */
+const holdsSomething = (value: unknown): boolean =>
+  value !== undefined && value !== null && value !== "" && (typeof value !== "object" || Object.keys(value as object).length > 0);
+
+/**
+ * Whether an entry tells a story (ticket scl-hyt.4): content beyond what a
+ * person sets in the editor, which is its range, look, players, shots,
+ * identities, ball corrections, overlays and grass. The agent is needed only
+ * for a moment without one.
+ */
+export const hasStory = (entry: MomentScene | undefined): entry is MomentScene =>
+  entry !== undefined &&
+  Object.entries(entry).some(([key, value]) =>
+    key === "corrections"
+      ? Object.entries(value as Corrections).some(([field, list]) => !(BALL_FIELDS as readonly string[]).includes(field) && holdsSomething(list))
+      : !STYLE_ONLY_FIELDS.has(key) && key !== "identities" && holdsSomething(value),
+  );
+
+/** The stretch an entry's story was told for: what its agent run directed, else (an older or hand-written entry) its own range. */
+export const storyRange = (entry: MomentScene): { from: number; to: number } => ({ from: entry.directed?.from ?? entry.from, to: entry.directed?.to ?? entry.to });
+
+/** Whether an entry's story still covers the whole moment (within 0.05 s): not after the moment moved past it or was lengthened. */
+export const storySpansMoment = (entry: MomentScene, moment: Pick<Moment3d, "from" | "to">): boolean => {
+  const told = storyRange(entry);
+  return told.from <= moment.from + 0.05 && told.to >= moment.to - 0.05;
+};
+
 /** Every time the ball corrections name (keys, and the ends of the feet and air stretches). */
 const ballTimes = (corrections: Corrections | undefined): number[] => [
   ...(corrections?.ball ?? []).map((key) => key.t),
   ...[...(corrections?.ballWith ?? []), ...(corrections?.ballAir ?? [])].flatMap((range) => [range.from, range.to]),
 ];
-
-/**
- * Whether an entry spans exactly its moment (within 0.05 s), the room its
- * ball corrections made aside: a ball key or stretch outside the moment (a
- * kick keyed just before the 3D bar) widens the entry to hold it, and that
- * is not a moved moment.
- */
-export const entrySpansMoment = (entry: Pick<MomentScene, "from" | "to" | "corrections">, moment: Pick<Moment3d, "from" | "to">): boolean => {
-  const times = ballTimes(entry.corrections);
-  const near = (a: number, b: number) => Math.abs(a - b) <= 0.05;
-  const fromOk = near(entry.from, moment.from) || (entry.from < moment.from && times.length > 0 && near(entry.from, Math.min(...times)));
-  const toOk = near(entry.to, moment.to) || (entry.to > moment.to && times.length > 0 && near(entry.to, Math.max(...times)));
-  return fromOk && toOk;
-};
 
 /** A 3D moment's ball as the editor's Ball mode edits it: the keys, the stretches at a player's feet, the stretches in the air. */
 export type MomentBall = { ball: BallKey[]; ballWith: BallWith[]; ballAir: BallAir[] };
@@ -1088,7 +1110,7 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
     ctx,
     value,
     path,
-    ["from", "to", "title", "header", "teams", "identities", "corrections", "events", "callouts", "rings", "measurements", "metrics", "camera", "shots", "shotsBy", "ballBy", "pacing", "marks", "hideDrawings", "overlays", "inset", "panel", "look", "players", "renderFps", "grass", "transition", "summary"],
+    ["from", "to", "title", "header", "teams", "identities", "corrections", "events", "callouts", "rings", "measurements", "metrics", "camera", "shots", "shotsBy", "ballBy", "pacing", "marks", "hideDrawings", "overlays", "inset", "panel", "look", "players", "renderFps", "grass", "transition", "summary", "directed"],
     "a 3D moment",
   );
   const from = time(ctx, value["from"], `${path}.from`);
@@ -1108,6 +1130,17 @@ const validateMoment = (ctx: Ctx, value: unknown, path: string): void => {
   }
   if (value["look"] !== undefined) oneOf(ctx, value["look"], `${path}.look`, SCENE_LOOKS);
   if (value["players"] !== undefined) oneOf(ctx, value["players"], `${path}.players`, PLAYER_STYLES);
+  const directed = value["directed"];
+  if (directed !== undefined) {
+    const directedPath = `${path}.directed`;
+    if (!isObject(directed)) ctx.problems.push({ path: directedPath, message: "must be an object {from, to, brief}, written by the server" });
+    else {
+      only(ctx, directed, directedPath, ["from", "to", "brief"], "what an agent run was given");
+      num(ctx, directed["from"], `${directedPath}.from`, 0, 1e6);
+      num(ctx, directed["to"], `${directedPath}.to`, 0, 1e6);
+      if (typeof directed["brief"] !== "string" || directed["brief"] === "") ctx.problems.push({ path: `${directedPath}.brief`, message: "must be a fingerprint" });
+    }
+  }
   if (value["renderFps"] !== undefined) oneOf(ctx, value["renderFps"], `${path}.renderFps`, RENDER_FPS_VALUES);
   const grass = value["grass"];
   if (grass !== undefined) {

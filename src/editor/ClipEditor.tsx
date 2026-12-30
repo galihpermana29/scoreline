@@ -23,12 +23,13 @@ import { buildTimeline, playheadSource, type TimelinePiece } from "../../shared/
 import { saveClipEdit } from "../api/clipEdit";
 import { fetchGrass, fetchScene3d, fetchTrackingSlice, saveScene3d } from "../api/scene3d";
 import { Moments3d } from "../scene3d/runtime";
-import { clipTitle, clipVideoUrl, matchLine, type LibraryClip } from "../api/clips";
+import { clipTitle, clipVideoUrl, fetchPlan, matchLine, type LibraryClip } from "../api/clips";
+import type { ClipPlan } from "../../shared/clip-plan";
 import { Icon } from "../components/icons";
 import { browsePath, navigate } from "../lib/router";
 import { EditorClock } from "./clock";
 import { NO_CALIBRATION_UI, type CalibrationUi } from "./calibrate";
-import { addKeyframeAt, duplicateItem, removeTimeEffect, updateItem, useEditState, withoutCalibration, type Selection } from "./editState";
+import { addCalibrationAt, addKeyframeAt, calibrationRefs, duplicateItem, removeTimeEffect, updateItem, useEditState, withoutCalibration, type Selection } from "./editState";
 import { Inspector, Swatches } from "./Inspector";
 import { FreeCamera } from "./freeCamera";
 import { RenderControl } from "./RenderControl";
@@ -65,7 +66,7 @@ const isTyping = (target: EventTarget | null): boolean =>
   target instanceof HTMLElement &&
   (target.isContentEditable || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || (target.tagName === "INPUT" && !["range", "checkbox", "radio", "color", "button"].includes((target as HTMLInputElement).type)));
 
-export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: ClipEdit }) => {
+export const ClipEditor = ({ clip, initial, initialPlan }: { clip: LibraryClip; initial: ClipEdit; initialPlan: ClipPlan }) => {
   const edit = useEditState(initial);
   const { doc, selection, change, select, seal, undo, redo } = edit;
   const duration = clip.clip.durationSeconds;
@@ -89,12 +90,16 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
       window.removeEventListener("focus", load);
     };
   }, [clip.id, sceneTick]);
-  const timeline = useMemo(() => buildTimeline(doc, scene3d), [doc.trim, doc.time, scene3d]);
+  // What each 3D moment needs, as the server judges the saved documents (ticket scl-hyt.4). Its `cameras` also say which
+  // moments play in 3D at all: the others play as footage, here as in the render.
+  const [plan, setPlan] = useState(initialPlan);
+  const cameras = plan.cameras;
+  const timeline = useMemo(() => buildTimeline(doc, scene3d, cameras), [doc.trim, doc.time, scene3d, cameras]);
   const clipSize = useMemo(() => ({ width: clip.quality.width ?? 1280, height: clip.quality.height ?? 720 }), [clip.quality.width, clip.quality.height]);
   const [moments3d] = useState(
     () => new Moments3d({ width: clipSize.width, height: clipSize.height, fps: clip.quality.fps ?? 30, insetLabel: `Original · ${clip.channel.label ?? "clip"}` }),
   );
-  moments3d.setDocs(doc, scene3d);
+  moments3d.setDocs(doc, scene3d, timeline);
   // Each 3D moment's tracking stretch, loaded when the moment appears or moves and after every tracking run.
   const [trackedTick, setTrackedTick] = useState(0);
   const onTracked = useCallback(() => setTrackedTick((value) => value + 1), []);
@@ -103,6 +108,27 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
     setSceneTick((value) => value + 1);
     setTrackedTick((value) => value + 1);
   }, []);
+  const [savedTick, setSavedTick] = useState(0);
+  const planAsked = useRef(0);
+  useEffect(() => {
+    // The plan the editor opened with is fresh; after that it is read again whenever something it judges was saved.
+    const load = () => {
+      const mine = ++planAsked.current;
+      fetchPlan(clip.id).then(
+        (next) => {
+          if (mine !== planAsked.current) return;
+          setPlan((current) => (JSON.stringify(current.cameras) === JSON.stringify(next.cameras) ? { ...next, cameras: current.cameras } : next));
+        },
+        () => undefined,
+      );
+    };
+    if (savedTick + sceneTick + trackedTick > 0) load();
+    window.addEventListener("focus", load);
+    return () => {
+      planAsked.current += 1;
+      window.removeEventListener("focus", load);
+    };
+  }, [clip.id, savedTick, sceneTick, trackedTick]);
   // Every change to the 3D scene from the editor (the Look and Players pickers, the Camera POV lane and cone): the preview
   // takes it at once; when persisted it is applied again to the latest saved scene (so an agent's or another tab's
   // entries are kept) and saved, one save at a time in the order made. Each change is a pure transform, so applying it
@@ -270,7 +296,6 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
   const latest = useRef({ doc, revision: edit.revision });
   latest.current = { doc, revision: edit.revision };
   const [retry, setRetry] = useState(0);
-  const [savedTick, setSavedTick] = useState(0);
   useEffect(() => {
     if (edit.revision === savedRevision.current) return;
     setSave((current) => (current.status === "error" ? current : { status: "pending" }));
@@ -528,11 +553,13 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
   }, [rangesKey, edit.settled, scene3d === null]);
 
   // ---------- 3D or footage inside a 3D moment ----------
-  // Each moment remembers the person's pick; by default it shows the 3D once tracked, else the footage (an untracked 3D is an empty pitch).
+  // Each moment remembers the person's pick; by default it shows the 3D once its tracking is loaded, else the footage.
+  // A moment without usable tracking is not in 3D at all: the timeline plays it as footage.
   const [viewPicks, setViewPicks] = useState<Record<string, "3d" | "footage">>({});
   const viewRange = moment3d === undefined ? null : drawnRange(moment3dIndex);
   const tracked3d = viewRange !== null && slicesTick >= 0 && moments3d.isTracked(viewRange.from, viewRange.to);
   const momentView: "3d" | "footage" = moment3d === undefined ? "3d" : (viewPicks[rangeKey(moment3d)] ?? (tracked3d ? "3d" : "footage"));
+  const playsAsFootage = moment3d !== undefined && !now.outside && pieceOf(moment3dIndex) === undefined;
   const footagePicked = now.inThree && momentView === "footage";
 
   // ---------- the 3D preview's camera ----------
@@ -602,7 +629,7 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
       ? moment3dIndex
       : doc.time.findIndex((effect) => effect.kind === "3d" && now.source >= effect.from - BALL_LEAD - 1e-6 && now.source < effect.from - 1e-6);
   const ballEffect = ballIndex >= 0 && doc.time[ballIndex]?.kind === "3d" ? (doc.time[ballIndex] as Extract<TimeEffect, { kind: "3d" }>) : undefined;
-  const ballMode = toolId === "ball" && ballEffect !== undefined && (moment3dIndex < 0 || now.inThree);
+  const ballMode = toolId === "ball" && ballEffect !== undefined && (moment3dIndex < 0 || now.inThree || playsAsFootage);
   /** The Ball tool's player pick: the next click on the footage names who has the ball over a stretch, or who kicks it on this frame. */
   const [ballPick, setBallPick] = useState<BallPick | null>(null);
   useEffect(() => {
@@ -875,6 +902,16 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
     if (selection?.kind === "item") change(updateItem(doc, selection.id, (item) => ({ ...item, style: { ...item.style, dash } })));
   };
   const seek = useCallback((source: number) => clock.seekSource(source), [clock]);
+  /** The render dialog's way to calibrate a moment: the calibration tool on a frame inside it (its first, unless the playhead is in it already). */
+  const calibrateMoment = (moment: Range) => {
+    const t = at >= moment.from && at <= moment.to ? at : round3(moment.from);
+    clock.pause();
+    clock.seekSource(t);
+    const there = calibrationRefs(doc).find((entry) => entry.calibration.at !== undefined && Math.abs(entry.calibration.at - t) < 0.0005);
+    if (there !== undefined) return select({ kind: "pitch", ref: there.ref });
+    const added = addCalibrationAt(doc, t, clipAspect);
+    if (added !== null) change(added.doc, { selection: { kind: "pitch", ref: added.ref } });
+  };
   const seekOutput = useCallback((output: number) => clock.seekOutput(output), [clock]);
   // A drawing placed on the footage inside a 3D moment: back to Select, so the 3D shows again with it on the grass.
   const onPlaced = useCallback(() => {
@@ -898,12 +935,14 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
         ? `Drawing on the footage at ${formatTime(now.source)}`
         : tracked3d
           ? `The footage at ${formatTime(now.source)} · the edited video shows the 3D here`
-          : `Not tracked yet: showing the footage at ${formatTime(now.source)} · track this moment (Inspector) to see it in 3D`
+          : `Loading this moment's tracking: showing the footage at ${formatTime(now.source)}`
       : footageIn3d
       ? tool.gesture !== "none"
         ? `Drawing on the footage at ${formatTime(now.source)} · the 3D shows again once it is placed`
         : `Editing on the footage at ${formatTime(now.source)} · deselect to see the 3D`
-      : null;
+      : playsAsFootage && !now.playing && tool.gesture === "none" && selection?.kind !== "pitch"
+        ? "This 3D moment plays as footage until it is tracked · Render lists what it needs"
+        : null;
 
   // ---------- keyboard ----------
   const keys = useRef<(event: KeyboardEvent) => void>(() => undefined);
@@ -994,7 +1033,7 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
             ↷
           </button>
         </span>
-        <RenderControl clipId={clip.id} flush={flush} savedTick={savedTick} />
+        <RenderControl clipId={clip.id} flush={flush} savedTick={savedTick} onCalibrate={calibrateMoment} />
       </header>
 
       <nav className="ce-rail" aria-label="Drawing tools">
@@ -1179,6 +1218,7 @@ export const ClipEditor = ({ clip, initial }: { clip: LibraryClip; initial: Clip
           clipId={clip.id}
           scene={scene3d}
           moments3d={moments3d}
+          plan={plan}
           onTracked={onTracked}
           onDirected={onDirected}
           styleMoment={styleMoment}

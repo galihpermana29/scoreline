@@ -1406,10 +1406,114 @@ kbd {
 
 /* The render dialog (ticket scl-hyt.3): two output cards, then the 3D frame rate. */
 .ce-render-dialog {
-  width: min(460px, calc(100vw - 32px));
+  width: min(520px, calc(100vw - 32px));
   max-height: calc(100dvh - 48px);
   overflow-y: auto;
   outline: none;
+}
+
+/* What each 3D moment needs (ticket scl-hyt.4). */
+.ce-plan {
+  margin-top: 16px;
+}
+
+/* Start stays in reach however many moments the list holds. */
+.ce-render-dialog .clip-confirm-actions {
+  position: sticky;
+  bottom: -22px;
+  margin: 0 -22px -22px;
+  padding: 18px 22px 22px;
+  background: inherit;
+}
+
+.ce-plan h3 {
+  margin: 0 0 8px;
+  color: var(--label-2);
+  font: var(--style-footnote-em);
+  letter-spacing: var(--track-footnote);
+}
+
+.ce-plan ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ce-plan-moments {
+  display: grid;
+  gap: 8px;
+}
+
+.ce-plan-moment {
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--fill);
+}
+
+.ce-plan-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--label-2);
+  font: var(--style-footnote);
+  letter-spacing: var(--track-footnote);
+  font-variant-numeric: tabular-nums;
+}
+
+.ce-plan-head strong {
+  color: var(--label);
+  font: var(--style-subhead-em);
+  letter-spacing: var(--track-subhead);
+}
+
+.ce-plan-head .is-footage {
+  color: var(--orange);
+}
+
+.ce-plan-steps {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px !important;
+}
+
+.ce-plan-steps > li {
+  display: grid;
+  grid-template-columns: 44px 82px 1fr;
+  align-items: baseline;
+  gap: 8px;
+  font: var(--style-footnote);
+  letter-spacing: var(--track-footnote);
+}
+
+.ce-plan-name {
+  color: var(--label);
+}
+
+.ce-plan-state {
+  color: var(--label-2);
+  font: var(--style-footnote-em);
+}
+
+.ce-plan-state.is-needed {
+  color: var(--orange);
+}
+
+.ce-plan-state.is-optional {
+  color: var(--label);
+}
+
+.ce-plan-reason {
+  color: var(--label-2);
+}
+
+.ce-plan-link {
+  margin-top: 10px;
+  padding: 0;
+  color: var(--label);
+  font: var(--style-footnote-em);
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
 .ce-render-cards {
