@@ -2,7 +2,10 @@
  * The render of a clip edit into an edited video (ticket scl-lvy.8,
  * docs/clip-edit-format.md "Render"): the clip plus its clip edit become
  * `<id>.edited.mp4` in the Clip library, deterministically - the same
- * document always makes the same video.
+ * document always makes the same video. A render request picks the output
+ * (ticket scl-hyt.3, shared/clip-render-options.ts): full resolution, or the
+ * 720p Draft video `<id>.draft.mp4`, which is composed, overlaid and drawn in
+ * 3D at 720p from the start and never touches the full-resolution one.
  *
  * How a frame is made - the same order the editor preview composites in
  * (src/editor/Stage.tsx), with the same scene renderer (shared/clip-scene.ts):
@@ -10,14 +13,14 @@
  *   1. the output timeline (shared/clip-timeline.ts) says which source
  *      moment output frame i shows (trim, freezes, slow stretches);
  *   2. one ffmpeg decodes the trimmed clip into raw RGBA frames at the
- *      clip's own frame rate, read sequentially (the output never goes
+ *      clip's own frame rate (no larger than a draft can show), read sequentially (the output never goes
  *      back in source time, so one pass is enough);
  *   3. here, in Node: the camera rectangle cropped and scaled to the
  *      output size (bilinear), each magnifier lens drawn into its circle,
  *      then the overlay SVG rasterised by resvg with the repo's font and
  *      blended on top;
- *   4. a second ffmpeg encodes the frames (H.264, the clip's own size and
- *      frame rate) with the audio cut to the same timeline (AAC).
+ *   4. a second ffmpeg encodes the frames (H.264, the output's size and the
+ *      clip's own frame rate) with the audio cut to the same timeline (AAC).
  *
  * The audio rule: normal stretches keep the clip's sound; freezes are
  * silent; slow stretches play the sound slowed to the same rate with its
@@ -41,12 +44,12 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
 import { readFile, rename, stat, unlink, utimes, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join, parse } from "node:path";
 import { Resvg } from "@resvg/resvg-js";
 import type { ClipEdit } from "../shared/clip-edit.js";
 import { buildEditedNotes, type NotesClip, type RenderDocument, type RenderInputs } from "../shared/clip-edited-notes.js";
 import { CLIP_FONT_FAMILY, renderScene, type Lens, type Scene } from "../shared/clip-scene.js";
-import { renderFpsOf, sceneFor, type Scene3d } from "../shared/clip-scene3d.js";
+import type { Scene3d } from "../shared/clip-scene3d.js";
 import { insetRect } from "../shared/clip-scene3d-state.js";
 import { buildTimeline, momentAtOutput, momentAtSource, type Moment, type Timeline } from "../shared/clip-timeline.js";
 import { sliceTracking, type ClipTracking } from "../shared/clip-tracking.js";
@@ -55,16 +58,25 @@ import { startJobProcess, type JobProcess } from "./job-process.js";
 import type { GrassLook } from "../shared/clip-grass.js";
 import { measureMomentGrass, trackingStamp } from "./clip-grass.js";
 import { openScenePage, type SceneFrame, type ScenePage } from "./scene3d-frames.js";
-import { activeFormat, ballPassProblem, cropAt, followPath, momentFrame, outputSize, type BallPass, type FollowPath } from "../shared/clip-format.js";
+import { activeFormat, ballPassProblem, cropAt, cropSize, followPath, momentFrame, outputSize, type BallPass, type FollowPath } from "../shared/clip-format.js";
 import type { CameraRect } from "../shared/clip-edit.js";
+import { DEFAULT_FPS_3D, draftSize, drawnFps3d, latestResolution, renderOptions, RESOLUTIONS, type Fps3d, type RenderOptions, type Resolution } from "../shared/clip-render-options.js";
+import type { EditedVideo } from "./clip-library.js";
 
-export type RenderStatus =
+/** What one render makes: which edited video, and how often its 3D is drawn at most. */
+export type RenderSettings = { resolution: Resolution; fps3d: Fps3d };
+
+/** A clip's render job: one at a time, whichever video it makes. `done` is the video rendered last. */
+export type RenderState =
   | { state: "idle" }
-  | { state: "running"; progress: number; startedAt: string }
-  | { state: "done"; renderedAt: string; sizeBytes: number; durationSeconds: number | null; renderSeconds: number | null; stale: boolean; changed: RenderDocument[] }
-  | { state: "failed"; message: string; finishedAt: string };
+  | { state: "running"; resolution: Resolution; progress: number; startedAt: string }
+  | { state: "done"; resolution: Resolution; renderedAt: string; sizeBytes: number; durationSeconds: number | null; renderSeconds: number | null; stale: boolean; changed: RenderDocument[] }
+  | { state: "failed"; resolution: Resolution; message: string; finishedAt: string };
 
-export type RenderStart = { kind: "started"; status: RenderStatus } | { kind: "busy"; status: RenderStatus } | { kind: "no-clip" };
+/** The job, both edited videos as they are now, and what the render dialog offers (null when the clip's video cannot be read). */
+export type RenderStatus = RenderState & { videos: Record<Resolution, EditedVideo | null>; options: RenderOptions | null };
+
+export type RenderStart = { kind: "started" | "busy"; status: RenderStatus } | { kind: "no-clip" } | { kind: "no-draft" };
 
 /** What the renderer needs from the Clip library. */
 export type RenderLibrary = {
@@ -73,16 +85,17 @@ export type RenderLibrary = {
   describe: (id: string) => Promise<NotesClip | null>;
   videoPath: (id: string) => string;
   editPath: (id: string) => string;
-  editedPath: (id: string) => string;
-  /** The edited video's notes (`<id>.edited.json`, ticket scl-7rb.16). */
-  editedNotesPath: (id: string) => string;
+  /** The edited video of a resolution: `<id>.edited.mp4`, or the draft's `<id>.draft.mp4`. */
+  editedPath: (id: string, resolution: Resolution) => string;
+  /** That video's notes (`<id>.edited.json`, `<id>.draft.json`, ticket scl-7rb.16). */
+  editedNotesPath: (id: string, resolution: Resolution) => string;
   trackingPath: (id: string) => string;
   scene3dPath: (id: string) => string;
   /** The ball pass the crop frame's Follow ball follows (`<id>.ballpass.json`, ticket scl-7rb.21). */
   ballPassPath: (id: string) => string;
-  /** Fingerprints of what a render would read now, and what changed since the edited video was drawn (ticket scl-7rb.24). */
+  /** Fingerprints of what a render would read now, and both edited videos with what changed since each was drawn (ticket scl-7rb.24). */
   renderInputs: (id: string) => Promise<RenderInputs | null>;
-  changedSinceRender: (id: string) => Promise<RenderDocument[]>;
+  editedVideos: (id: string) => Promise<Record<Resolution, EditedVideo | null>>;
 };
 
 export type RendererConfig = {
@@ -394,7 +407,7 @@ export const audioGraph = (timeline: Timeline, hasAudio: boolean): string => {
 type ThreeSetup = {
   page: ScenePage;
   insets: Map<number, { frames: Buffer[]; rect: ReturnType<typeof insetRect> }>;
-  /** A 3D frame drawn at the moment's render fps, reused across the output frames it is held for. */
+  /** A 3D frame drawn at the render's 3D rate, reused across the output frames it is held for. */
   cache?: { fps: number; tick: number; index: number; frame: SceneFrame | null };
 };
 
@@ -444,11 +457,13 @@ const readBallPass = async (library: RenderLibrary, id: string): Promise<BallPas
   }
 };
 
-const framingFor = async (library: RenderLibrary, id: string, edit: ClipEdit, scene: Scene3d | null, info: VideoInfo, tracking: readonly ClipTracking[]): Promise<Framing> => {
+const framingFor = async (library: RenderLibrary, id: string, edit: ClipEdit, scene: Scene3d | null, info: VideoInfo, tracking: readonly ClipTracking[], resolution: Resolution): Promise<Framing> => {
   const format = activeFormat(edit);
-  if (format === null) return { width: info.width, height: info.height, follow: null, crop: () => undefined, momentFrame: () => null };
+  const full = outputSize(format?.ratio ?? "original", info);
+  const size = resolution === "full" ? full : draftSize(full);
+  if (size === null) throw new Error(NO_DRAFT);
+  if (format === null) return { width: size.width, height: size.height, follow: null, crop: () => undefined, momentFrame: () => null };
   const aspect = info.width / info.height;
-  const size = outputSize(format.ratio, info);
   const follow = format.frame === "follow" ? followPath({ aspect, edit, ballPass: await readBallPass(library, id), scene, tracking }, format.ratio) : null;
   return {
     width: size.width,
@@ -457,6 +472,25 @@ const framingFor = async (library: RenderLibrary, id: string, edit: ClipEdit, sc
     crop: (source) => cropAt(edit, follow, aspect, source) ?? undefined,
     momentFrame: (piece) => momentFrame(edit, follow, aspect, piece),
   };
+};
+
+/**
+ * The size the footage is decoded at. The full-resolution video reads the
+ * clip's own pixels. A draft reads no more of them than its closest view
+ * shows (the zoom's tightest key, the format's crop), so nothing is enlarged
+ * from too few pixels and an unzoomed draft needs no scaling here at all;
+ * a magnifier looks closer than any view, so it keeps the clip's own size.
+ */
+const decodeSize = (edit: ClipEdit, info: VideoInfo, output: { width: number }, resolution: Resolution): { width: number; height: number } => {
+  const own = { width: info.width, height: info.height };
+  if (resolution === "full" || edit.items.some((item) => item.kind === "magnifier")) return own;
+  const format = activeFormat(edit);
+  const tightest = Math.min(1, ...edit.camera.map((key) => key.w));
+  const shown = tightest * (format === null ? 1 : cropSize(format.ratio, info.width / info.height, { x: 0, y: 0, w: 1, h: 1 }).w);
+  const scale = output.width / (shown * info.width);
+  if (scale >= 1) return own;
+  const even = (value: number): number => Math.max(2, Math.round(value / 2) * 2);
+  return { width: even(info.width * scale), height: even(info.height * scale) };
 };
 
 /** Decodes a stretch of the clip, scaled to the inset's size, into memory (one RGBA buffer per frame at the clip's rate). */
@@ -586,15 +620,17 @@ export type RenderResult = { totalFrames: number; durationSeconds: number; rende
 const sourceFrameIndex = (moment: Moment, timeline: Timeline, fps: number): number =>
   Math.max(0, Math.floor((moment.source - timeline.trim.start) * fps + 1e-3));
 
-/** The hidden part file a render writes before it is renamed into place. */
-export const renderPartPath = (libraryDir: string, id: string): string => join(libraryDir, `.${id}.edited.part.mp4`);
+/** The hidden part file beside a video or its notes, written first and then renamed into place. */
+const partPath = (file: string): string => {
+  const { dir, name, ext } = parse(file);
+  return join(dir, `.${name}.part${ext}`);
+};
 
-/** The hidden part file of the edited video's notes, renamed into place with the video. */
-export const notesPartPath = (libraryDir: string, id: string): string => join(libraryDir, `.${id}.edited.part.json`);
+const NO_DRAFT = "A draft is only made when the full-resolution video is larger than 720p.";
 
 /**
  * Renders the clip's saved edit (or the starter: the trimmed clip as is)
- * into `<id>.edited.mp4`. Runs inside the job process (server/job-worker.ts),
+ * into `<id>.edited.mp4`, or into the Draft video `<id>.draft.mp4`. Runs inside the job process (server/job-worker.ts),
  * never in the web server: composing every frame holds the thread it runs on.
  * Throws "cancelled" when `control.cancel()` stopped it; the part file is gone
  * either way when it throws.
@@ -603,6 +639,7 @@ export const renderEditedVideo = async (
   config: RendererConfig,
   library: RenderLibrary,
   id: string,
+  settings: RenderSettings,
   control: RenderControl,
   onProgress: (progress: number) => void,
 ): Promise<RenderResult> => {
@@ -620,8 +657,11 @@ export const renderEditedVideo = async (
   );
   const rasterise = () => createOverlayRasteriser(config.fontFile);
   const input = library.videoPath(id);
-  const part = renderPartPath(config.libraryDir, id);
-  const notesPart = notesPartPath(config.libraryDir, id);
+  const { resolution, fps3d } = settings;
+  const target = library.editedPath(id, resolution);
+  const notesTarget = library.editedNotesPath(id, resolution);
+  const part = partPath(target);
+  const notesPart = partPath(notesTarget);
   const children: ChildProcessWithoutNullStreams[] = [];
   let three: ThreeSetup | null = null;
   control.cancel = () => {
@@ -635,14 +675,13 @@ export const renderEditedVideo = async (
     const { width, height, fps } = info;
     const timeline = buildTimeline(edit, scene);
     const tracking = await momentTrackings(library, id, timeline);
-    const framing = await framingFor(library, id, edit, scene, info, tracking);
+    const framing = await framingFor(library, id, edit, scene, info, tracking, resolution);
     const output = { width: framing.width, height: framing.height };
+    const decoded = decodeSize(edit, info, output, resolution);
     three = await setupThree(config, library, id, edit, scene, timeline, info, framing);
     if (control.cancelled) throw new Error("cancelled");
-    const threeFps = new Map<number, number>();
-    for (const piece of timeline.pieces) if (piece.kind === "3d") threeFps.set(piece.index, renderFpsOf(sceneFor(scene, piece)));
     const totalFrames = Math.max(1, Math.round(timeline.duration * fps));
-    const frameBytes = width * height * 4;
+    const frameBytes = decoded.width * decoded.height * 4;
     const outBytes = output.width * output.height * 4;
 
     const decoder = spawn(
@@ -651,7 +690,7 @@ export const renderEditedVideo = async (
         "-hide_banner", "-loglevel", "error",
         "-ss", seconds(timeline.trim.start), "-i", input,
         "-t", seconds(timeline.trim.end - timeline.trim.start + DECODE_TAIL_FRAMES / fps),
-        "-an", "-vf", `fps=${info.rate},scale=in_color_matrix=${info.matrix}:in_range=tv`, "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1",
+        "-an", "-vf", `fps=${info.rate},scale=${decoded.width}:${decoded.height}:in_color_matrix=${info.matrix}:in_range=tv`, "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1",
       ],
       { stdio: ["pipe", "pipe", "pipe"] },
     );
@@ -708,11 +747,10 @@ export const renderEditedVideo = async (
         }
         const crop = framing.crop(moment.source);
         const drawn = renderScene(edit, timeline, moment, output, crop === undefined ? { tracking } : { tracking, frame: crop });
-        composeFrame(current, width, height, drawn, overlay(drawn, output.width, output.height), out, output);
+        composeFrame(current, decoded.width, decoded.height, drawn, overlay(drawn, output.width, output.height), out, output);
       }
       if (moment.three !== undefined) {
-        const capFps = threeFps.get(moment.three.index) ?? renderFpsOf(undefined);
-        if (three === null || !(await composeThree(three, moment, at, output.width, output.height, fps, out, capFps))) throw new Error("A 3D moment's frame could not be drawn.");
+        if (three === null || !(await composeThree(three, moment, at, output.width, output.height, fps, out, fps3d))) throw new Error("A 3D moment's frame could not be drawn.");
       }
       // The encoder copies the bytes before the callback; wait for the pipe when it is full.
       if (!encoder.stdin.write(Buffer.from(out))) await once(encoder.stdin, "drain");
@@ -735,7 +773,16 @@ export const renderEditedVideo = async (
       if (clip === null) throw new Error("No such clip.");
       const notes = buildEditedNotes({
         clip,
-        video: { file: `${id}.edited.mp4`, sizeBytes: (await stat(part)).size, width: output.width, height: output.height, fps, renderedAt: new Date().toISOString() },
+        video: {
+          file: basename(target),
+          resolution,
+          sizeBytes: (await stat(part)).size,
+          width: output.width,
+          height: output.height,
+          fps,
+          fps3d: threePieces(timeline).length === 0 ? null : drawnFps3d(fps3d, fps),
+          renderedAt: new Date().toISOString(),
+        },
         edit,
         scene,
         tracking: notesTracking,
@@ -749,14 +796,14 @@ export const renderEditedVideo = async (
       console.error(`${new Date().toISOString()} the edited video's notes could not be written for ${id}: ${error instanceof Error ? error.stack ?? error.message : String(error)}`);
     }
     if (control.cancelled) throw new Error("cancelled");
-    await rename(part, library.editedPath(id));
-    const notesLanded = wroteNotes && (await rename(notesPart, library.editedNotesPath(id)).then(() => true, () => false));
+    await rename(part, target);
+    const notesLanded = wroteNotes && (await rename(notesPart, notesTarget).then(() => true, () => false));
     // Never leave the previous render's notes beside the new video.
     if (!notesLanded) {
-      await unlink(library.editedNotesPath(id)).catch(() => undefined);
+      await unlink(notesTarget).catch(() => undefined);
       // Without notes nothing records what was read, and the files' times decide: the video then carries the time the
       // render started, so a save made while it ran is still newer than it.
-      await utimes(library.editedPath(id), new Date(startedAt), new Date(startedAt)).catch(() => undefined);
+      await utimes(target, new Date(startedAt), new Date(startedAt)).catch(() => undefined);
     }
     return { totalFrames, durationSeconds: Math.round(timeline.duration * 1000) / 1000, renderSeconds: Math.round((Date.now() - startedAt) / 100) / 10 };
   } catch (error) {
@@ -768,7 +815,7 @@ export const renderEditedVideo = async (
   }
 };
 
-type Job = { status: RenderStatus; process: JobProcess<RenderResult> | null };
+type Job = { status: RenderState; process: JobProcess<RenderResult> | null };
 
 /**
  * The edited-video jobs of the web server: each render runs in its own
@@ -777,81 +824,105 @@ type Job = { status: RenderStatus; process: JobProcess<RenderResult> | null };
  */
 export const createRenderer = (config: RendererConfig, library: RenderLibrary) => {
   const jobs = new Map<string, Job>();
-  /** The last finished render per clip, for its output length and render time. */
+  /** The last finished render per clip and resolution, for its output length and render time. */
   const finished = new Map<string, { durationSeconds: number; renderSeconds: number }>();
+  const finishedKey = (id: string, resolution: Resolution): string => `${id}:${resolution}`;
+  /** Each clip's own size and rate, probed once: the clip itself never changes. */
+  const probed = new Map<string, VideoInfo>();
   const rasterise = () => createOverlayRasteriser(config.fontFile);
 
-  const status = async (id: string): Promise<RenderStatus> => {
-    const job = jobs.get(id);
-    if (job !== undefined && job.status.state === "running") return job.status;
-    const file = await stat(library.editedPath(id)).catch(() => null);
-    // A failed re-render leaves the previous edited video in place; the failure is the news until
-    // a later render succeeds.
-    if (job !== undefined && job.status.state === "failed" && (file === null || Date.parse(job.status.finishedAt) > file.mtimeMs)) {
-      return job.status;
+  const optionsFor = async (id: string, videos: Record<Resolution, EditedVideo | null>): Promise<RenderOptions | null> => {
+    const found = await library.readEdit(id);
+    if (found === null) return null;
+    try {
+      const info = probed.get(id) ?? (await probeVideo(config.ffprobe, library.videoPath(id)));
+      probed.set(id, info);
+      return renderOptions(found.edit, info, videos);
+    } catch {
+      return null;
     }
-    if (file !== null && file.isFile()) {
-      const changed = await library.changedSinceRender(id);
-      const last = finished.get(id);
+  };
+
+  const status = async (id: string): Promise<RenderStatus> => {
+    const videos = await library.editedVideos(id);
+    const options = await optionsFor(id, videos);
+    const state = ((): RenderState => {
+      const job = jobs.get(id);
+      if (job?.status.state === "running") return job.status;
+      // A failed re-render leaves the previous edited video in place; the failure is the news until
+      // a later render of that video succeeds.
+      if (job?.status.state === "failed") {
+        const kept = videos[job.status.resolution];
+        if (kept === null || Date.parse(job.status.finishedAt) > Date.parse(kept.renderedAt)) return job.status;
+      }
+      const resolution = latestResolution(videos);
+      const video = resolution === null ? null : videos[resolution];
+      if (resolution === null || video === null) return { state: "idle" };
+      const last = finished.get(finishedKey(id, resolution));
       return {
         state: "done",
-        renderedAt: file.mtime.toISOString(),
-        sizeBytes: file.size,
+        resolution,
+        renderedAt: video.renderedAt,
+        sizeBytes: video.sizeBytes,
         durationSeconds: last?.durationSeconds ?? null,
         renderSeconds: last?.renderSeconds ?? null,
         // Something it is drawn from changed after this render read it: the video no longer shows it.
-        stale: changed.length > 0,
-        changed,
+        stale: video.stale,
+        changed: video.changed,
       };
-    }
-    return { state: "idle" };
+    })();
+    return { ...state, videos, options };
   };
 
-  /** How far a clip's running render is (0..1), or null when none runs. */
-  const progress = (id: string): number | null => {
+  /** A clip's running render: which video it makes and how far it is (0..1); null when none runs. */
+  const progress = (id: string): { resolution: Resolution; progress: number } | null => {
     const job = jobs.get(id);
-    return job?.status.state === "running" ? job.status.progress : null;
+    return job?.status.state === "running" ? { resolution: job.status.resolution, progress: job.status.progress } : null;
   };
 
-  /** Starts a render of the clip's saved edit (or the starter: the trimmed clip as is). */
-  const start = async (id: string): Promise<RenderStart> => {
+  /**
+   * Starts a render of the clip's saved edit (or the starter: the trimmed
+   * clip as is). Without `fps3d` that video's own last choice is used.
+   */
+  const start = async (id: string, wanted: { resolution: Resolution; fps3d: Fps3d | null }): Promise<RenderStart> => {
+    const { resolution } = wanted;
+    if ((await library.readEdit(id)) === null) return { kind: "no-clip" };
+    const before = await status(id);
+    // Asked after the last await: two quick POSTs must not start two renders.
     const running = jobs.get(id);
-    if (running !== undefined && running.status.state === "running") return { kind: "busy", status: running.status };
-    const found = await library.readEdit(id);
-    if (found === null) return { kind: "no-clip" };
-    // Checked again after the await: two quick POSTs must not start two renders.
-    const raced = jobs.get(id);
-    if (raced !== undefined && raced.status.state === "running") return { kind: "busy", status: raced.status };
+    if (running?.status.state === "running") return { kind: "busy", status: { ...before, ...running.status } };
+    if (resolution === "draft" && before.options !== null && before.options.draft === null) return { kind: "no-draft" };
+    const settings: RenderSettings = { resolution, fps3d: wanted.fps3d ?? before.options?.last.fps3d[resolution] ?? DEFAULT_FPS_3D[resolution] };
     const startedAt = new Date().toISOString();
-    const job: Job = { status: { state: "running", progress: 0, startedAt }, process: null };
+    const job: Job = { status: { state: "running", resolution, progress: 0, startedAt }, process: null };
     jobs.set(id, job);
-    const child = startJobProcess<RenderResult>({ kind: "render", config, id }, (message) => {
+    const child = startJobProcess<RenderResult>({ kind: "render", config, id, settings }, (message) => {
       if (message.type === "progress" && job.status.state === "running") {
-        job.status = { state: "running", progress: Math.round(message.progress * 1000) / 1000, startedAt };
+        job.status = { state: "running", resolution, progress: Math.round(message.progress * 1000) / 1000, startedAt };
       }
     });
     job.process = child;
     child.result.then(
       (result) => {
         if (jobs.get(id) !== job) return;
-        finished.set(id, { durationSeconds: result.durationSeconds, renderSeconds: result.renderSeconds });
-        console.log(`${new Date().toISOString()} rendered ${id}: ${result.totalFrames} frames, ${result.durationSeconds.toFixed(2)}s of video in ${result.renderSeconds}s`);
+        finished.set(finishedKey(id, resolution), { durationSeconds: result.durationSeconds, renderSeconds: result.renderSeconds });
+        console.log(`${new Date().toISOString()} rendered ${id} (${resolution}, 3D at most ${settings.fps3d} fps): ${result.totalFrames} frames, ${result.durationSeconds.toFixed(2)}s of video in ${result.renderSeconds}s`);
         jobs.delete(id);
       },
       async (error: unknown) => {
         // A killed process cannot clean up after itself: its part file goes here.
-        await unlink(renderPartPath(config.libraryDir, id)).catch(() => undefined);
-        await unlink(notesPartPath(config.libraryDir, id)).catch(() => undefined);
+        await unlink(partPath(library.editedPath(id, resolution))).catch(() => undefined);
+        await unlink(partPath(library.editedNotesPath(id, resolution))).catch(() => undefined);
         if (child.killed || jobs.get(id) !== job) {
           if (jobs.get(id) === job) jobs.delete(id);
           return;
         }
         const message = error instanceof Error ? error.message : String(error);
-        console.error(`${new Date().toISOString()} render failed for ${id}: ${message}`);
-        job.status = { state: "failed", message, finishedAt: new Date().toISOString() };
+        console.error(`${new Date().toISOString()} render failed for ${id} (${resolution}): ${message}`);
+        job.status = { state: "failed", resolution, message, finishedAt: new Date().toISOString() };
       },
     );
-    return { kind: "started", status: job.status };
+    return { kind: "started", status: { ...before, ...job.status } };
   };
 
   /** Stops a running render (the clip is being deleted): its job process is killed and its part file removed. */
@@ -859,7 +930,8 @@ export const createRenderer = (config: RendererConfig, library: RenderLibrary) =
     const job = jobs.get(id);
     job?.process?.kill();
     jobs.delete(id);
-    finished.delete(id);
+    for (const resolution of RESOLUTIONS) finished.delete(finishedKey(id, resolution));
+    probed.delete(id);
   };
 
   /**
@@ -888,7 +960,7 @@ export const createRenderer = (config: RendererConfig, library: RenderLibrary) =
       throw new Error(`ffmpeg could not read the frame: ${decoded.stderr.trim().slice(-300) || `exit ${decoded.code}`}`);
     }
     const tracking = await momentTrackings(library, id, timeline);
-    const framing = await framingFor(library, id, found.edit, scene, info, tracking);
+    const framing = await framingFor(library, id, found.edit, scene, info, tracking, "full");
     const output = { width: framing.width, height: framing.height };
     const crop = framing.crop(moment.source);
     const drawn = renderScene(found.edit, timeline, moment, output, crop === undefined ? { tracking } : { tracking, frame: crop });

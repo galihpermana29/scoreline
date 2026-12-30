@@ -35,7 +35,9 @@
  *     a PNG of the clip's source frame at that time;
  *   - the render (ticket scl-lvy.8, server/clip-render.ts): POST
  *     /api/clips/<id>/render starts rendering the clip edit into the edited
- *     video `<id>.edited.mp4`, GET reports idle | running (progress) | done
+ *     video `<id>.edited.mp4`, or with `{"resolution": "draft"}` into the
+ *     720p Draft video `<id>.draft.mp4` (ticket scl-hyt.3), whose routes are
+ *     the ones below with `draft` for `edited`; GET reports idle | running (progress) | done
  *     | failed; GET /api/clips/<id>/edited streams it (Range, `?download=`),
  *     DELETE /api/clips/<id>/edited removes it with its notes; GET
  *     /api/clips/<id>/edited/notes answers the notes JSON the render wrote
@@ -102,6 +104,7 @@ import { workerRouter } from "./media-worker.js";
 import { createRecorder, recorderConfigFrom, type ClipOutcome, type ClipRequest } from "./recorder.js";
 import { createClipLibrary, isPackageId, safeDownloadBase, safeDownloadName } from "./clip-library.js";
 import { createRenderer } from "./clip-render.js";
+import { FPS_3D_VALUES, RESOLUTIONS, type Fps3d, type Resolution } from "../shared/clip-render-options.js";
 import { createTrackingJobs, modelsDirFrom } from "./clip-track.js";
 import { createTrackWorkerHub } from "./track-remote.js";
 import { createBallPassJobs } from "./clip-ballpass.js";
@@ -193,9 +196,11 @@ const CLIP_ROUTE = /^\/api\/clips\/([^/]+)$/;
 const CLIP_EDIT_ROUTE = /^\/api\/clips\/([^/]+)\/edit$/;
 const CLIP_FRAME_ROUTE = /^\/api\/clips\/([^/]+)\/frame$/;
 const CLIP_RENDER_ROUTE = /^\/api\/clips\/([^/]+)\/render$/;
-const CLIP_EDITED_ROUTE = /^\/api\/clips\/([^/]+)\/edited$/;
-/** The edited video's notes alone (`notes`) or zipped with the video (`zip`), ticket scl-7rb.16. */
-const CLIP_EDITED_NOTES_ROUTE = /^\/api\/clips\/([^/]+)\/edited\/(notes|zip)$/;
+/** The full-resolution edited video (`edited`) and the 720p Draft video (`draft`, ticket scl-hyt.3). */
+const CLIP_EDITED_ROUTE = /^\/api\/clips\/([^/]+)\/(edited|draft)$/;
+/** An edited video's notes alone (`notes`) or zipped with the video (`zip`), ticket scl-7rb.16. */
+const CLIP_EDITED_NOTES_ROUTE = /^\/api\/clips\/([^/]+)\/(edited|draft)\/(notes|zip)$/;
+const resolutionOf = (part: string | undefined): Resolution => (part === "draft" ? "draft" : "full");
 const CLIP_TRACK_ROUTE = /^\/api\/clips\/([^/]+)\/track$/;
 const CLIP_TRACKING_ROUTE = /^\/api\/clips\/([^/]+)\/tracking$/;
 /** The ball pass job (`ballpass`) and its document (`ballpass.json`), ticket scl-7rb.21. */
@@ -381,6 +386,14 @@ const readJson = async (req: IncomingMessage): Promise<unknown> => {
   return body.ok ? body.value : null;
 };
 
+/** Which video a render request asks for (no body: the full-resolution one); null when it names something else. */
+const renderRequestFrom = (body: unknown): { resolution: Resolution; fps3d: Fps3d | null } | null => {
+  const input = (typeof body === "object" && body !== null ? body : {}) as { resolution?: unknown; fps3d?: unknown };
+  const resolution = input.resolution === undefined ? "full" : RESOLUTIONS.find((value) => value === input.resolution);
+  const fps3d = input.fps3d === undefined ? null : FPS_3D_VALUES.find((value) => value === input.fps3d);
+  return resolution === undefined || fps3d === undefined ? null : { resolution, fps3d };
+};
+
 const text = (value: unknown, max = 200): string | null =>
   typeof value === "string" && value.trim() !== "" ? value.trim().slice(0, max) : null;
 const count = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) ? value : null);
@@ -485,7 +498,7 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
           return null;
         });
         if (listing === null) json(res, 500, { message: "The clip library is not reachable." });
-        // A clip whose edited video is being rendered right now says how far it is (ticket scl-7rb.24).
+        // A clip being rendered right now says which of its videos and how far it is (ticket scl-7rb.24).
         else json(res, 200, { ...listing, clips: listing.clips.map((clip) => ({ ...clip, rendering: renderer.progress(clip.id) })) });
         return;
       }
@@ -535,14 +548,16 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
       }
       // While a render runs, the files on disk are the previous render's pair, still consistent.
       const params = new URL(url, "http://x").searchParams;
-      const base = safeDownloadBase(params.get("download")) ?? `${id} edited`;
-      if (notesRoute[2] === "zip") await library.serveNotesZip(req, res, id, base);
-      else await library.serveNotes(req, res, id, params.has("download") ? `${base}.json` : null);
+      const base = safeDownloadBase(params.get("download")) ?? `${id} ${notesRoute[2]}`;
+      const resolution = resolutionOf(notesRoute[2]);
+      if (notesRoute[3] === "zip") await library.serveNotesZip(req, res, id, resolution, base);
+      else await library.serveNotes(req, res, id, resolution, params.has("download") ? `${base}.json` : null);
       return;
     }
     const editedRoute = CLIP_EDITED_ROUTE.exec(pathname);
     if (editedRoute !== null) {
       const id = editedRoute[1] ?? "";
+      const resolution = resolutionOf(editedRoute[2]);
       if (req.method !== "GET" && req.method !== "HEAD" && req.method !== "DELETE") {
         res.setHeader("allow", "GET, HEAD, DELETE");
         json(res, 405, { message: "GET or DELETE only." });
@@ -553,17 +568,18 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
         return;
       }
       if (req.method === "DELETE") {
-        if ((await renderer.status(id)).state === "running") {
-          json(res, 409, { message: "The edited video is being rendered; delete it when the render is done." });
+        const words = resolution === "draft" ? "draft video" : "edited video";
+        if (renderer.progress(id)?.resolution === resolution) {
+          json(res, 409, { message: `The ${words} is being rendered; delete it when the render is done.` });
           return;
         }
-        if (!(await library.removeEdited(id))) json(res, 404, { message: "This clip has no edited video." });
-        else json(res, 200, { deleted: `${id}.edited` });
+        if (!(await library.removeEdited(id, resolution))) json(res, 404, { message: `This clip has no ${words}.` });
+        else json(res, 200, { deleted: `${id}.${editedRoute[2]}` });
         return;
       }
       const params = new URL(url, "http://x").searchParams;
-      const filename = params.has("download") ? (safeDownloadName(params.get("download")) ?? `${id} edited.mp4`) : null;
-      await library.serveVideo(req, res, id, filename, "edited");
+      const filename = params.has("download") ? (safeDownloadName(params.get("download")) ?? `${id} ${editedRoute[2]}.mp4`) : null;
+      await library.serveVideo(req, res, id, filename, resolution);
       return;
     }
     const renderRoute = CLIP_RENDER_ROUTE.exec(pathname);
@@ -582,8 +598,14 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
         json(res, 200, await renderer.status(id));
         return;
       }
-      const started = await renderer.start(id);
+      const wanted = renderRequestFrom(await readJson(req));
+      if (wanted === null) {
+        json(res, 400, { message: `A render is {"resolution": "full" | "draft", "fps3d": 30 | 50}; both may be left out.` });
+        return;
+      }
+      const started = await renderer.start(id, wanted);
       if (started.kind === "no-clip") json(res, 404, { message: "No such clip." });
+      else if (started.kind === "no-draft") json(res, 422, { message: "This clip's video is 720p or smaller already, so it has no draft: render it at full resolution." });
       else if (started.kind === "busy") json(res, 409, { message: "This clip is already rendering.", ...started.status });
       else json(res, 202, started.status);
       return;

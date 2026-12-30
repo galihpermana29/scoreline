@@ -321,11 +321,8 @@ export type MomentScene = {
   look?: SceneLook;
   /** How the players are drawn: `solid` (default) or `stick`. */
   players?: PlayerStyle;
-  /**
-   * The highest frame rate this 3D moment is drawn at when the edited video renders: `30` (default) or `50`.
-   * The output video keeps the clip's own frame rate; at 30 a 3D frame is held across the extra output frames.
-   */
-  renderFps?: RenderFps;
+  /** An older per-moment draw rate. Saved scenes may still hold it; nothing reads it: the render request sets one rate for all (ticket scl-hyt.3). */
+  renderFps?: number;
   /** Overrides of the grass measured from the footage (any field; the rest stays measured). */
   grass?: GrassOverride;
   /**
@@ -346,11 +343,8 @@ export type MomentScene = {
 
 export const SCENE_LOOKS = ["grey", "grass", "studio"] as const;
 export type SceneLook = (typeof SCENE_LOOKS)[number];
-export const RENDER_FPS_VALUES = [30, 50] as const;
-export type RenderFps = (typeof RENDER_FPS_VALUES)[number];
-export const DEFAULT_RENDER_FPS: RenderFps = 30;
-/** The frame rate a 3D moment draws at in the render: its `renderFps`, 30 when left out. */
-export const renderFpsOf = (entry: MomentScene | undefined): RenderFps => entry?.renderFps ?? DEFAULT_RENDER_FPS;
+/** What the retired `renderFps` of a saved entry may hold. */
+const RENDER_FPS_VALUES = [30, 50] as const;
 export type GrassOverride = { base?: string; stripe?: string; axis?: StripeAxis; width?: number; phase?: number };
 
 export type Scene3d = { version: typeof SCENE3D_VERSION; clipId: string; moments: MomentScene[] };
@@ -365,8 +359,8 @@ export type MomentOverlays = {
   annotations?: boolean;
 };
 
-/** How a person styles one 3D moment from the editor: its world, how its players are drawn, its render fps, its overlays or its shots. */
-export type MomentStyle = { look?: SceneLook; players?: PlayerStyle; renderFps?: RenderFps; shots?: CameraShot[]; overlays?: MomentOverlays };
+/** How a person styles one 3D moment from the editor: its world, how its players are drawn, its overlays or its shots. */
+export type MomentStyle = { look?: SceneLook; players?: PlayerStyle; shots?: CameraShot[]; overlays?: MomentOverlays };
 
 /** The overlays that are switched on, with off fields dropped (an empty object means none). */
 const onOverlays = (overlays: MomentOverlays): MomentOverlays => {

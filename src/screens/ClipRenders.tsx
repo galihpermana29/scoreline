@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { changedWords, fetchRenderStatus, startRender, type LibraryClip, type RenderStatus } from "../api/clips";
+import type { Resolution } from "../../shared/clip-render-options";
+import { VIDEO_NAME, changedWords, fetchRenderStatus, startRender, videoOf, type LibraryClip, type RenderStatus } from "../api/clips";
 import { Icon } from "../components/icons";
 
 /**
@@ -8,7 +9,8 @@ import { Icon } from "../components/icons";
  * it was rendered must never pass for the current one. Its card and its
  * player say so, with a button that renders it again right there; a render
  * running anywhere (this screen, the editor, another device) shows its
- * progress in the same place.
+ * progress in the same place. The full-resolution video and the draft are
+ * judged and rendered apart (ticket scl-hyt.3); a clip renders one at a time.
  */
 
 const POLL_MS = 1000;
@@ -17,24 +19,28 @@ const POLL_MS = 1000;
 export type ClipRenders = {
   /** The clip with what a just-finished render changed, until the listing says it itself. */
   current: (clip: LibraryClip) => LibraryClip;
-  /** 0..1 while the clip renders, else null. */
-  progressOf: (clip: LibraryClip) => number | null;
-  /** Why the last render asked for here failed, or null. */
-  errorOf: (clip: LibraryClip) => string | null;
-  start: (clip: LibraryClip) => void;
+  /** Which of the clip's videos renders now and how far it is (0..1), else null. */
+  runningOf: (clip: LibraryClip) => { resolution: Resolution; progress: number } | null;
+  /** Why the last render of this video asked for here failed, or null. */
+  errorOf: (clip: LibraryClip, resolution: Resolution) => string | null;
+  start: (clip: LibraryClip, resolution: Resolution) => void;
 };
+
+type Known = RenderStatus | { state: "running"; resolution: Resolution; progress: number };
+
+const errorKey = (id: string, resolution: Resolution): string => `${id}:${resolution}`;
 
 /** Follows every running render of the listed clips. `listing` is the latest listing (a new object per load), `refresh` loads it again. */
 export const useClipRenders = (listing: readonly LibraryClip[] | null, refresh: () => void): ClipRenders => {
-  const [known, setKnown] = useState<ReadonlyMap<string, RenderStatus>>(new Map());
+  const [known, setKnown] = useState<ReadonlyMap<string, Known>>(new Map());
   const [errors, setErrors] = useState<ReadonlyMap<string, string>>(new Map());
   const starting = useRef<Set<string>>(new Set());
   const put = useCallback((id: string, status: RenderStatus) => setKnown((map) => new Map(map).set(id, status)), []);
-  const setError = useCallback((id: string, message: string | null) => {
+  const setError = useCallback((id: string, resolution: Resolution, message: string | null) => {
     setErrors((map) => {
       const next = new Map(map);
-      if (message === null) next.delete(id);
-      else next.set(id, message);
+      if (message === null) next.delete(errorKey(id, resolution));
+      else next.set(errorKey(id, resolution), message);
       return next;
     });
   }, []);
@@ -45,7 +51,7 @@ export const useClipRenders = (listing: readonly LibraryClip[] | null, refresh: 
     setKnown((map) => {
       const next = new Map([...map].filter(([, status]) => status.state === "running"));
       for (const clip of listing) {
-        if (clip.rendering != null && !next.has(clip.id)) next.set(clip.id, { state: "running", progress: clip.rendering, startedAt: "" });
+        if (clip.rendering != null && !next.has(clip.id)) next.set(clip.id, { state: "running", ...clip.rendering });
       }
       return next;
     });
@@ -64,8 +70,8 @@ export const useClipRenders = (listing: readonly LibraryClip[] | null, refresh: 
       for (const { id, status } of answers) {
         if (status === null) continue;
         put(id, status);
-        if (status.state === "failed") setError(id, status.message);
-        else if (status.state === "done") setError(id, null);
+        if (status.state === "failed") setError(id, status.resolution, status.message);
+        else if (status.state === "done") setError(id, status.resolution, null);
         if (status.state !== "running") finished = true;
       }
       if (finished) refresh();
@@ -79,14 +85,14 @@ export const useClipRenders = (listing: readonly LibraryClip[] | null, refresh: 
   }, [running, refresh, put, setError]);
 
   const start = useCallback(
-    (clip: LibraryClip) => {
+    (clip: LibraryClip, resolution: Resolution) => {
       if (starting.current.has(clip.id)) return;
       starting.current.add(clip.id);
-      setError(clip.id, null);
-      startRender(clip.id)
+      setError(clip.id, resolution, null);
+      startRender(clip.id, resolution)
         .then(
           (status) => put(clip.id, status),
-          (error: unknown) => setError(clip.id, error instanceof Error ? error.message : "The render could not start."),
+          (error: unknown) => setError(clip.id, resolution, error instanceof Error ? error.message : "The render could not start."),
         )
         .finally(() => starting.current.delete(clip.id));
     },
@@ -97,17 +103,14 @@ export const useClipRenders = (listing: readonly LibraryClip[] | null, refresh: 
     current: (clip) => {
       const status = known.get(clip.id);
       if (status?.state !== "done") return clip;
-      return {
-        ...clip,
-        edited: { notes: false, format: null, ...clip.edited, sizeBytes: status.sizeBytes, renderedAt: status.renderedAt, stale: status.stale, changed: status.changed ?? [] },
-      };
+      return { ...clip, edited: status.videos.full, draft: status.videos.draft };
     },
-    progressOf: (clip) => {
+    runningOf: (clip) => {
       const status = known.get(clip.id);
-      return status?.state === "running" ? status.progress : null;
+      return status?.state === "running" ? { resolution: status.resolution, progress: status.progress } : null;
     },
-    // An up-to-date edited video means a later render worked: the old failure is no news.
-    errorOf: (clip) => (clip.edited != null && !clip.edited.stale ? null : (errors.get(clip.id) ?? null)),
+    // An up-to-date video means a later render worked: the old failure is no news.
+    errorOf: (clip, resolution) => (videoOf(clip, resolution)?.stale === false ? null : (errors.get(errorKey(clip.id, resolution)) ?? null)),
     start,
   };
 };
@@ -121,28 +124,45 @@ const renderedWhen = (value: string): string => {
 /**
  * The strip under a clip's card and under its player's picture: out of date
  * (what changed, when it was rendered, Render again), rendering (progress),
- * or a failed render. Nothing when the edited video is up to date.
+ * or a failed render, for one of the clip's two videos. Nothing when that video is up to date.
  * `onGone` places the focus when the strip leaves with it (the TV remote
  * must keep a visible place).
  */
-export const RenderNotice = ({ clip, renders, onGone }: { clip: LibraryClip; renders: ClipRenders; onGone: () => void }) => {
-  const progress = renders.progressOf(clip);
-  const error = renders.errorOf(clip);
-  const stale = clip.edited?.stale === true;
+export const RenderNotice = ({ clip, resolution, renders, onGone }: { clip: LibraryClip; resolution: Resolution; renders: ClipRenders; onGone: () => void }) => {
+  const running = renders.runningOf(clip);
+  const progress = running?.resolution === resolution ? running.progress : null;
+  const error = renders.errorOf(clip, resolution);
+  const stale = videoOf(clip, resolution)?.stale === true;
   if (progress === null && error === null && !stale) return null;
-  return <Strip clip={clip} progress={progress} error={error} stale={stale} onStart={() => renders.start(clip)} onGone={onGone} />;
+  return (
+    <Strip
+      clip={clip}
+      resolution={resolution}
+      progress={progress}
+      waiting={running !== null && progress === null}
+      error={error}
+      stale={stale}
+      onStart={() => renders.start(clip, resolution)}
+      onGone={onGone}
+    />
+  );
 };
 
 const Strip = ({
   clip,
+  resolution,
   progress,
+  waiting,
   error,
   stale,
   onStart,
   onGone,
 }: {
   clip: LibraryClip;
+  resolution: Resolution;
   progress: number | null;
+  /** The clip's other video is rendering: this one can start after it. */
+  waiting: boolean;
   error: string | null;
   stale: boolean;
   onStart: () => void;
@@ -159,14 +179,16 @@ const Strip = ({
   }, []);
   const running = progress !== null;
   const percent = Math.round((progress ?? 0) * 100);
-  const when = clip.edited != null ? renderedWhen(clip.edited.renderedAt) : "";
+  const video = videoOf(clip, resolution);
+  const name = VIDEO_NAME[resolution];
+  const when = video !== null ? renderedWhen(video.renderedAt) : "";
   return (
     <div className={`clip-stale${running ? " is-running" : ""}`} role="status">
       <p>
         {running ? (
           <>
             <strong>Rendering {percent}%</strong>
-            <span>{stale ? "Until it is done, the edited video here is still the old one." : "The edited video is being made."}</span>
+            <span>{stale ? `Until it is done, the ${name} here is still the old one.` : `The ${name} is being made.`}</span>
             <span className="clip-stale-bar" aria-hidden>
               <span style={{ transform: `scaleX(${progress ?? 0})` }} />
             </span>
@@ -176,20 +198,20 @@ const Strip = ({
             <strong>Render failed</strong>
             <span>
               {error}
-              {stale ? " The edited video here is still the old one." : ""}
+              {stale ? ` The ${name} here is still the old one.` : ""}
             </span>
           </>
         ) : (
           <>
             <strong>Out of date</strong>
             <span>
-              This edited video{when !== "" ? ` is from ${when}` : " is older"}. After that, {changedWords(clip.edited?.changed)} changed.
+              This {name}{when !== "" ? ` is from ${when}` : " is older"}. After that, {changedWords(video?.changed)} changed.
             </span>
           </>
         )}
       </p>
       {/* The button stays in place while it renders, so the remote's focus stays with it. */}
-      <button ref={button} type="button" className="clip-stale-button" aria-disabled={running} onClick={running ? undefined : onStart}>
+      <button ref={button} type="button" className="clip-stale-button" aria-disabled={running || waiting} title={waiting ? "This clip's other video is rendering: start this one when it is done" : undefined} onClick={running || waiting ? undefined : onStart}>
         {running ? null : <Icon name="play" size={12} />}
         {running ? "Rendering..." : "Render again"}
       </button>

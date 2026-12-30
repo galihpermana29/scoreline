@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { changedWords, editedWatchUrl, fetchRenderStatus, startRender, type RenderStatus } from "../api/clips";
+import { VIDEO_NAME, changedWords, editedWatchUrl, fetchRenderStatus, startRender, type RenderStatus } from "../api/clips";
 import { Icon } from "../components/icons";
+import { RenderDialog, type RenderChoice } from "./RenderDialog";
 
 /**
- * The editor's Render button (ticket scl-lvy.8): saves the clip edit, asks
- * the server to render it into the edited video, and shows the progress.
- * When done, the edited video is one click away (it also lists in the
- * Clips screen with an Edited badge). When anything the video is drawn from
+ * The editor's Render button (ticket scl-lvy.8): opens the render dialog
+ * (ticket scl-hyt.3), saves the clip edit, asks the server to render it into
+ * the chosen video, and shows the progress. When done, that video is one
+ * click away (it also lists in the Clips screen). The button speaks of the
+ * video rendered last; the dialog shows the state of both. When anything the video is drawn from
  * changes after a render - the clip edit, the 3D scene and its cameras, the
  * tracking, the ball pass - the button says so and offers to render again
  * (ticket scl-7rb.24).
@@ -60,7 +62,39 @@ export const RenderControl = ({ clipId, flush, savedTick }: { clipId: string; fl
     };
   }, [refresh, running]);
 
-  const render = async () => {
+  // ---------- the dialog ----------
+  const [open, setOpen] = useState(false);
+  /** The dialog's own view: read only after the open edit is saved, so its choices fit what will be rendered. */
+  const [offered, setOffered] = useState<RenderStatus | null>(null);
+  const opening = useRef(0);
+  const openDialog = async () => {
+    const mine = ++opening.current;
+    setOpen(true);
+    setOffered(null);
+    setError(null);
+    const saved = await flush().catch(() => false);
+    if (!alive.current || mine !== opening.current) return;
+    if (!saved) {
+      setError("The last change could not be saved, so it cannot be rendered yet. Close this and try again.");
+      return;
+    }
+    const answer = await fetchRenderStatus(clipId).catch(() => null);
+    if (!alive.current || mine !== opening.current) return;
+    if (answer === null || answer.options === null) setError(answer === null ? "The server did not answer. Close this and try again." : "The server cannot read this clip's video.");
+    else setOffered(answer);
+  };
+  const closeDialog = () => {
+    opening.current += 1;
+    setOpen(false);
+    setError(null);
+  };
+
+  // A render started elsewhere (another tab, the Clips screen) takes the button's place, and the dialog's with it.
+  useEffect(() => {
+    if (running) setOpen(false);
+  }, [running]);
+
+  const render = async ({ resolution, fps3d }: RenderChoice) => {
     if (starting || running) return;
     setStarting(true);
     setError(null);
@@ -69,11 +103,14 @@ export const RenderControl = ({ clipId, flush, savedTick }: { clipId: string; fl
         setError("Not rendered: the last change could not be saved. Try again.");
         return;
       }
-      const started = await startRender(clipId);
+      const started = await startRender(clipId, resolution, fps3d);
       applied.current = asked.current;
-      if (alive.current) setStatus(started);
+      if (alive.current) {
+        setStatus(started);
+        setOpen(false);
+      }
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "The render could not start.");
+      if (alive.current) setError(failure instanceof Error ? failure.message : "The render could not start.");
     } finally {
       if (alive.current) setStarting(false);
     }
@@ -86,38 +123,38 @@ export const RenderControl = ({ clipId, flush, savedTick }: { clipId: string; fl
         <span className="ce-render-bar" aria-hidden>
           <span style={{ width: `${percent}%` }} />
         </span>
-        Rendering {percent}%
+        Rendering {status.resolution === "draft" ? "draft " : ""}{percent}%
       </span>
     );
   }
 
   const done = status?.state === "done" ? status : null;
   const failed = status?.state === "failed" ? status.message : null;
-  const label = starting ? "Saving..." : done !== null ? (done.stale ? "Render again (changes since last render)" : "Rendered") : failed !== null ? "Render again" : "Render";
+  const label = done !== null ? (done.stale ? "Render again (changes since last render)" : "Rendered") : failed !== null ? "Render again" : "Render";
   return (
     <span className="ce-render">
       {done !== null ? (
-        <a className="ce-render-watch" href={editedWatchUrl(clipId, done.renderedAt)} target="_blank" rel="noreferrer" title={done.stale ? `This video is out of date: ${changedWords(done.changed)} changed after it was rendered` : "Open the edited video"}>
+        <a className="ce-render-watch" href={editedWatchUrl(clipId, done.resolution, done.renderedAt)} target="_blank" rel="noreferrer" title={done.stale ? `This video is out of date: ${changedWords(done.changed)} changed after it was rendered` : `Open the ${VIDEO_NAME[done.resolution]}`}>
           <Icon name="play" size={12} />
-          Edited video{done.stale ? " (out of date)" : ""}
+          {done.resolution === "draft" ? "Draft video" : "Edited video"}{done.stale ? " (out of date)" : ""}
         </a>
       ) : null}
-      {error !== null || failed !== null ? (
-        <span className="ce-render-error" role="alert" title={error ?? failed ?? ""}>
-          {error ?? "Render failed"}
+      {failed !== null ? (
+        <span className="ce-render-error" role="alert" title={failed}>
+          Render failed
         </span>
       ) : null}
       <button
         type="button"
         className={`ce-render-button${done === null ? "" : done.stale ? " is-stale" : " is-done"}`}
-        onClick={() => void render()}
-        disabled={starting}
-        title={done?.stale === true ? `Out of date: ${changedWords(done.changed)} changed after the last render` : "Render the clip edit into an edited video in the Clip library"}
+        onClick={() => void openDialog()}
+        title={done?.stale === true ? `Out of date: ${changedWords(done.changed)} changed after the last render` : "Render the clip edit into a full-resolution or draft video in the Clip library"}
       >
         {done !== null && !done.stale ? <Icon name="check" size={14} /> : null}
-        {done?.stale === true && !starting ? <span className="ce-render-dot" aria-hidden /> : null}
+        {done?.stale === true ? <span className="ce-render-dot" aria-hidden /> : null}
         {label}
       </button>
+      {open ? <RenderDialog clipId={clipId} status={offered} problem={error} busy={starting} onStart={(choice) => void render(choice)} onClose={closeDialog} /> : null}
     </span>
   );
 };

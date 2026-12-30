@@ -32,14 +32,14 @@ import { existsSync } from "node:fs";
 import { setPriority } from "node:os";
 import { fileURLToPath } from "node:url";
 import type { ClipEdit } from "../shared/clip-edit.js";
-import type { RendererConfig } from "./clip-render.js";
+import type { RendererConfig, RenderSettings } from "./clip-render.js";
 import type { TrackerConfig, TrackRange } from "./clip-track.js";
 import type { ImportConfig, ImportRequestBody } from "./clip-import-job.js";
 
 /** What the web server asks a job process to do. */
 export type JobRequest =
   | { kind: "track"; config: TrackerConfig; id: string; range: TrackRange | null }
-  | { kind: "render"; config: RendererConfig; id: string }
+  | { kind: "render"; config: RendererConfig; id: string; settings: RenderSettings }
   /**
    * The Mac worker's Track (server/track-worker-cli.ts): measures a downloaded clip video and writes
    * the measured tracking (not merged) to `output`; the server stores it.

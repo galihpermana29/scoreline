@@ -4,8 +4,9 @@ Every render of a clip edit writes, next to the edited video `<id>.edited.mp4`, 
 It is for whoever works on the downloaded video later, usually another agent: every drawing with its note, the free-standing notes, the freezes, slow stretches and zoom keys, and each 3D moment with its camera, its story and the director agent's summary.
 
 The notes are built by the render itself (`shared/clip-edited-notes.ts`, called from `server/clip-render.ts`) from the exact clip edit, 3D scene and tracking that render drew.
-So they always describe their own video: editing after a render does not touch them, and the next render replaces both files.
+So they always describe their own video: editing after a render does not touch them, and the next render at that resolution replaces the video and its notes.
 Deleting the edited video or the clip deletes the notes too.
+The Draft video `<id>.draft.mp4` has notes of its own, `<id>.draft.json`, in the same format; everything below holds for both, and its routes have `draft` for `edited`.
 
 ## Getting them
 
@@ -39,9 +40,9 @@ The notes carry the video's size (`video.sizeBytes`), and the library only offer
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "about": "...",
-  "video": { "file": "<id>.edited.mp4", "sizeBytes": 0, "durationSeconds": 23.479, "width": 1920, "height": 1080, "fps": 50, "renderedAt": "..." },
+  "video": { "file": "<id>.edited.mp4", "resolution": "full", "sizeBytes": 0, "durationSeconds": 23.479, "width": 1920, "height": 1080, "fps": 50, "fps3d": 50, "renderedAt": "..." },
   "clip": { "id": "...", "title": "Saka's run in behind", "match": { "home": "Arsenal", "away": "Manchester United", "sport": "Football", "competition": "Premier League" }, "channel": "...", "recorded": { "from": "...", "to": "..." }, "durationSeconds": 43.42 },
   "inputs": { "edit": "9f2c...", "scene3d": "51ab...", "tracking": "c07d...", "ballPass": null },
   "trim": { "source": { "from": 22.1, "to": 41.9 } },
@@ -59,10 +60,13 @@ The notes carry the video's size (`video.sizeBytes`), and the library only offer
 `inputs` (ticket scl-7rb.24) are fingerprints of the documents the render read, `null` for one this edit does not use.
 They say nothing about the match: the Clip library compares them with the documents as they are now to know that the video is out of date.
 
+`video.resolution` is `"full"` or `"draft"` (the 720p Draft video).
+Three separate values say what the video is made of: `width` and `height` are its output size, `fps` is its frame rate (always the clip's own), and `fps3d` is how often its 3D moments were drawn (below `fps`, a 3D frame is held across the extra output frames), or null when it plays no 3D moment.
+
 `video.file` is the name the render gave the video; a downloaded zip renames both files to a readable name, and `file` keeps the library name.
 
 `video.format` (ticket scl-7rb.21) is the frame the video was cut to: `{ratio, use, frame, upscale}`.
-`ratio` is `"original"`, `"16:9"`, `"9:16"`, `"1:1"` or `"4:5"`; `use` says where that ratio is posted; `frame` is `"follow"` (the crop frame followed the ball) or `"manual"` (it moved between the person's keys), `null` for the original frame; `upscale` is how much the render enlarged the crop (1 = not at all).
+`ratio` is `"original"`, `"16:9"`, `"9:16"`, `"1:1"` or `"4:5"`; `use` says where that ratio is posted; `frame` is `"follow"` (the crop frame followed the ball) or `"manual"` (it moved between the person's keys), `null` for the original frame; `upscale` is how much the render enlarged the crop (1 = not at all, below 1 = made smaller, as in most drafts).
 With a cropped format, picture points are 0..1 of the cropped video, so a point outside 0..1 lies outside its frame.
 
 ### `notes`: the free-standing notes
@@ -99,7 +103,6 @@ One entry per 3D moment the video plays, in time order (`index` is the order; `d
 - `tracked`: whether the clip's tracking covered it (without it the 3D pitch has no players).
 - `directedByAgent`: whether the entry holds anything the director agent wrote.
 - `look`, `players`: `{value, author}` - `grey` / `grass` / `studio` and `solid` / `stick`; the agent never sets them, so they are the person's or the default.
-- `renderFps`: `{value, author}` - `30` or `50`: how often this 3D moment was drawn in the render (default 30, held across the extra output frames); the agent never sets it, so it is the person's or the default.
   `grass`: a person's grass override, or null.
 - `beats`: the moment's pacing in the video: `fade-in`, `fly-in`, `play` (`source` stretch, `rate`, `replay`), `hold` (a freeze, `source` instant), `fly-out`, `fade-out`, each with `from`, `to` and the caption `label` the 3D shows.
 - `camera`:
@@ -122,5 +125,6 @@ One entry per 3D moment the video plays, in time order (`index` is the order; `d
 
 ## Version
 
-`version` is 1.
+`version` is 2.
+Version 1 had a `renderFps` on each 3D moment and no `video.resolution` or `video.fps3d`.
 A change that renames or removes a field raises it; new fields may appear without a version change.

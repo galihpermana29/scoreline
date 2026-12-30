@@ -476,9 +476,12 @@ const drawingLines = (brief: DrawingsBrief): string[] => {
 
 const describeNote = (note: ClipEdit["notes"][number]): string => `- at ${note.t} s: "${note.text}"${note.tags.length > 0 ? ` (tags: ${note.tags.join(", ")})` : ""}`;
 
-/** An entry as the brief shows it: without the previous run's summary, which the server keeps and the agent never writes. */
+/**
+ * An entry as the brief shows it: without the previous run's summary, which the server keeps and the agent never
+ * writes, and without the retired per-moment draw rate, which nothing reads.
+ */
 const withoutSummary = (entry: MomentScene): MomentScene => {
-  const { summary: _summary, ...rest } = entry;
+  const { summary: _summary, renderFps: _renderFps, ...rest } = entry;
   return rest;
 };
 
@@ -518,7 +521,6 @@ const keptStyle = (entry: MomentScene): string => {
   const picked = [
     ...(entry.look !== undefined ? [`\`"look": "${entry.look}"\``] : []),
     ...(entry.players !== undefined ? [`\`"players": "${entry.players}"\``] : []),
-    ...(entry.renderFps !== undefined ? [`\`"renderFps": ${entry.renderFps}\``] : []),
     ...(entry.grass !== undefined ? [`\`"grass"\` exactly as below`] : []),
   ];
   const style = picked.length === 0 ? "" : ` The person picked ${picked.join(" and ")}: your entry must carry ${picked.length === 1 ? "it" : "them"} unchanged.`;

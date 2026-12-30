@@ -1,6 +1,7 @@
 import type { Match } from "../domain/match";
 import type { StreamOption } from "./streams";
 import type { RenderDocument } from "../../shared/clip-edited-notes";
+import type { Fps3d, RenderOptions, Resolution } from "../../shared/clip-render-options";
 
 /**
  * The app's half of the clip recorder (server/recorder.ts, ADR 0001): a
@@ -139,6 +140,21 @@ export const clipToast = (outcome: ClipOutcome): string => {
 
 // ---------- the Clip library (the Clips screen) ----------
 
+/**
+ * One of a clip's edited videos. `stale`: what it was drawn from changed since (`changed` says what); `fps3d`: the
+ * rate its 3D was drawn at, null without 3D moments or when it does not say.
+ */
+export type EditedVideo = {
+  sizeBytes: number;
+  renderedAt: string;
+  stale: boolean;
+  changed: RenderDocument[];
+  notes: boolean;
+  format: { ratio: string; width: number; height: number } | null;
+  fps: number | null;
+  fps3d: number | null;
+};
+
 /** One Clip package as the library lists it (server/recorder.ts ClipDescription). */
 export type LibraryClip = {
   id: string;
@@ -164,10 +180,12 @@ export type LibraryClip = {
   quality: { width: number | null; height: number | null; fps: number | null };
   clip: { startAt: string; endAt: string; durationSeconds: number };
   sizeBytes: number;
-  /** How far the edited video's running render is (0..1), or null when none runs. */
-  rendering?: number | null;
-  /** The edited video rendered from the clip edit, when there is one. `stale`: what it was drawn from changed since (`changed` says what). */
-  edited?: { sizeBytes: number; renderedAt: string; stale: boolean; changed?: RenderDocument[]; notes?: boolean; format?: { ratio: string; width: number; height: number } | null } | null;
+  /** The clip's running render: which of its videos and how far (0..1), or null when none runs. */
+  rendering?: { resolution: Resolution; progress: number } | null;
+  /** The full-resolution edited video, when there is one. */
+  edited?: EditedVideo | null;
+  /** The 720p Draft video, kept apart from it (ticket scl-hyt.3). */
+  draft?: EditedVideo | null;
 };
 
 export type ClipListing = { clips: LibraryClip[]; totalBytes: number };
@@ -245,55 +263,63 @@ export const formatBytes = (bytes: number): string => {
   return `${bytes}\u00a0B`;
 };
 
-// ---------- the edited video (ticket scl-lvy.8) ----------
+// ---------- the edited videos (ticket scl-lvy.8; the draft scl-hyt.3) ----------
 
-/** The edited video's player source, streamed with Range support. */
-export const editedVideoUrl = (id: string): string => `/api/clips/${encodeURIComponent(id)}/edited`;
+/** The clip's edited video of a resolution, or null when it was never rendered. */
+export const videoOf = (clip: LibraryClip, resolution: Resolution): EditedVideo | null => (resolution === "draft" ? clip.draft : clip.edited) ?? null;
+
+/** What a person calls each of the two. */
+export const VIDEO_NAME: Record<Resolution, string> = { full: "edited video", draft: "draft video" };
+
+/** An edited video's player source, streamed with Range support. */
+export const editedVideoUrl = (id: string, resolution: Resolution): string => `/api/clips/${encodeURIComponent(id)}/${resolution === "draft" ? "draft" : "edited"}`;
 
 /**
  * The same video for watching, with its render time in the address: the
  * browser keeps a video it already loaded for an address (`no-store` does not
  * stop that), and would play the old one after a new render.
  */
-export const editedWatchUrl = (id: string, renderedAt: string): string => `${editedVideoUrl(id)}?rendered=${encodeURIComponent(renderedAt)}`;
+export const editedWatchUrl = (id: string, resolution: Resolution, renderedAt: string): string => `${editedVideoUrl(id, resolution)}?rendered=${encodeURIComponent(renderedAt)}`;
 
 /** The ratio a social-format edited video was cut to (`9:16`), or null for the clip's own frame (ticket scl-7rb.21). */
-export const editedRatio = (clip: LibraryClip): string | null => {
-  const ratio = clip.edited?.format?.ratio;
+export const editedRatio = (clip: LibraryClip, resolution: Resolution): string | null => {
+  const ratio = videoOf(clip, resolution)?.format?.ratio;
   return ratio === undefined || ratio === "original" ? null : ratio;
 };
 
-/** Save to device: the edited video under the clip's readable name, marked as edited (and with its ratio when cropped, `edited 9x16`). */
-export const editedFileName = (clip: LibraryClip): string => {
-  const ratio = editedRatio(clip);
-  return clipFileName(clip).replace(/\.mp4$/, ratio === null ? " edited.mp4" : ` edited ${ratio.replace(":", "x")}.mp4`);
+/** Save to device: the edited video under the clip's readable name, marked as edited or as the draft (and with its ratio when cropped, `edited 9x16`). */
+export const editedFileName = (clip: LibraryClip, resolution: Resolution): string => {
+  const ratio = editedRatio(clip, resolution);
+  const mark = resolution === "draft" ? "draft 720p" : "edited";
+  return clipFileName(clip).replace(/\.mp4$/, ratio === null ? ` ${mark}.mp4` : ` ${mark} ${ratio.replace(":", "x")}.mp4`);
 };
 
-export const editedDownloadUrl = (clip: LibraryClip): string =>
-  `${editedVideoUrl(clip.id)}?download=${encodeURIComponent(editedFileName(clip))}`;
+export const editedDownloadUrl = (clip: LibraryClip, resolution: Resolution): string =>
+  `${editedVideoUrl(clip.id, resolution)}?download=${encodeURIComponent(editedFileName(clip, resolution))}`;
 
 /**
  * Save to device with its notes (ticket scl-7rb.16): one `.zip` holding the
  * edited video and the notes JSON the render wrote beside it, both under the
  * edited video's readable name.
  */
-export const editedNotesZipUrl = (clip: LibraryClip): string =>
-  `${editedVideoUrl(clip.id)}/zip?download=${encodeURIComponent(editedFileName(clip).replace(/\.mp4$/, ""))}`;
+export const editedNotesZipUrl = (clip: LibraryClip, resolution: Resolution): string =>
+  `${editedVideoUrl(clip.id, resolution)}/zip?download=${encodeURIComponent(editedFileName(clip, resolution).replace(/\.mp4$/, ""))}`;
 
-/** The edited video's notes JSON alone. */
-export const editedNotesUrl = (id: string): string => `${editedVideoUrl(id)}/notes`;
-
-/** Removes the edited video alone; the clip and its clip edit stay. */
-export const deleteEditedVideo = async (id: string): Promise<void> => {
-  const response = await fetch(editedVideoUrl(id), { method: "DELETE", cache: "no-store" });
-  if (!response.ok && response.status !== 404) throw new Error(`The clip library answered ${response.status}.`);
+/** Removes one edited video alone; the clip, its clip edit and the other video stay. */
+export const deleteEditedVideo = async (id: string, resolution: Resolution): Promise<void> => {
+  const response = await fetch(editedVideoUrl(id, resolution), { method: "DELETE", cache: "no-store" });
+  if (response.ok || response.status === 404) return;
+  const body = (await response.json().catch(() => ({}))) as { message?: string };
+  throw new Error(body.message ?? `The clip library answered ${response.status}.`);
 };
 
-export type RenderStatus =
+/** A clip's render job (one at a time; `done` is the video rendered last), both its videos, and what the render dialog offers. */
+export type RenderStatus = (
   | { state: "idle" }
-  | { state: "running"; progress: number; startedAt: string }
-  | { state: "done"; renderedAt: string; sizeBytes: number; durationSeconds: number | null; renderSeconds: number | null; stale: boolean; changed?: RenderDocument[] }
-  | { state: "failed"; message: string; finishedAt: string };
+  | { state: "running"; resolution: Resolution; progress: number; startedAt: string }
+  | { state: "done"; resolution: Resolution; renderedAt: string; sizeBytes: number; durationSeconds: number | null; renderSeconds: number | null; stale: boolean; changed: RenderDocument[] }
+  | { state: "failed"; resolution: Resolution; message: string; finishedAt: string }
+) & { videos: Record<Resolution, EditedVideo | null>; options: RenderOptions | null };
 
 const CHANGED_NAMES: Record<RenderDocument, string> = {
   edit: "the clip edit",
@@ -319,6 +345,17 @@ const asStatus = async (response: Response): Promise<RenderStatus> => {
 
 export const fetchRenderStatus = async (id: string): Promise<RenderStatus> => asStatus(await fetch(renderUrl(id), { cache: "no-store" }));
 
-/** Starts rendering the saved clip edit; an already running render answers its own status. */
-export const startRender = async (id: string): Promise<RenderStatus> =>
-  asStatus(await fetch(renderUrl(id), { method: "POST", cache: "no-store" }));
+/**
+ * Starts rendering the saved clip edit into one of its two videos; an already
+ * running render answers its own status. Without `fps3d` the server uses the
+ * rate that video was last made with.
+ */
+export const startRender = async (id: string, resolution: Resolution, fps3d?: Fps3d): Promise<RenderStatus> =>
+  asStatus(
+    await fetch(renderUrl(id), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ resolution, ...(fps3d === undefined ? {} : { fps3d }) }),
+      cache: "no-store",
+    }),
+  );

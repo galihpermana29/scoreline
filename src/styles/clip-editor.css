@@ -1404,6 +1404,97 @@ kbd {
   transition: width 0.3s linear;
 }
 
+/* The render dialog (ticket scl-hyt.3): two output cards, then the 3D frame rate. */
+.ce-render-dialog {
+  width: min(460px, calc(100vw - 32px));
+  max-height: calc(100dvh - 48px);
+  overflow-y: auto;
+  outline: none;
+}
+
+.ce-render-cards {
+  display: flex;
+  gap: 10px;
+  margin-top: 16px;
+}
+
+.ce-render-card {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  border-radius: 14px;
+  background: var(--fill);
+}
+
+.ce-render-card.is-on {
+  background: var(--fill-strong);
+  box-shadow: inset 0 0 0 2px var(--label);
+}
+
+.ce-render-card > button {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  min-height: 116px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 12px 14px 38px;
+  border-radius: 14px;
+  color: var(--label-2);
+  font: var(--style-footnote);
+  letter-spacing: var(--track-footnote);
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+}
+
+.ce-render-card strong {
+  color: var(--label);
+  font: var(--style-subhead-em);
+  letter-spacing: var(--track-subhead);
+}
+
+.ce-render-card .is-stale {
+  color: var(--orange);
+}
+
+.ce-render-card > a {
+  position: absolute;
+  bottom: 10px;
+  left: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--label);
+  font: var(--style-footnote-em);
+  text-decoration: none;
+}
+
+.ce-render-fps {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 18px;
+  font: var(--style-subhead-em);
+  letter-spacing: var(--track-subhead);
+}
+
+.clip-confirm .ce-render-hint {
+  font: var(--style-footnote);
+  letter-spacing: var(--track-footnote);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ce-render-card:not(.is-on):hover {
+    background: var(--fill-hover);
+  }
+
+  .ce-render-card > a:hover {
+    text-decoration: underline;
+  }
+}
+
 /* The clip edit's calibrations, one per moment the camera view changed. */
 .ce-calibrations {
   display: flex;

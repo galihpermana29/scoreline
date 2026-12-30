@@ -5,7 +5,7 @@ The recorder writes recorded clips (`server/recorder.ts`), and the import job wr
 The library lists a package only when both files exist and the `.json` parses.
 Both are written as hidden part files and renamed into place, the `.json` last, so a half-written package is never listed.
 
-Other files can sit next to a package (`<id>.edit.json`, `<id>.tracking.json`, `<id>.scene3d.json`, `<id>.edited.mp4`, `<id>.edited.json`, `<id>.ballpass.json`); each has its own format doc.
+Other files can sit next to a package (`<id>.edit.json`, `<id>.tracking.json`, `<id>.scene3d.json`, `<id>.edited.mp4`, `<id>.edited.json`, `<id>.draft.mp4`, `<id>.draft.json`, `<id>.ballpass.json`); each has its own format doc.
 
 ## The id
 

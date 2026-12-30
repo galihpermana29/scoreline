@@ -84,7 +84,7 @@ const run = async (request: JobRequest, control: RenderControl): Promise<unknown
     await writeFile(request.output, JSON.stringify(measured));
     return { seconds: measured.analysis.seconds, frames: measured.analysis.frames };
   }
-  return renderEditedVideo(request.config, library, request.id, control, (value) => progress(value, "rendering"));
+  return renderEditedVideo(request.config, library, request.id, request.settings, control, (value) => progress(value, "rendering"));
 };
 
 const main = (): void => {

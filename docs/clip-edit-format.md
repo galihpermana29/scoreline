@@ -2,7 +2,7 @@
 
 A clip edit is the drawings, zoom, freezes, slow motion, trim and notes laid over one clip of the Clip library.
 It is a JSON document, one per clip, stored next to the clip as `<clip id>.edit.json`.
-Rendering it produces the edited video, stored next to the clip as `<clip id>.edited.mp4`.
+Rendering it produces the edited video, stored next to the clip as `<clip id>.edited.mp4`, or the 720p Draft video, `<clip id>.draft.mp4`.
 The editor in the app reads and writes it, and an agent can write it directly over HTTP without ever opening the app.
 This page is written for that agent: every field, its units, the rules the server checks, and a full example.
 
@@ -385,30 +385,49 @@ An agent writing the document directly gets the same result by setting `from` an
 
 ## Rendering
 
-`POST /api/clips/<id>/render` turns the saved document into `<id>.edited.mp4`, one render per clip at a time.
+`POST /api/clips/<id>/render` turns the saved document into one of the clip's two edited videos, one render per clip at a time.
+The choices belong to the request, not to this document or the 3D scene:
+
+| Body field | Value | Meaning |
+|---|---|---|
+| `resolution` | `"full"` (default) or `"draft"` | `full` makes `<id>.edited.mp4` at the clip's own size (or its format's size, see "Format"). `draft` makes the Draft video `<id>.draft.mp4`, whose short side is 720: 1280x720, or 720x1280 for 9:16. |
+| `fps3d` | `30` or `50` | How often every 3D moment is drawn at most. Left out: the rate that video was last made with, else 50 for full resolution and 30 for a draft. |
+
+A draft is only offered when the full output is larger than 720p on its short side; asking for one otherwise answers 422, and an unknown value 400.
+Each video has its own notes and is replaced only by a render of its own resolution; the clip and the other video are never touched.
+Deleting the clip deletes both.
 `GET /api/clips/<id>/render` answers one of:
 
 | `state` | Other fields |
 |---|---|
 | `idle` | Nothing rendered yet and nothing running. |
-| `running` | `progress` (0 to 1), `startedAt`. |
-| `done` | `renderedAt`, `sizeBytes`, `durationSeconds` (the edited video's length), `renderSeconds` (how long the render took; `durationSeconds` and `renderSeconds` are `null` when the render ran before the server last started), `stale` (`true` when something the video is drawn from changed after the render read it: render again to include the change), `changed` (what did: any of `edit`, `scene3d`, `tracking`, `ballPass`). |
-| `failed` | `message` (ffmpeg's own words, for example a missing encoder), `finishedAt`. The previous edited video, if any, stays in place and is still served; the status goes back to `done` once a render succeeds. |
+| `running` | `resolution`, `progress` (0 to 1), `startedAt`. |
+| `done` | The video rendered last: `resolution`, `renderedAt`, `sizeBytes`, `durationSeconds` (the edited video's length), `renderSeconds` (how long the render took; `durationSeconds` and `renderSeconds` are `null` when the render ran before the server last started), `stale` (`true` when something the video is drawn from changed after the render read it: render again to include the change), `changed` (what did: any of `edit`, `scene3d`, `tracking`, `ballPass`). |
+| `failed` | `resolution`, `message` (ffmpeg's own words, for example a missing encoder), `finishedAt`. The previous edited video, if any, stays in place and is still served; the status goes back to `done` once a render succeeds. |
+
+Every answer also carries `videos` (`{full, draft}`, each null or what `GET /api/clips` lists for it) and `options`, what the editor's render dialog offers: the `full` and `draft` sizes (`draft` null when there is none to make), the clip's `fps`, `choosesFps3d` (the clip runs above 30 fps and has a 3D moment, so the 3D rate changes something) and `last`, the resolution rendered last and the 3D rate of each video.
+`last` is read from the videos' own notes, so nothing is stored apart and every browser opens on the same choices.
 
 Out of date (`stale`) is decided by content, not by time: before a render reads anything it fingerprints the clip edit, and, when the edit has a 3D moment, the 3D scene and the tracking, and, when the frame follows the ball, the ball pass.
 The fingerprints are stored in the edited video's notes (`inputs`, `docs/clip-edited-notes-format.md`), so a save made while the render runs counts as a change, and saving the same content again does not.
 An edited video without them (rendered before they existed, or whose notes could not be written) is compared by file times.
-`GET /api/clips` carries the same `edited.stale` and `edited.changed` per clip, plus `rendering` (0 to 1 while its render runs, else `null`); the Clips screen marks such a video "out of date" on its card and in its player, with a Render again button.
+`GET /api/clips` lists the two videos apart, `edited` and `draft`, each null or with its `sizeBytes`, `renderedAt`, `stale`, `changed`, `notes`, `format` (ratio and size), `fps` and `fps3d`, plus `rendering` (`{resolution, progress}` while a render runs, else `null`); the Clips screen lists the draft as its own item and marks an out-of-date video on its card and in its player, with a Render again button.
 
-The edited video is H.264 (yuv420p, BT.709 tags for HD clips) at the clip's own size (or its format's size, see "Format") and frame rate, with AAC sound, and its length is exactly the output timeline's.
+The edited video is H.264 (yuv420p, BT.709 tags for HD clips) at the size above and always at the clip's own frame rate, with AAC sound, and its length is exactly the output timeline's.
 Frames are drawn by the same scene code as the editor (`shared/clip-scene.ts`) and rasterised on the server; the font is the same Barlow SemiBold.
 A 42-second 720p60 clip with every kind of drawing renders in about 30 seconds on an Apple M4.
 
 3D moments are drawn by the app's own 3D page (`/scene3d.html`, the same drawing as the editor's stage) in headless Chromium, one frame at a time, and stitched into the same encode: the 3D picture replaces the footage, cross-fades over it at the moment's edges, and gets the moment's footage pasted into its inset.
 The Chromium is the newest one Playwright cached (`~/Library/Caches/ms-playwright` or `~/.cache/ms-playwright`, or `PLAYWRIGHT_BROWSERS_PATH`); `SCORELINE_CHROMIUM` names another executable.
 It draws with SwiftShader (software WebGL), so the same document renders the same frames every time.
-Each 3D moment's scene entry `renderFps` (`30` or `50`, default `30`) caps how often the browser draws the 3D picture. The edited video still keeps the clip's own frame rate: at 30 fps a drawn 3D frame is held across the extra output frames (at a 50 fps source the hold cadence is 2,2,1), while at 50 fps every output frame up to 50 gets its own 3D draw. It changes render time and motion smoothness, not the output frame rate.
+The request's `fps3d` caps how often the browser draws the 3D picture, one rate for every 3D moment.
+The edited video still keeps the clip's own frame rate: at 30 a drawn 3D frame is held across the extra output frames (at a 50 fps source the hold cadence is 2,2,1), while at 50 every output frame up to 50 gets its own 3D draw.
+On a clip of 30 fps or less it changes nothing.
+Scenes saved before this choice may still hold a per-moment `renderFps`; it stays valid and nothing reads it.
 A render with no 3D moment never starts a browser.
+
+A draft is composed at 720p from the start: the footage, the drawings and the 3D page are all drawn at the draft's size, never scaled down from a finished full-size picture.
+The footage is decoded no larger than the draft can show, except with a magnifier, which needs the clip's own pixels.
 
 Every render also writes the edited video's notes, `<id>.edited.json`, beside it: every drawing with its note, the free-standing notes, freezes, slow stretches, zoom keys and each 3D moment (its camera, story and the director agent's summary), all timed in seconds of the edited video and marked as made by the person or the agent.
 They are built from the exact documents the render drew, renamed into place with the video, and deleted with it; the Clips screen saves the video alone or the video plus notes as one zip.
