@@ -21,6 +21,12 @@ const SPORT_PATH: Record<number, string> = {
   90: "others",
 };
 
+/** The sport id of a watch path's segment, or undefined for one that names no single sport ("others"). */
+export const sportIdOfPath = (segment: string): number | undefined => {
+  const hit = Object.entries(SPORT_PATH).find(([id, path]) => path === segment && id !== "90");
+  return hit === undefined ? undefined : Number(hit[0]);
+};
+
 /** The feed is consumed in Indonesian, matching the source site's default. */
 const ROUTE_LANG = "id";
 

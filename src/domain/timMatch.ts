@@ -32,6 +32,9 @@ import type { Match } from "./match";
 const KICKOFF_WINDOW_MS = 20 * 60_000;
 /** Pair-score gate: verified true pairs land 0.52+, so 0.45 leaves margin. */
 const PAIR_SCORE_GATE = 0.45;
+/** A match read from its link has no kick-off: an event on now (started this long ago at most, or about to start) stands in for the window, and the names must fit better. */
+const ON_NOW_MS = 4 * 60 * 60_000;
+const LINK_SCORE_GATE = 0.7;
 
 /**
  * Club-suffix noise both conventions carry. Dropping these tokens keeps
@@ -165,7 +168,13 @@ const pairScore = (match: Match, sides: readonly [string, string]): number => {
 
 const scoreCandidate = (match: Match, event: TimEvent, sides: readonly [string, string]): Scored | null => {
   if (match.sportId === undefined || event.sportId !== match.sportId) return null;
-  if (match.kickoff === null || event.startsAtMs === null) return null;
+  if (event.startsAtMs === null) return null;
+  if (match.fromLink === true) {
+    const age = Date.now() - event.startsAtMs;
+    const score = pairScore(match, sides);
+    return age < -KICKOFF_WINDOW_MS || age > ON_NOW_MS || score < LINK_SCORE_GATE ? null : { score, deltaMs: Math.abs(age) };
+  }
+  if (match.kickoff === null) return null;
   const deltaMs = Math.abs(match.kickoff.getTime() - event.startsAtMs);
   if (deltaMs > KICKOFF_WINDOW_MS) return null;
   const score = pairScore(match, sides);

@@ -35,6 +35,8 @@ export type Match = {
    * labelled event rather than a fabricated "X vs X" pairing.
    */
   titleOnly?: boolean;
+  /** Read from the watch link itself because the feed did not answer (src/lib/route.ts `matchFromRoute`): names only, no kick-off or score. */
+  fromLink?: boolean;
 };
 
 /** Human label for a match: a pairing, or just the session title. */
