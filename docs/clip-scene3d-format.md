@@ -32,9 +32,9 @@ Identity and event labels stay allowed there: they are data, never drawn.
 | Request | Answer |
 |---|---|
 | `GET /api/clips/<id>/scene3d` | The document. A clip without one answers an empty document (`moments: []`) with the header `x-scene3d: empty`; a saved one carries `x-scene3d: saved`. 404 when the clip does not exist. |
-| `PUT /api/clips/<id>/scene3d` | Saves the document. 200 with the saved document, or 422 with `{message, problems: [{path, message}]}` naming every problem (`moments[0].rings[2].track`: "must be a track id"). Nothing is saved while any problem remains. |
+| `PUT /api/clips/<id>/scene3d` | Saves the document. 200 with the saved document, or 422 with `{message, problems: [{path, message}]}` naming every problem (`moments[0].rings[2].track`: "must be a track id"). Nothing is saved while any problem remains. With `if-match: <the etag of the GET>` it saves only over that version, and answers 412 when someone saved in between. |
 | `PUT /api/clips/<id>/scene3d/moment` | Saves ONE moment entry (the body is the entry itself): every saved entry overlapping it is replaced, the others are kept. 200 with the whole saved document; 422 with problems whose paths name fields of the entry (`rings[2].track`). The director agent writes through this. |
-| `POST /api/clips/<id>/direct` | Asks the director agent to write the entry of one 3D moment: the body `{from, to}` must match a 3D moment of the saved clip edit (422 otherwise). It tracks the moment first when the tracking does not cover it or used other calibrations. 202 with the status; 409 while a run is going (one at a time); 503 with `{message}` when the agent command cannot be run on this server. |
+| `POST /api/clips/<id>/direct` | Asks the director agent to write the entry of one 3D moment: the body `{from, to}` must match a 3D moment of the saved clip edit (422 otherwise). It tracks the moment first when `GET /api/clips/<id>/plan` says Tracking is needed, and fails with the reason when the moment needs a pitch calibration. 202 with the status; 409 while a run is going (one at a time); 503 with `{message}` when the agent command cannot be run on this server. |
 | `GET /api/clips/<id>/direct` | `{available, unavailable, job}`: whether the agent command runs here (and why not), and the clip's last run: `idle`, `running` (`phase` tracking or directing, `stage` in plain words, `progress` 0..1 while tracking, `steps`), `done` (`seconds`, `costUsd`, `turns`, `summary` - the agent's closing words, `workspace`) or `failed` (`message`). |
 | `GET /api/clips/<id>/frame?t=<s>&w=<px>&tracks=1` | The source frame with the tracking drawn on it: every person's box in the team colour with their track id and role, the ball as a red circle. How the agent (or a person) ties a figure to a track id. |
 
@@ -50,6 +50,7 @@ It has only `curl` (against this server, one plain command at a time), Read, Wri
 The command is `SCORELINE_CLAUDE` (default `claude`) and the model `SCORELINE_DIRECTOR_MODEL` (default `opus`); when the command cannot be run the editor shows the agent as unavailable and the scene can still be written by hand.
 A run fails unless the agent actually saved an entry for its moment.
 When it succeeds, the server keeps the agent's closing words in that entry as `summary` (below), so they travel with the edited video's notes (`docs/clip-edited-notes-format.md`).
+It also keeps what the run was given as `directed` (below), so a later change to the notes or drawings can be seen.
 Deleting the clip stops its run and deletes its workspaces.
 
 ## Units
@@ -59,7 +60,20 @@ Deleting the clip stops its run and deletes its workspaces.
 - Pitch points are metres on a 105 x 68 pitch: `x` from the left goal line, `y` from the far touchline (the same as the clip edit's pitch and the tracking's `pitch` positions).
 - Track ids are the `id`s of the clip's tracking (`tracks[].id`).
   Read the tracking first: `GET /api/clips/<id>/tracking?from=<from>&to=<to>` answers only that stretch (plus two seconds before and one after).
-  Tracking a moment again gives its people new track ids, so a moment's entry must be re-checked against the new tracking after every Track.
+  Tracking a moment again keeps the ids of everyone it can match (`docs/clip-tracking-format.md`, "Tracking a stretch again").
+  A player it could not match is reported as missing (see "Missing players").
+
+## Missing players
+
+A story can name a track the tracking does not have: a player who could not be matched when the moment was tracked again, or an id typed wrong.
+The server checks every use of a track in the saved entry against the saved tracking (`shared/clip-scene3d-tracks.ts`): identities, events (`by`, `to`), callouts, rings, measurements, marks, shot targets, and the corrections `merge`, `hide`, `ballWith` and a touch key's `by`.
+The track must exist and have pitch positions for at least half of the time the entry uses it (an identity without times and a pass's receiver: at any time in the moment).
+Times outside the moment, or without a measured pitch camera, are not checked: nothing is drawn there whoever is named.
+
+`GET /api/clips/<id>/plan` lists them per moment as `missing: [{track, from, name, lost, extra}]`: `from` is null for a player who is missing altogether, else the source second from which they go by another number because tracking again split them off (`renumbered` in `docs/clip-tracking-format.md`; a player who only leaves the picture is not listed), `name` is the entry's label or shirt number (or null), `lost` what will not show, and `extra` what a `hide` or `merge` without its track may cause.
+A merged track that is gone is fine while the person it was joined to is there for the whole moment.
+Nothing is stored, so the list is empty again as soon as the scene or the tracking is put right.
+The editor shows it above the stage, in the moment's panel and in the render dialog. It never stops a render.
 
 ## The document
 
@@ -101,9 +115,9 @@ Entries must not overlap each other.
 | `panel` | true or false | The info card at the bottom: the clock with its timeline and speed, and the headline number. Default false: hidden, a clean 3D picture. `true` brings it back exactly as it was. There is no editor control; the director agent turns it on only when a note inside the moment asks for it. `events` and `metrics` are written either way: events still drive the kicks and the ball's trail. |
 | `look` | `"grey"`, `"grass"` or `"studio"` | The 3D world (below). Default `"grey"`: a dark-grey analysis pitch. `"grass"`: the pitch in the clip's own grass. `"studio"`: the earlier dark-navy dashboard world. The editor's Look picker on each 3D moment writes it. |
 | `players` | `"solid"` or `"stick"` | How the players are drawn (below). Default `"solid"`: rigged 3D footballers in their kits. `"stick"`: the earlier stick figures from the tracked skeletons. The editor's Players picker on each 3D moment writes it. |
-| `renderFps` | `30` or `50` | How often this 3D moment is drawn when the edited video renders. Default `30`: a 3D frame is reused across the extra output frames (at a 50 fps source, about 40% fewer 3D draws; the hold cadence is 2,2,1 output frames). `50`: each output frame up to 50 gets its own 3D draw. The output video keeps the clip's own frame rate; the editor preview and `/clips/<id>/3d` are not capped. The editor's 3D fps picker on each 3D moment writes it. |
 | `grass` | `{base, stripe, axis, width, phase}` | Overrides of the grass measured from the footage (below); any field, the rest stays measured. Only the `"grass"` look draws it. Leave it out unless the measured grass is wrong. |
 | `summary` | string (at most 8000 characters) | The director agent's closing words for this entry: what it did and decided, and its answers to the person's notes. Written by the server when an agent run finishes, never by the agent (the brief leaves it out of the entry it shows); the next run replaces it. Nothing draws it; the edited video's notes carry it. |
+| `directed` | `{from, to, brief}` | What the last finished agent run was given: the moment it directed, and a fingerprint of the notes and drawings inside it. Written by the server only; an entry saved through `/scene3d/moment` keeps the one already there, whatever it says itself. It is not part of the story: it only tells whether the notes or drawings changed since, and whether the story still covers the moment. |
 | `transition` | `{fade, fly, out}` | `fade`: seconds of the cross-fade (0.1 to 2, default 0.5). `fly`: seconds of the moves from and back to the broadcast camera (0.3 to 5; default by the move, see Camera). `out`: how the camera returns to the broadcast camera (`fly`, `whip`, `zoom-blur`, `cut`, `dissolve`; default `whip` from behind a goal, else `fly`). |
 
 ### Teams
@@ -469,8 +483,8 @@ With no `look` (or `look: "grey"`) the 3D pitch is a dark-grey analysis pitch: a
 Its graphics, shadows and overlay are the grass look's (below), in neutral tones instead of the grass's faint green.
 An entry written before the grey look existed and without a `look` now draws grey; one that names `"grass"` or `"studio"` keeps it.
 
-In the editor, each 3D moment's panel has a Look picker (Dark grey, Real grass, Studio), a Players picker (Solid, Stick) and a 3D fps picker (30 fps, 50 fps; default 30).
-A pick writes `look`, `players` or `renderFps` into that moment's entry, or into a new entry holding only `from`, `to` and the pick when the moment has none; the preview, `/clips/<id>/3d` and the render follow the look and players, the render follows `renderFps`, and the director agent keeps all of them.
+In the editor, each 3D moment's panel has a Look picker (Dark grey, Real grass, Studio) and a Players picker (Solid, Stick).
+A pick writes `look` or `players` into that moment's entry, or into a new entry holding only `from`, `to` and the pick when the moment has none; the preview, `/clips/<id>/3d` and the render follow it, and the director agent keeps it.
 
 With `look: "grass"` the 3D pitch is real-looking grass in the clip's own colours, so the cross-fade from the broadcast picture reads as the same pitch.
 The colours and the mowing stripes are measured from the footage at the moment's two cross-fades (`shared/clip-grass.ts`, `server/clip-grass.ts`): every grass-coloured pixel inside the calibrated pitch, seen through the broadcast camera the 3D lines up on, is a sample; white lines, kits, crowd and score bug drop out by colour.

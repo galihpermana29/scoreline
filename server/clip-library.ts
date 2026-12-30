@@ -20,6 +20,10 @@
  * with the video, and deleted with it. Notes whose recorded video size no
  * longer matches the edited video (an interrupted rename) are not offered.
  *
+ * The Draft video (ticket scl-hyt.3) is a second edited video at 720p,
+ * `<id>.draft.mp4` with its own notes `<id>.draft.json`: listed, served,
+ * judged out of date and deleted apart from the full-resolution one.
+ *
  * The tracking (ticket scl-99s.1, server/clip-track.ts) is
  * `<id>.tracking.json`, deleted with the clip.
  *
@@ -37,16 +41,19 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import type { Stats } from "node:fs";
-import { readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { copyFile, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { starterEdit, validateClipEdit, type ClipEdit, type EditProblem } from "../shared/clip-edit.js";
-import { agentTextProblems, emptyScene3d, validateScene3d, type Scene3d, type SceneProblem } from "../shared/clip-scene3d.js";
+import { agentTextProblems, emptyScene3d, sceneFor, validateScene3d, type Scene3d, type SceneProblem } from "../shared/clip-scene3d.js";
 import { cleanClipTitle } from "../shared/clip-package.js";
 import type { RenderDocument, RenderInputs } from "../shared/clip-edited-notes.js";
 import { activeFormat } from "../shared/clip-format.js";
+import { RESOLUTIONS, type Resolution } from "../shared/clip-render-options.js";
+import type { ClipTracking } from "../shared/clip-tracking.js";
+import { digestTracking, type TrackingDigest } from "./clip-plan.js";
 import { runProcess, type ClipDescription } from "./recorder.js";
 import { storedZip, zipLength, type ZipEntry } from "./zip.js";
 
@@ -56,9 +63,10 @@ const PACKAGE_ID = /^\d{8}-\d{6}-[A-Za-z0-9]{1,24}-[0-9a-f]{4}$/;
 export const isPackageId = (value: string): boolean => PACKAGE_ID.test(value);
 
 /**
- * A clip's edited video, when one was rendered. `stale`: something it is drawn from changed after the render read it, and
+ * One of a clip's edited videos (full resolution or the draft), when it was rendered. `stale`: something it is drawn from changed after the render read it, and
  * `changed` says what (ticket scl-7rb.24); `notes`: its notes JSON is there; `format`: the frame it was cut to and its pixel size, read from the notes (null for a render made before
- * them, ticket scl-7rb.21).
+ * them, ticket scl-7rb.21); `fps`: its own frame rate; `fps3d`: the rate its 3D moments were drawn at (null without any, or when the
+ * notes do not say).
  */
 export type EditedVideo = {
   sizeBytes: number;
@@ -67,9 +75,16 @@ export type EditedVideo = {
   changed: RenderDocument[];
   notes: boolean;
   format: { ratio: string; width: number; height: number } | null;
+  fps: number | null;
+  fps3d: number | null;
 };
 
-export type LibraryEntry = ClipDescription & { edited: EditedVideo | null };
+/** `edited`: the full-resolution edited video; `draft`: the 720p Draft video. */
+export type LibraryEntry = ClipDescription & { edited: EditedVideo | null; draft: EditedVideo | null };
+
+/** The file name part of each edited video: `<id>.edited.mp4`, `<id>.draft.mp4`. */
+const VIDEO_SUFFIX: Record<Resolution, string> = { full: "edited", draft: "draft" };
+const VIDEO_WORDS: Record<Resolution, string> = { full: "edited video", draft: "draft video" };
 
 export type ClipListing = { clips: LibraryEntry[]; totalBytes: number };
 
@@ -85,12 +100,18 @@ export type EditOutcome =
 
 export type Scene3dOutcome = { kind: "saved"; scene: Scene3d } | { kind: "invalid"; problems: SceneProblem[] } | { kind: "no-clip" };
 
+/** A fingerprint of a document's content. */
+const valueFingerprint = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 32);
+
+/** The version of a 3D scene as its route's `etag` carries it: a save can ask to land only on the one it was made from. */
+export const sceneVersion = (scene: Scene3d): string => `"${valueFingerprint(scene)}"`;
+
 export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } = { ffmpeg: "ffmpeg" }) => {
   const videoPath = (id: string): string => join(libraryDir, `${id}.mp4`);
   const descriptionPath = (id: string): string => join(libraryDir, `${id}.json`);
   const editPath = (id: string): string => join(libraryDir, `${id}.edit.json`);
-  const editedPath = (id: string): string => join(libraryDir, `${id}.edited.mp4`);
-  const editedNotesPath = (id: string): string => join(libraryDir, `${id}.edited.json`);
+  const editedPath = (id: string, resolution: Resolution): string => join(libraryDir, `${id}.${VIDEO_SUFFIX[resolution]}.mp4`);
+  const editedNotesPath = (id: string, resolution: Resolution): string => join(libraryDir, `${id}.${VIDEO_SUFFIX[resolution]}.json`);
   const trackingPath = (id: string): string => join(libraryDir, `${id}.tracking.json`);
   const scene3dPath = (id: string): string => join(libraryDir, `${id}.scene3d.json`);
   /** The ball pass over the whole clip (ticket scl-7rb.21): what the crop frame's Follow ball follows. */
@@ -160,8 +181,23 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     return { scene: emptyScene3d(id), saved: false };
   };
 
+  /** Changes to one clip's 3D scene, one after the other: each reads what the one before it saved. */
+  const sceneTurns = new Map<string, Promise<unknown>>();
+  const inTurn = <T>(id: string, work: () => Promise<T>): Promise<T> => {
+    const mine = (sceneTurns.get(id) ?? Promise.resolve()).then(work);
+    const settled = mine.then(
+      () => undefined,
+      () => undefined,
+    );
+    sceneTurns.set(id, settled);
+    void settled.then(() => {
+      if (sceneTurns.get(id) === settled) sceneTurns.delete(id);
+    });
+    return mine;
+  };
+
   /** Validates against the clip and writes atomically (temp file + rename). */
-  const writeScene3d = async (id: string, value: unknown): Promise<Scene3dOutcome> => {
+  const saveScene3d = async (id: string, value: unknown): Promise<Scene3dOutcome> => {
     const description = await describe(id);
     if (description === null) return { kind: "no-clip" };
     const problems = validateScene3d(value, { clipId: id, durationSeconds: description.clip.durationSeconds });
@@ -173,13 +209,37 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
   };
 
   /**
+   * Saves the whole 3D scene. With `expected` (a `sceneVersion`) only over
+   * that very version: someone else's save in between answers "changed"
+   * instead of being lost under this one.
+   */
+  const writeScene3d = (id: string, value: unknown, expected: string | null = null): Promise<Scene3dOutcome | { kind: "changed" }> =>
+    inTurn(id, async () => {
+      if (expected !== null) {
+        const now = await readScene3d(id);
+        if (now !== null && sceneVersion(now.scene) !== expected) return { kind: "changed" };
+      }
+      return saveScene3d(id, value);
+    });
+
+  /** Reads the 3D scene, changes it and saves it, with no other save in between; null from `change` saves nothing. */
+  const updateScene3d = (id: string, change: (scene: Scene3d) => Scene3d | null): Promise<Scene3dOutcome | { kind: "unchanged" }> =>
+    inTurn(id, async () => {
+      const found = await readScene3d(id);
+      if (found === null) return { kind: "no-clip" };
+      const next = change(found.scene);
+      return next === null ? { kind: "unchanged" } : saveScene3d(id, next);
+    });
+
+  /**
    * Saves one moment entry into the clip's 3D scene (ticket scl-99s.3, the
    * director agent's write): every saved entry overlapping it is replaced,
    * the rest are kept, and the whole document is validated as one. A
    * problem's path names the entry itself (`callouts[2].track`), not its
    * place in the document.
    */
-  const writeScene3dMoment = async (id: string, entry: unknown): Promise<Scene3dOutcome> => {
+  const writeScene3dMoment = (id: string, entry: unknown): Promise<Scene3dOutcome> => inTurn(id, () => saveScene3dMoment(id, entry));
+  const saveScene3dMoment = async (id: string, entry: unknown): Promise<Scene3dOutcome> => {
     const found = await readScene3d(id);
     if (found === null) return { kind: "no-clip" };
     const span =
@@ -191,9 +251,14 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     const words = agentTextProblems(entry);
     if (words.length > 0) return { kind: "invalid", problems: words };
     const kept = found.scene.moments.filter((moment) => moment.to <= span.from + 1e-6 || moment.from >= span.to - 1e-6);
-    const moments = [...kept, entry as Scene3d["moments"][number]].sort((a, b) => a.from - b.from);
-    const at = moments.indexOf(entry as Scene3d["moments"][number]);
-    const outcome = await writeScene3d(id, { ...found.scene, moments });
+    // What the last finished run was given is the server's own record: the entry written here can neither set nor lose it.
+    const { directed: _sent, ...written } = entry as Scene3d["moments"][number];
+    void _sent;
+    const directed = sceneFor(found.scene, span)?.directed;
+    const saved = directed === undefined ? written : { ...written, directed };
+    const moments = [...kept, saved].sort((a, b) => a.from - b.from);
+    const at = moments.indexOf(saved);
+    const outcome = await saveScene3d(id, { ...found.scene, moments });
     if (outcome.kind !== "invalid") return outcome;
     const prefix = `moments[${at}]`;
     return {
@@ -235,13 +300,11 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     const entries = await readdir(libraryDir, { withFileTypes: true });
     let totalBytes = 0;
     const sizes = new Map<string, number>();
-    const modified = new Map<string, number>();
     for (const entry of entries) {
       if (!entry.isFile()) continue;
       const info = await stat(join(libraryDir, entry.name)).catch(() => null);
       totalBytes += info?.size ?? 0;
       sizes.set(entry.name, info?.size ?? 0);
-      modified.set(entry.name, info?.mtimeMs ?? 0);
     }
     const clips: LibraryEntry[] = [];
     for (const name of sizes.keys()) {
@@ -250,22 +313,8 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
       try {
         const description = JSON.parse(await readFile(descriptionPath(id), "utf8")) as ClipDescription;
         if (typeof description !== "object" || description === null || description.id !== id) continue;
-        const editedName = `${id}.edited.mp4`;
-        const editedAt = modified.get(editedName);
-        const notes = editedAt !== undefined && sizes.has(`${id}.edited.json`) ? await readNotes(id) : null;
-        const changed = editedAt === undefined ? [] : await changedSinceRender(id);
-        const edited: EditedVideo | null =
-          editedAt === undefined
-            ? null
-            : {
-                sizeBytes: sizes.get(editedName) ?? 0,
-                renderedAt: new Date(editedAt).toISOString(),
-                stale: changed.length > 0,
-                changed,
-                notes: notes !== null,
-                format: notes === null ? null : notesFormat(notes.text),
-              };
-        clips.push({ ...description, sizeBytes: sizes.get(`${id}.mp4`) ?? description.sizeBytes, edited });
+        const videos = await editedVideos(id);
+        clips.push({ ...description, sizeBytes: sizes.get(`${id}.mp4`) ?? description.sizeBytes, edited: videos.full, draft: videos.draft });
       } catch {
         // A description that does not parse is not a package the screen can show.
       }
@@ -288,7 +337,24 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     fingerprints.set(file, { key, hash });
     return hash;
   };
-  const valueFingerprint = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 32);
+
+  const digests = new Map<string, { hash: string; digest: TrackingDigest | null }>();
+  /** What the planner and the output timeline read of the clip's tracking; null when it was never tracked (or does not read). */
+  const trackingDigest = async (id: string): Promise<TrackingDigest | null> => {
+    const file = trackingPath(id);
+    const hash = await fileFingerprint(file);
+    if (hash === null) return null;
+    const known = digests.get(id);
+    if (known?.hash === hash) return known.digest;
+    let digest: TrackingDigest | null = null;
+    try {
+      digest = digestTracking(JSON.parse(await readFile(file, "utf8")) as ClipTracking);
+    } catch {
+      // Not a tracking: as if there were none.
+    }
+    digests.set(id, { hash, digest });
+    return digest;
+  };
 
   /** Which documents a render of this clip edit reads: the 3D scene and the tracking only draw 3D moments, the ball pass only moves a crop frame that follows the ball. */
   const documentsOf = (edit: ClipEdit): Record<RenderDocument, boolean> => {
@@ -315,19 +381,14 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
   };
 
   /**
-   * The documents that changed since the edited video was drawn from them;
-   * empty when it is up to date (or there is none). An edited video without
-   * recorded inputs (rendered before ticket scl-7rb.24, or whose notes could
-   * not be written) is judged by the files' times instead.
+   * The documents that changed since an edited video was drawn from them;
+   * empty when it is up to date. `now`: what a render would read right now;
+   * `drawn`: what this video's render read. An edited video without recorded
+   * inputs (rendered before ticket scl-7rb.24, or whose notes could not be
+   * written) is judged by the files' times instead.
    */
-  const changedSinceRender = async (id: string): Promise<RenderDocument[]> => {
-    const video = await stat(editedPath(id)).catch(() => null);
-    if (video === null) return [];
-    const now = await renderInputs(id);
-    if (now === null) return [];
+  const changedSince = async (id: string, video: Stats, now: RenderInputs, drawn: RenderInputs | null): Promise<RenderDocument[]> => {
     const names: RenderDocument[] = ["edit", "scene3d", "tracking", "ballPass"];
-    const notes = await readNotes(id);
-    const drawn = notes === null ? null : ((JSON.parse(notes.text) as { inputs?: RenderInputs | null }).inputs ?? null);
     if (drawn !== null) return names.filter((name) => (drawn[name] ?? null) !== now[name]);
     const files: Record<RenderDocument, string> = { edit: editPath(id), scene3d: scene3dPath(id), tracking: trackingPath(id), ballPass: ballPassPath(id) };
     const found = await readEdit(id);
@@ -335,6 +396,32 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     const used = documentsOf(found.edit);
     const times = await Promise.all(names.map((name) => (used[name] ? stat(files[name]).then((info) => info.mtimeMs, () => 0) : 0)));
     return names.filter((_, index) => (times[index] ?? 0) > video.mtimeMs);
+  };
+
+  /** Both edited videos of a clip as they are now, each null when it was never rendered. */
+  const editedVideos = async (id: string): Promise<Record<Resolution, EditedVideo | null>> => {
+    const files = await Promise.all(RESOLUTIONS.map((resolution) => stat(editedPath(id, resolution)).catch(() => null)));
+    const videos: Record<Resolution, EditedVideo | null> = { full: null, draft: null };
+    if (files.every((file) => file === null)) return videos;
+    const now = await renderInputs(id);
+    for (const [index, resolution] of RESOLUTIONS.entries()) {
+      const file = files[index] ?? null;
+      if (file === null || !file.isFile()) continue;
+      const notes = await readNotes(id, resolution);
+      const said = notes === null ? null : (JSON.parse(notes.text) as { inputs?: RenderInputs | null; video?: { fps?: unknown; fps3d?: unknown } });
+      const changed = now === null ? [] : await changedSince(id, file, now, said?.inputs ?? null);
+      videos[resolution] = {
+        sizeBytes: file.size,
+        renderedAt: file.mtime.toISOString(),
+        stale: changed.length > 0,
+        changed,
+        notes: notes !== null,
+        format: notes === null ? null : notesFormat(notes.text),
+        fps: typeof said?.video?.fps === "number" ? said.video.fps : null,
+        fps3d: typeof said?.video?.fps3d === "number" ? said.video.fps3d : null,
+      };
+    }
+    return videos;
   };
 
   /** The format the notes report for their video (`video.format.ratio`, `video.width`, `video.height`). */
@@ -349,12 +436,12 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
   };
 
   /**
-   * The edited video's notes as text, or null when there are none or they
+   * An edited video's notes as text, or null when there are none or they
    * do not belong to the edited video on disk (their recorded size differs:
    * a render that died between its two renames).
    */
-  const readNotes = async (id: string): Promise<{ text: string; video: Stats } | null> => {
-    const [text, video] = await Promise.all([readFile(editedNotesPath(id), "utf8").catch(() => null), stat(editedPath(id)).catch(() => null)]);
+  const readNotes = async (id: string, resolution: Resolution): Promise<{ text: string; video: Stats } | null> => {
+    const [text, video] = await Promise.all([readFile(editedNotesPath(id, resolution), "utf8").catch(() => null), stat(editedPath(id, resolution)).catch(() => null)]);
     if (text === null || video === null) return null;
     try {
       const parsed = JSON.parse(text) as { video?: { sizeBytes?: unknown } };
@@ -383,10 +470,18 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     return next;
   };
 
-  /** Removes every file of a package (video, description, edit, edited video and its notes, tracking, 3D scene, ball pass); false when none existed. */
+  /** Removes every file of a package (video, description, edit, both edited videos and their notes, tracking, 3D scene, ball pass); false when none existed. */
   const remove = async (id: string): Promise<boolean> => {
     const gone = await Promise.all(
-      [videoPath(id), descriptionPath(id), editPath(id), editedPath(id), editedNotesPath(id), trackingPath(id), scene3dPath(id), ballPassPath(id)].map((file) =>
+      [
+        videoPath(id),
+        descriptionPath(id),
+        editPath(id),
+        ...RESOLUTIONS.flatMap((resolution) => [editedPath(id, resolution), editedNotesPath(id, resolution)]),
+        trackingPath(id),
+        scene3dPath(id),
+        ballPassPath(id),
+      ].map((file) =>
         unlink(file).then(
           () => true,
           (error: NodeJS.ErrnoException) => {
@@ -399,10 +494,10 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     return gone.some(Boolean);
   };
 
-  /** Removes a clip's edited video and its notes (the clip and its edit stay); false when there was no edited video. */
-  const removeEdited = async (id: string): Promise<boolean> => {
+  /** Removes one of a clip's edited videos and its notes (the clip, its edit and the other video stay); false when there was none. */
+  const removeEdited = async (id: string, resolution: Resolution): Promise<boolean> => {
     const [video] = await Promise.all(
-      [editedPath(id), editedNotesPath(id)].map((file) =>
+      [editedPath(id, resolution), editedNotesPath(id, resolution)].map((file) =>
         unlink(file).then(
           () => true,
           (error: NodeJS.ErrnoException) => {
@@ -415,14 +510,36 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     return video === true;
   };
 
-  /** Answers the edited video's notes JSON (`filename`: as an attachment), or 404 when there are none. */
-  const serveNotes = async (req: IncomingMessage, res: ServerResponse, id: string, filename: string | null): Promise<void> => {
-    const text = (await readNotes(id))?.text ?? null;
+  /**
+   * Takes over what a run made in its snapshot (ticket scl-hyt.5), a folder
+   * of this library's layout on the same disk: the tracking as a copy (the
+   * run still reads its own), written as a hidden part file and renamed into
+   * place unless `wanted` says the run ended meanwhile.
+   */
+  const adoptTracking = async (from: string, id: string, wanted: () => boolean): Promise<void> => {
+    const part = join(libraryDir, `.${id}.tracking.run.part`);
+    try {
+      await copyFile(from, part);
+      if (wanted()) await rename(part, trackingPath(id));
+    } finally {
+      await unlink(part).catch(() => undefined);
+    }
+  };
+
+  /** The same for an edited video and its notes, moved here: the video first, and never beside the previous video's notes. */
+  const adoptEdited = async (from: { video: string; notes: string }, id: string, resolution: Resolution): Promise<void> => {
+    await rename(from.video, editedPath(id, resolution));
+    await rename(from.notes, editedNotesPath(id, resolution)).catch(() => unlink(editedNotesPath(id, resolution)).catch(() => undefined));
+  };
+
+  /** Answers an edited video's notes JSON (`filename`: as an attachment), or 404 when there are none. */
+  const serveNotes = async (req: IncomingMessage, res: ServerResponse, id: string, resolution: Resolution, filename: string | null): Promise<void> => {
+    const text = (await readNotes(id, resolution))?.text ?? null;
     res.setHeader("cache-control", "no-store");
     if (text === null) {
       res.statusCode = 404;
       res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ message: "This clip's edited video has no notes; render it again to write them." }));
+      res.end(JSON.stringify({ message: `This clip's ${VIDEO_WORDS[resolution]} has no notes; render it again to write them.` }));
       return;
     }
     const body = Buffer.from(text, "utf8");
@@ -434,22 +551,22 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
   };
 
   /**
-   * Answers one `.zip` holding the edited video and its notes, named
+   * Answers one `.zip` holding an edited video and its notes, named
    * `<base>.mp4` and `<base>.json` inside (store-only: the video is already
    * compressed), as an attachment `<base>.zip`; 404 without notes.
    */
-  const serveNotesZip = async (req: IncomingMessage, res: ServerResponse, id: string, base: string): Promise<void> => {
-    const found = await readNotes(id);
+  const serveNotesZip = async (req: IncomingMessage, res: ServerResponse, id: string, resolution: Resolution, base: string): Promise<void> => {
+    const found = await readNotes(id, resolution);
     res.setHeader("cache-control", "no-store");
     if (found === null) {
       res.statusCode = 404;
       res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ message: "This clip's edited video has no notes; render it again to write them." }));
+      res.end(JSON.stringify({ message: `This clip's ${VIDEO_WORDS[resolution]} has no notes; render it again to write them.` }));
       return;
     }
     const { text, video } = found;
     // Opened now, so a render that renames a new video into place meanwhile does not change what this zip sends.
-    const videoStream = createReadStream(editedPath(id));
+    const videoStream = createReadStream(editedPath(id, resolution));
     const entries: ZipEntry[] = [
       { name: `${base}.mp4`, size: video.size, modified: video.mtime, open: () => videoStream },
       { name: `${base}.json`, size: Buffer.byteLength(text, "utf8"), modified: video.mtime, open: () => Readable.from([Buffer.from(text, "utf8")]) },
@@ -470,7 +587,7 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
   };
 
   /**
-   * Streams a clip's `.mp4` (or, with `which: "edited"`, its edited video),
+   * Streams a clip's `.mp4` (or, with `which` a resolution, that edited video),
    * honouring a single `Range: bytes=` request with 206 (seeking) and
    * answering 416 to an unsatisfiable one. `filename` makes it an attachment
    * (save to device) under that readable name.
@@ -480,14 +597,14 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     res: ServerResponse,
     id: string,
     filename: string | null,
-    which: "clip" | "edited" = "clip",
+    which: "clip" | Resolution = "clip",
   ): Promise<void> => {
-    const file = which === "edited" ? editedPath(id) : videoPath(id);
+    const file = which === "clip" ? videoPath(id) : editedPath(id, which);
     const info = await stat(file).catch(() => null);
     if (info === null || !info.isFile()) {
       res.statusCode = 404;
       res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ message: which === "edited" ? "This clip has no edited video." : "No such clip." }));
+      res.end(JSON.stringify({ message: which === "clip" ? "No such clip." : `This clip has no ${VIDEO_WORDS[which]}.` }));
       return;
     }
     const size = info.size;
@@ -537,17 +654,21 @@ export const createClipLibrary = (libraryDir: string, tools: { ffmpeg: string } 
     writeEdit,
     readScene3d,
     writeScene3d,
+    updateScene3d,
     writeScene3dMoment,
+    adoptTracking,
+    adoptEdited,
     frame,
     videoPath,
     editPath,
     editedPath,
     editedNotesPath,
     trackingPath,
+    trackingDigest,
     scene3dPath,
     ballPassPath,
     renderInputs,
-    changedSinceRender,
+    editedVideos,
   };
 };
 

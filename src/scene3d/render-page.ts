@@ -2,7 +2,7 @@ import type { ClipEdit } from "../../shared/clip-edit";
 import type { Scene3d } from "../../shared/clip-scene3d";
 import { buildTimeline, momentAtOutput, type Timeline } from "../../shared/clip-timeline";
 import type { GrassLook } from "../../shared/clip-grass";
-import type { ClipTracking } from "../../shared/clip-tracking";
+import type { ClipTracking, TimeRange } from "../../shared/clip-tracking";
 import { Moments3d, type ClipLook, type MomentFrame } from "./runtime";
 import { ensurePlayerModel } from "./players";
 import { ensureSceneFont, Scene3dView } from "./view";
@@ -24,6 +24,8 @@ type OpenArgs = {
   output?: { width: number; height: number };
   edit: ClipEdit;
   scene: Scene3d | null;
+  /** The stretches with a measured pitch camera (the timeline plays a moment without one as footage). */
+  cameras: TimeRange[];
   /** `frame`: a cropped format's crop frame at the moment's ends (ticket scl-7rb.21), drawn natively at the output's ratio. */
   slices: { from: number; to: number; tracking: ClipTracking | null; grass: GrassLook | null; frame?: MomentFrame | null }[];
 };
@@ -50,13 +52,13 @@ const api = {
     view = new Scene3dView(output.width, output.height);
     document.body.replaceChildren(view.canvas);
     moments = new Moments3d(args.look);
-    moments.setDocs(args.edit, args.scene);
+    timeline = buildTimeline(args.edit, args.scene, args.cameras);
+    moments.setDocs(args.edit, args.scene, timeline);
     for (const slice of args.slices) {
       moments.setTracking(slice.from, slice.to, slice.tracking);
       moments.setGrass(slice.from, slice.to, slice.grass);
       moments.setFrame(slice.from, slice.to, slice.frame ?? null);
     }
-    timeline = buildTimeline(args.edit, args.scene);
     return { ok: true, duration: timeline.duration };
   },
   frame(output: number): FrameAnswer {

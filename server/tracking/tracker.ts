@@ -127,7 +127,7 @@ const medianLab = (colours: Lab[]): Lab | null => {
  * Maximum-weight assignment (Hungarian) over an n x m weight matrix of
  * non-negative similarities; pairs with weight <= 0 are left unmatched.
  */
-const assignMax = (weights: number[][]): { row: number; col: number; weight: number }[] => {
+export const assignMax = (weights: number[][]): { row: number; col: number; weight: number }[] => {
   const rows = weights.length;
   if (rows === 0) return [];
   const cols = weights[0]!.length;

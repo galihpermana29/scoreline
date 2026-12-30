@@ -3,7 +3,8 @@ import { groundTarget, orbitAngleOf, poseFromOrbit, type Orbit } from "../../sha
 import type { Scene3d } from "../../shared/clip-scene3d";
 import { buildTimeline, momentAtOutput } from "../../shared/clip-timeline";
 import { fetchClipEdit } from "../api/clipEdit";
-import { clipTitle, listClips } from "../api/clips";
+import { clipTitle, fetchPlan, listClips } from "../api/clips";
+import type { ClipPlan } from "../../shared/clip-plan";
 import { fetchGrass, fetchScene3d, fetchTrackingSlice } from "../api/scene3d";
 import { Icon } from "../components/icons";
 import { Notice } from "../components/ui";
@@ -23,14 +24,14 @@ import { ensurePlayerModel } from "../scene3d/players";
  * The inset stays black here: this view has no footage. Desktop only.
  */
 
-type Loaded = { title: string; width: number; height: number; fps: number; channel: string; edit: Awaited<ReturnType<typeof fetchClipEdit>>; scene: Scene3d };
+type Loaded = { title: string; width: number; height: number; fps: number; channel: string; edit: Awaited<ReturnType<typeof fetchClipEdit>>; scene: Scene3d; plan: ClipPlan };
 
 export const Clip3dScreen = ({ id, phone, tv }: { id: string; phone: boolean; tv: boolean }) => {
   const desktop = !phone && !tv;
   const back = { label: "Back to the editor", onClick: () => navigate(browsePath({ kind: "clip-edit", id })) };
   const { state, reload } = useAsync(`clip-3d:${id}:${desktop ? "load" : "skip"}`, async (): Promise<Loaded | null> => {
     if (!desktop) return null;
-    const [listing, edit, scene] = await Promise.all([listClips(), fetchClipEdit(id), fetchScene3d(id)]);
+    const [listing, edit, scene, plan] = await Promise.all([listClips(), fetchClipEdit(id), fetchScene3d(id), fetchPlan(id)]);
     const clip = listing.clips.find((candidate) => candidate.id === id);
     if (clip === undefined) throw new Error("This clip is no longer in the library.");
     return {
@@ -41,6 +42,7 @@ export const Clip3dScreen = ({ id, phone, tv }: { id: string; phone: boolean; tv
       channel: clip.channel.label ?? "clip",
       edit,
       scene,
+      plan,
     };
   });
   if (!desktop)
@@ -64,7 +66,7 @@ export const Clip3dScreen = ({ id, phone, tv }: { id: string; phone: boolean; tv
 };
 
 const Viewer = ({ id, loaded }: { id: string; loaded: Loaded }) => {
-  const timeline = useMemo(() => buildTimeline(loaded.edit, loaded.scene), [loaded]);
+  const timeline = useMemo(() => buildTimeline(loaded.edit, loaded.scene, loaded.plan.cameras), [loaded]);
   const pieces = timeline.pieces.flatMap((piece) => (piece.kind === "3d" ? [piece] : []));
   const [index, setIndex] = useState(0);
   const piece = pieces[Math.min(index, pieces.length - 1)];
@@ -80,8 +82,8 @@ const Viewer = ({ id, loaded }: { id: string; loaded: Loaded }) => {
   const [sliceTick, setSliceTick] = useState(0);
 
   useEffect(() => {
-    moments.setDocs(loaded.edit, loaded.scene);
-  }, [moments, loaded]);
+    moments.setDocs(loaded.edit, loaded.scene, timeline);
+  }, [moments, loaded, timeline]);
   useEffect(() => {
     void ensureSceneFont().then(() => setFontReady(true));
     // The rig loads once; redraw when it lands so the stick figures give way to the solid players.
@@ -193,8 +195,12 @@ const Viewer = ({ id, loaded }: { id: string; loaded: Loaded }) => {
       <div className="screen-padded">
         <Notice
           icon="🧊"
-          title="No 3D moment in this clip edit"
-          body="Mark a 3D moment in the editor (the 3 key, or 3D moment under Add at the playhead), then open this viewer again."
+          title={loaded.plan.moments.length > 0 ? "Nothing plays in 3D yet" : "No 3D moment in this clip edit"}
+          body={
+            loaded.plan.moments.length > 0
+              ? "This clip's 3D moments play as footage until they are tracked with a pitch calibration. The editor's Render dialog lists what each one needs."
+              : "Mark a 3D moment in the editor (the 3 key, or 3D moment under Add at the playhead), then open this viewer again."
+          }
           action={{ label: "Back to the editor", onClick: () => navigate(browsePath({ kind: "clip-edit", id })) }}
         />
       </div>

@@ -11,24 +11,28 @@ import type { ClipTracking } from "../../shared/clip-tracking";
 
 const clipUrl = (id: string, rest: string): string => `/api/clips/${encodeURIComponent(id)}/${rest}`;
 
-/** The clip's 3D scene (an empty one when none was saved). */
-export const fetchScene3d = async (id: string): Promise<Scene3d> => {
+/** The clip's 3D scene (an empty one when none was saved) and its version, for a save that must not overwrite a newer one. */
+export const fetchScene3dVersion = async (id: string): Promise<{ scene: Scene3d; version: string | null }> => {
   const response = await fetch(clipUrl(id, "scene3d"), { cache: "no-store" });
   if (!response.ok) throw new Error(`The clip library answered ${response.status}.`);
-  return (await response.json()) as Scene3d;
+  return { scene: (await response.json()) as Scene3d, version: response.headers.get("etag") };
 };
 
-export type Scene3dSave = { kind: "saved" } | { kind: "invalid"; problems: SceneProblem[] } | { kind: "failed"; message: string };
+export const fetchScene3d = async (id: string): Promise<Scene3d> => (await fetchScene3dVersion(id)).scene;
 
-export const saveScene3d = async (scene: Scene3d): Promise<Scene3dSave> => {
+/** `changed`: someone else (the agent) saved the scene since `version` was read; nothing was written. */
+export type Scene3dSave = { kind: "saved" } | { kind: "changed" } | { kind: "invalid"; problems: SceneProblem[] } | { kind: "failed"; message: string };
+
+export const saveScene3d = async (scene: Scene3d, version: string | null = null): Promise<Scene3dSave> => {
   try {
     const response = await fetch(clipUrl(scene.clipId, "scene3d"), {
       method: "PUT",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...(version === null ? {} : { "if-match": version }) },
       body: JSON.stringify(scene),
       cache: "no-store",
     });
     if (response.ok) return { kind: "saved" };
+    if (response.status === 412) return { kind: "changed" };
     if (response.status === 422) {
       const body = (await response.json().catch(() => ({}))) as { problems?: SceneProblem[] };
       return { kind: "invalid", problems: Array.isArray(body.problems) ? body.problems : [] };
@@ -66,7 +70,7 @@ export type TrackWhere = "server" | "mac";
 export type TrackStatus =
   | { state: "idle" }
   | { state: "running"; progress: number; stage: string; startedAt: string; range: TrackRange | null; where: TrackWhere }
-  | { state: "done"; trackedAt: string; seconds: number | null; stale: boolean; ranges: TrackRange[] | null }
+  | { state: "done"; trackedAt: string; seconds: number | null; ranges: TrackRange[] | null }
   | { state: "failed"; message: string; finishedAt: string; where: TrackWhere };
 
 /** Whether a Mac track worker is connected to the server right now, and its machine name. */
@@ -101,17 +105,6 @@ export const startTrack = async (
 export const stopTrack = async (id: string): Promise<void> => {
   const response = await fetch(clipUrl(id, "track"), { method: "DELETE", cache: "no-store" });
   if (!response.ok) throw new Error(`The clip library answered ${response.status}.`);
-};
-
-/** Whether a tracking covers the whole of [from, to]. */
-export const tracksCover = (ranges: TrackRange[] | null, from: number, to: number): boolean => {
-  if (ranges === null) return true;
-  let reached = from;
-  for (const range of [...ranges].sort((a, b) => a.from - b.from)) {
-    if (range.from > reached + 0.05) break;
-    reached = Math.max(reached, range.to);
-  }
-  return reached >= to - 0.05;
 };
 
 /** The director agent's run for one 3D moment (server/clip-direct.ts, docs/clip-3d-director.md). */

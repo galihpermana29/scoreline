@@ -1,5 +1,5 @@
 import { fetchClipEdit } from "../api/clipEdit";
-import { listClips } from "../api/clips";
+import { fetchPlan, listClips } from "../api/clips";
 import { Notice } from "../components/ui";
 import { ClipEditor } from "../editor/ClipEditor";
 import { browsePath, navigate } from "../lib/router";
@@ -15,8 +15,8 @@ export const ClipEditorScreen = ({ id, phone, tv }: { id: string; phone: boolean
   const desktop = !phone && !tv;
   const { state, reload } = useAsync(`clip-edit:${id}:${desktop ? "load" : "skip"}`, async () => {
     if (!desktop) return null;
-    const [listing, edit] = await Promise.all([listClips(), fetchClipEdit(id)]);
-    return { clip: listing.clips.find((candidate) => candidate.id === id) ?? null, edit };
+    const [listing, edit, plan] = await Promise.all([listClips(), fetchClipEdit(id), fetchPlan(id)]);
+    return { clip: listing.clips.find((candidate) => candidate.id === id) ?? null, edit, plan };
   });
 
   if (!desktop) {
@@ -51,7 +51,7 @@ export const ClipEditorScreen = ({ id, phone, tv }: { id: string; phone: boolean
   }
   return (
     <div className="screen ce-screen">
-      <ClipEditor key={id} clip={loaded.clip} initial={loaded.edit} />
+      <ClipEditor key={id} clip={loaded.clip} initial={loaded.edit} initialPlan={loaded.plan} />
     </div>
   );
 };

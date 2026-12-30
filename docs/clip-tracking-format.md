@@ -15,7 +15,7 @@ The tracking runs on the self-hosted server (it needs ffmpeg, the ONNX runtime a
 | Request | Answer |
 |---|---|
 | `POST /api/clips/<id>/track` | Starts tracking the clip. With a JSON body `{from, to}` (a 3D moment, source seconds) it tracks only that stretch plus two seconds before it (the Ball mode keys a ball kicked that far before the 3D bar) and one second after, and merges it into the clip's tracking (below); a bad range answers 422. 202 with the status. 409 with `{message, clipId, ...status}` while a tracking runs (one at a time across the whole library: it keeps every core busy). 404 when the clip does not exist. |
-| `GET /api/clips/<id>/track` | The status: `{state: "idle"}`, `{state: "running", progress: 0..1, stage, startedAt, range}`, `{state: "done", trackedAt, sizeBytes, seconds, framesPerSecond, stale, ranges}` or `{state: "failed", message, finishedAt}`. `stale` is true when the clip edit was saved after the tracking (its calibrations may have changed: track again). `seconds` and `framesPerSecond` are null after a server restart. |
+| `GET /api/clips/<id>/track` | The status: `{state: "idle"}`, `{state: "running", progress: 0..1, stage, startedAt, range}`, `{state: "done", trackedAt, sizeBytes, seconds, framesPerSecond, ranges}` or `{state: "failed", message, finishedAt}`. Whether a 3D moment must be tracked again is not here: `GET /api/clips/<id>/plan` says so (see "When a moment needs tracking"). `seconds` and `framesPerSecond` are null after a server restart. |
 | `GET /api/clips/<id>/tracking` | The tracking document. 404 when the clip was never tracked. `?from=A&to=B` answers only that stretch plus two seconds before and one after (frames, tracks and ball trimmed to it, frame indices and times unchanged). |
 | `DELETE /api/clips/<id>` | Deletes the clip with all its files, its tracking included (a running tracking of it is stopped). |
 
@@ -72,6 +72,8 @@ The same as the clip edit (`docs/clip-edit-format.md`):
 | `frames` | One entry per analysis frame: its shot and homographies (see "Camera"). |
 | `teams` | The two teams' kit colours: `{"team-a": "#rrggbb", "team-b": "#rrggbb"}` (null when no teams could be told apart). |
 | `tracks` | Every person followed through the clip (see "Tracks"). |
+| `lastTrackId` | The highest track id this clip ever used, written once a stretch was tracked again. An id that no track has any more is never given to someone else. |
+| `renumbered` | `[{track, from, to}]` in source seconds, left out when empty: where the person once measured as `track` is still in the picture but goes by another number, because a stretch was tracked again (see "Tracking a stretch again"). |
 | `ball` | The ball's positions and a note on how much of it was found (see "Ball"). |
 
 ### Shots
@@ -85,6 +87,9 @@ A cut is detected when the picture's colour histogram jumps, or when it jumps le
 `from` and `to` are the source seconds of its first and last analysis frame.
 `anchors` lists the source times of the clip-edit calibrations inside the shot; a shot with none is **uncalibrated**: its frames have no homography and its people no pitch positions.
 Tracks never continue across a cut: the same player after a cut is a new track.
+
+`calibrations` lists every calibration the run could reach when it measured the shot, as `{at, fingerprint, anchors}`: its `at` (null for one without a moment), a fingerprint of its four points, and whether it anchored this shot (`false`: it belongs to another shot).
+A tracking made before 2026-12-30 has none.
 
 ### Camera
 
@@ -117,6 +122,19 @@ How it is measured:
 To get a shot measured, calibrate at least once inside it; on a long pan from one end to the other, calibrate again where the view has moved far.
 A calibration every five seconds or so, wherever markings are in view, keeps the drift between anchors small.
 
+### When a moment needs tracking
+
+`server/clip-plan.ts` decides it for every 3D moment, and `GET /api/clips/<id>/plan` answers it with a reason (`docs/clip-edit-format.md`, "What a render needs").
+
+- **Needed**: the tracked `ranges` do not cover the moment, or a calibration its camera came from was moved, removed or added since.
+  Calibrations are compared by content through the shot's `calibrations`; a tracking without them is compared by their times alone.
+- **Ready** otherwise: notes, drawings, trim, freezes, zoom and format never matter, and neither does a calibration in another shot.
+- **A pitch calibration first**: nothing lies inside the moment's stretch or within 15 s of it (the tracker's own reach), a known cut separates it from the moment, or the moment was tracked with the current calibrations and still has no pitch camera.
+  Tracking it (again) would give nothing.
+
+A moment has **usable tracking** when at least one frame inside it has a pitch camera; out-of-date tracking still counts.
+Without it the moment plays as footage.
+
 ### Tracks
 
 ```json
@@ -133,12 +151,13 @@ A calibration every five seconds or so, wherever markings are in view, keeps the
 
 | Field | Meaning |
 |---|---|
-| `id` | Unique in the document. Stable for as long as the tracker could follow the person; a new id after a long occlusion or a cut. |
+| `id` | Unique in the document. Stable for as long as the tracker could follow the person; a new id after a long occlusion or a cut. Kept when a stretch is tracked again (see "Tracking a stretch again"). |
 | `role` | `"team-a"`, `"team-b"`, `"referee"`, `"keeper"` or `"unknown"`. |
 | `roleConfidence` | The share of the track's frames whose own shirt colour agreed with `role` (0 to 1). |
 | `colour` | The track's median shirt colour. |
-| `shot`, `firstFrame`, `lastFrame` | Where the track lives. |
-| `samples` | One per frame the track covers, in frame order. |
+| `shot` | The shot of the track's first sample. |
+| `firstFrame`, `lastFrame` | Its first and last frame. |
+| `samples` | One per frame the track covers, in frame order. Frames can be missing in between: a player who was not found again in a stretch tracked anew keeps their samples on both sides of it. |
 
 A sample:
 
@@ -152,6 +171,37 @@ A sample:
 | `pitchRaw` | `foot` through the frame's `toPitch`, in metres. Null in uncalibrated frames. |
 | `pitch` | `pitchRaw` smoothed over time (a 5-frame median, then a 7-frame mean, within runs of consecutive calibrated frames): use this one for positions, distances and speeds. |
 | `predicted` | `true` when the person was not detected in this frame and the tracker carried them on its prediction: hidden behind another player, out of the picture, or after the last detection when the shot or the analysed stretch ends first. Predicted samples have a `pitch` like detected ones, so the 3D keeps drawing the person. |
+
+#### Tracking a stretch again
+
+A new run numbers its people from 1, so its tracks are matched to the clip's existing ones before anything old is dropped, and a match keeps the old id (`server/tracking/match.ts`, called where every run is stored, whichever machine measured it).
+The 3D scene then needs no change: it is never written by a Track.
+
+Both runs look at the same pixels, so a person has the same box in both.
+The rules, on the frames of the stretch where both tracks were detected (predicted samples do not count):
+
+| Rule | Value |
+|---|---|
+| A frame agrees when the boxes overlap (intersection over union) by at least | 0.5 |
+| Agreeing frames a match needs | 5 |
+| Share of the shared frames that must agree | 60% |
+| Lead over the next best candidate of either track | 1.5 times its agreeing frames |
+
+- Matches are one-to-one, by the best total over the whole stretch.
+- Tracks the 3D scene joins as one person (`corrections.merge`) are not each other's rivals.
+  When the new run follows that person in one piece, the piece takes the id the scene keeps them under.
+- A matched track keeps the id only while it is that person.
+  From where it sits on somebody else's old boxes for 3 frames or more, one of the two runs swapped two people at a collision, and the boxes cannot say which.
+  That part becomes a track of its own: under the other person's old id when nobody else continues it (the new run joined what the old one kept apart), else under a new id, drawn without a name.
+- Anyone else gets a new id, above every id the clip ever used.
+  An unmatched player is better than a wrong name.
+
+Where an old track's person is still seen under another id (somebody else's box sits on the old one for 3 frames or more, and nobody has the old id there), the merge records the stretch in `renumbered`.
+From the tracks alone that would look the same as a person who left the picture, who is not recorded.
+
+A matched track that also lived outside the stretch is one track again with its new part, unless a cut lies between them; then the part just measured keeps the id.
+
+The players the scene names but the tracking no longer has are listed by `GET /api/clips/<id>/plan` (`docs/clip-scene3d-format.md`, "Missing players").
 
 How it is measured:
 

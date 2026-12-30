@@ -97,7 +97,7 @@ export const toPitchFor = (edit: Pick<ClipEdit, "pitch" | "pitches">, tracking: 
 };
 
 /** Whether a drawing's span reaches into [from, to]; a zero-length drawing counts when its moment is inside. */
-const overlaps = (item: Pick<EditItem, "from" | "to">, range: { from: number; to: number }): boolean =>
+export const drawingInside = (item: Pick<EditItem, "from" | "to">, range: { from: number; to: number }): boolean =>
   item.to - item.from <= 1e-6 ? item.from >= range.from - 1e-6 && item.from <= range.to + 1e-6 : item.from < range.to - 1e-6 && item.to > range.from + 1e-6;
 
 const ellipseOutline = (a: Point, b: Point): Point[] => {
@@ -242,7 +242,7 @@ export const groundDrawings = (
   const drawings: GroundDrawing[] = [];
   const skipped: SkippedDrawing[] = [];
   for (const item of edit.items) {
-    if (!overlaps(item, range)) continue;
+    if (!drawingInside(item, range)) continue;
     const shape = shapeOf(item);
     const note = (item.note ?? "").trim();
     const skip = (reason: string) => skipped.push({ id: item.id, kind: item.kind, from: item.from, to: item.to, reason, note: note === "" ? null : note, noteOnScreen: note !== "" && item.noteOnScreen === true });

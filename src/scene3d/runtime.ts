@@ -8,7 +8,7 @@ import { BALL_LEAD, clampToSurround, framePose, type Arc, type FlightRefusal, ty
 import type { GrassLook } from "../../shared/clip-grass";
 import type { ClipTracking, TrackRole } from "../../shared/clip-tracking";
 import type { Identity } from "../../shared/clip-scene3d";
-import type { Moment } from "../../shared/clip-timeline";
+import type { Moment, Timeline } from "../../shared/clip-timeline";
 
 /**
  * The 3D moments of one clip, ready to draw (ticket scl-99s.2): holds the
@@ -80,8 +80,9 @@ export class Moments3d {
   private edit: Pick<ClipEdit, "camera" | "pitch" | "pitches" | "items" | "time"> | null = null;
   private scene: Scene3d | null = null;
   private readonly slices = new Map<string, ClipTracking | null>();
+  /** The ranges the output timeline plays in 3D, as slice keys. */
+  private shown: string[] = [];
   private trackingList: (ClipTracking | null)[] | null = null;
-  private trackingListTime: ClipEdit["time"] | null = null;
   private readonly grass = new Map<string, GrassLook | null>();
   /** A cropped format's frame per moment (MomentInput.frame); none: the clip's own frame. */
   private readonly frames = new Map<string, MomentFrame>();
@@ -97,7 +98,13 @@ export class Moments3d {
     this.prepared.clear();
   }
 
-  setDocs(edit: Pick<ClipEdit, "camera" | "pitch" | "pitches" | "items" | "time">, scene: Scene3d | null): void {
+  /** `timeline`: the output timeline of the same documents, which says what plays in 3D at all. */
+  setDocs(edit: Pick<ClipEdit, "camera" | "pitch" | "pitches" | "items" | "time">, scene: Scene3d | null, timeline: Timeline): void {
+    const shown = timeline.pieces.flatMap((piece) => (piece.kind === "3d" ? [sliceKey(piece.from, piece.to)] : []));
+    if (shown.join() !== this.shown.join()) {
+      this.shown = shown;
+      this.trackingList = null;
+    }
     if (edit === this.edit && scene === this.scene) return;
     this.edit = edit;
     this.scene = scene;
@@ -133,8 +140,8 @@ export class Moments3d {
   }
 
   /**
-   * The loaded tracking slices of the clip edit's current 3D moments (the
-   * render holds the same ones): the 2D overlay builds pitch-plane shapes
+   * The loaded tracking slices of the moments that play in 3D (the
+   * render holds the same ones; a moment playing as footage lends it none): the 2D overlay builds pitch-plane shapes
    * through their measured cameras (shared/clip-scene.ts).
    */
   /** The tracking slice loaded for a moment's range (null: none yet). */
@@ -143,11 +150,7 @@ export class Moments3d {
   }
 
   trackings(): (ClipTracking | null)[] {
-    const time = this.edit?.time ?? [];
-    if (this.trackingList === null || this.trackingListTime !== time) {
-      this.trackingListTime = time;
-      this.trackingList = time.flatMap((effect) => (effect.kind === "3d" ? [this.slices.get(sliceKey(effect.from, effect.to)) ?? null] : []));
-    }
+    this.trackingList ??= this.shown.map((key) => this.slices.get(key) ?? null);
     return this.trackingList;
   }
 

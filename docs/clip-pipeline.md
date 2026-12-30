@@ -10,7 +10,7 @@ Code shared by the browser and the server lives in `shared/`, server-only code i
 
 ## The Clip library
 
-- A clip is a package of files beside each other in one folder: `<id>.mp4`, `<id>.json`, and optionally `.edit.json`, `.tracking.json`, `.scene3d.json`, `.ballpass.json`, `.edited.mp4`, `.edited.json`.
+- A clip is a package of files beside each other in one folder: `<id>.mp4`, `<id>.json`, and optionally `.edit.json`, `.tracking.json`, `.scene3d.json`, `.ballpass.json`, `.edited.mp4`, `.edited.json`, `.draft.mp4`, `.draft.json`.
 - Package rules and the description file: `shared/clip-package.ts`, `docs/clip-package-format.md`.
 - Listing, serving video, delete, rename, and "out of date" detection: `server/clip-library.ts`.
 - The folder is `SCORELINE_CLIP_LIBRARY` (`/clips` in the container, `/var/lib/scoreline/clips` on the home server, `./clips` on the Mac).
@@ -36,7 +36,8 @@ Code shared by the browser and the server lives in `shared/`, server-only code i
 - Crop to 9:16, 1:1, 4:5: `shared/clip-format.ts`, `src/editor/crop.ts`.
 - Ball mode: `src/editor/ball.ts`, `src/editor/BallPanel.tsx`, the ball model itself `shared/clip-ball.ts`.
 - Camera POVs and the free camera: `src/editor/PovPanel.tsx`, `src/editor/PovCone.tsx`, `src/editor/povs.ts`, `src/editor/freeCamera.ts`.
-- The Render button: `src/editor/RenderControl.tsx`.
+- The one button and its run (Track, the agent and one render from a snapshot): `src/editor/RenderControl.tsx`, `src/editor/RenderDialog.tsx`, `src/editor/RunSteps.tsx`, `src/editor/useRun.ts`; on the server `server/clip-run.ts` and `server/clip-run-merge.ts` (how the agent's story joins edits made meanwhile), types `shared/clip-run.ts`.
+- What each 3D moment and video still needs, and why (one planner for the dialog, the Track panel and the agent): `server/clip-plan.ts`, answer type `shared/clip-plan.ts`.
 
 ## Tracking (where players and the ball come from)
 
@@ -45,12 +46,15 @@ Format: `docs/clip-tracking-format.md`.
 
 | What | Where |
 |---|---|
-| The job, ranges, storing the result | `server/clip-track.ts`, merge of a range into an existing tracking `server/tracking/merge.ts` |
+| The job, ranges, storing the result | `server/clip-track.ts`, merge into an existing tracking `server/tracking/merge.ts` |
+| Players keeping their track number when a stretch is tracked again | `server/tracking/match.ts` |
+| Every place a 3D scene names a track, and the players it names that are missing | `shared/clip-scene3d-tracks.ts`, shown by `src/editor/MissingPlayers.tsx` |
 | One pass over the frames, the order of every step | `server/tracking/pipeline.ts` |
 | Running the models on a frame: 640x640 tiles, score thresholds, the second look | `server/tracking/detect.ts` |
 | Which models, their download URL and SHA-256 | `server/tracking/models.ts` |
 | Keeping ids through a shot: matching, lost tracks, prediction, colour gate, rejoining | `server/tracking/tracker.ts` |
 | Team split by shirt colour | `server/tracking/teams.ts` |
+| Which pitch calibrations reach a stretch, and their fingerprints | `server/tracking/calibrations.ts` |
 | Ball detection inside the tracking | `server/tracking/ball.ts` |
 | The camera, frame by frame, from the pitch lines | `server/tracking/camera.ts`, `server/tracking/geometry.ts` |
 | The ball pass over the whole clip (for Follow ball crops) | `server/tracking/ballpass.ts`, `server/clip-ballpass.ts`, format `docs/clip-ballpass-format.md` |
@@ -99,6 +103,7 @@ Everything below is three.js, the same code in the editor Preview, `/clips/<id>/
 ## The render (the edited video)
 
 - The render: decode, compose each frame, encode, audio rules, colour: `server/clip-render.ts`.
+- What a render can be asked for (full resolution or the 720p draft, the 3D frame rate) and the choices used last: `shared/clip-render-options.ts`.
 - 3D frames from headless Chromium: `server/scene3d-frames.ts`.
 - Render and Track run in their own processes: `server/job-process.ts`, `server/job-worker.ts`.
 - The notes JSON beside the edited video, and the zip: `shared/clip-edited-notes.ts`, `server/zip.ts`, format `docs/clip-edited-notes-format.md`.
@@ -114,4 +119,4 @@ Everything below is three.js, the same code in the editor Preview, `/clips/<id>/
 | A label or chip in 3D is in the way | `src/scene3d/view.ts` |
 | The render differs from the Preview | `server/clip-render.ts`, `server/scene3d-frames.ts` |
 | The agent did something odd | the run's `transcript.jsonl` under `SCORELINE_DIRECTOR_DIR`, then `docs/clip-3d-director.md` |
-| An edited video says "out of date" | `server/clip-library.ts` (`changedSinceRender`) |
+| An edited video says "out of date" | `server/clip-library.ts` (`editedVideos`, `changedSince`) |

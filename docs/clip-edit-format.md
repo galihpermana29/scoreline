@@ -2,7 +2,7 @@
 
 A clip edit is the drawings, zoom, freezes, slow motion, trim and notes laid over one clip of the Clip library.
 It is a JSON document, one per clip, stored next to the clip as `<clip id>.edit.json`.
-Rendering it produces the edited video, stored next to the clip as `<clip id>.edited.mp4`.
+Rendering it produces the edited video, stored next to the clip as `<clip id>.edited.mp4`, or the 720p Draft video, `<clip id>.draft.mp4`.
 The editor in the app reads and writes it, and an agent can write it directly over HTTP without ever opening the app.
 This page is written for that agent: every field, its units, the rules the server checks, and a full example.
 
@@ -24,6 +24,7 @@ There is no authentication: it is a single-user server on a private network.
 | `GET /api/clips/<id>/frame?edit=1&t=<seconds>` or `?edit=1&out=<seconds>` | The same PNG with the saved edit applied: camera, magnifiers and drawings, exactly as the render draws that frame. `t` picks a source time, `out` a time on the edited video (use `out` to see a moment inside a freeze or a slow stretch). `out` without `edit=1` answers 400. Use it to check a document before rendering. |
 | `POST /api/clips/<id>/render` | Starts rendering the saved edit (the starter document when none is saved) into the edited video. 202 with the status; 409 with `{message, ...status}` while this clip is already rendering; 404 when the clip does not exist. |
 | `GET /api/clips/<id>/render` | The render status (see "Rendering"). |
+| `GET /api/clips/<id>/plan` | What each 3D moment and each edited video needs, and why (see "What a render needs"). |
 | `GET /api/clips/<id>/edited` | The edited video (`video/mp4`). Single byte ranges are answered with 206, so players can seek. `?download=<name>` makes it an attachment under that name (sanitised; `<id> edited.mp4` when it is unusable). 404 when it was never rendered. |
 | `DELETE /api/clips/<id>/edited` | Deletes the edited video only; the clip and its edit stay. 409 while a render of this clip runs, 404 when there is none. |
 | `DELETE /api/clips/<id>` | Deletes the clip, its description, its clip edit, its edited video and its tracking (a running render or tracking of it is stopped first). |
@@ -123,6 +124,8 @@ Freezes may (ticket scl-45d.4):
 Documents saved before this rule (which could not hold a freeze at or inside a 3D moment) load and render unchanged.
 Drawings on screen inside a 3D moment are not drawn over the footage there: the 3D draws them on its grass instead, at the same pitch places and for the same times (see "The person's drawings in 3D" in `docs/clip-scene3d-format.md`).
 A 3D moment crossing a trim edge is cut at that edge, and dropped when less than half a second of it is left.
+A 3D moment without usable tracking (no frame inside it has a pitch camera, `docs/clip-tracking-format.md`) plays as footage as a whole, exactly as if it were not marked: freezes inside it hold the footage, and it keeps its sound, zoom, crop and drawings.
+The mark and its story stay saved, and it plays in 3D once it is tracked.
 Its tracking runs per moment: the editor's Track button (or `POST /api/clips/<id>/track` with `{from, to}`) measures the moment plus a second each side.
 
 ### Notes
@@ -385,30 +388,97 @@ An agent writing the document directly gets the same result by setting `from` an
 
 ## Rendering
 
-`POST /api/clips/<id>/render` turns the saved document into `<id>.edited.mp4`, one render per clip at a time.
+`POST /api/clips/<id>/render` turns the saved document into one of the clip's two edited videos, one render per clip at a time.
+The choices belong to the request, not to this document or the 3D scene:
+
+| Body field | Value | Meaning |
+|---|---|---|
+| `resolution` | `"full"` (default) or `"draft"` | `full` makes `<id>.edited.mp4` at the clip's own size (or its format's size, see "Format"). `draft` makes the Draft video `<id>.draft.mp4`, whose short side is 720: 1280x720, or 720x1280 for 9:16. |
+| `fps3d` | `30` or `50` | How often every 3D moment is drawn at most. Left out: the rate that video was last made with, else 50 for full resolution and 30 for a draft. |
+
+A draft is only offered when the full output is larger than 720p on its short side; asking for one otherwise answers 422, and an unknown value 400.
+Each video has its own notes and is replaced only by a render of its own resolution; the clip and the other video are never touched.
+Deleting the clip deletes both.
 `GET /api/clips/<id>/render` answers one of:
 
 | `state` | Other fields |
 |---|---|
 | `idle` | Nothing rendered yet and nothing running. |
-| `running` | `progress` (0 to 1), `startedAt`. |
-| `done` | `renderedAt`, `sizeBytes`, `durationSeconds` (the edited video's length), `renderSeconds` (how long the render took; `durationSeconds` and `renderSeconds` are `null` when the render ran before the server last started), `stale` (`true` when something the video is drawn from changed after the render read it: render again to include the change), `changed` (what did: any of `edit`, `scene3d`, `tracking`, `ballPass`). |
-| `failed` | `message` (ffmpeg's own words, for example a missing encoder), `finishedAt`. The previous edited video, if any, stays in place and is still served; the status goes back to `done` once a render succeeds. |
+| `running` | `resolution`, `progress` (0 to 1), `startedAt`. |
+| `done` | The video rendered last: `resolution`, `renderedAt`, `sizeBytes`, `durationSeconds` (the edited video's length), `renderSeconds` (how long the render took; `durationSeconds` and `renderSeconds` are `null` when the render ran before the server last started), `stale` (`true` when something the video is drawn from changed after the render read it: render again to include the change), `changed` (what did: any of `edit`, `scene3d`, `tracking`, `ballPass`). |
+| `failed` | `resolution`, `message` (ffmpeg's own words, for example a missing encoder), `finishedAt`. The previous edited video, if any, stays in place and is still served; the status goes back to `done` once a render succeeds. |
+
+Every answer also carries `videos` (`{full, draft}`, each null or what `GET /api/clips` lists for it) and `options`, what the editor's render dialog offers: the `full` and `draft` sizes (`draft` null when there is none to make), the clip's `fps`, `choosesFps3d` (the clip runs above 30 fps and a moment plays in 3D, so the 3D rate changes something) and `last`, the resolution rendered last and the 3D rate of each video.
+`last` is read from the videos' own notes, so nothing is stored apart and every browser opens on the same choices.
 
 Out of date (`stale`) is decided by content, not by time: before a render reads anything it fingerprints the clip edit, and, when the edit has a 3D moment, the 3D scene and the tracking, and, when the frame follows the ball, the ball pass.
 The fingerprints are stored in the edited video's notes (`inputs`, `docs/clip-edited-notes-format.md`), so a save made while the render runs counts as a change, and saving the same content again does not.
 An edited video without them (rendered before they existed, or whose notes could not be written) is compared by file times.
-`GET /api/clips` carries the same `edited.stale` and `edited.changed` per clip, plus `rendering` (0 to 1 while its render runs, else `null`); the Clips screen marks such a video "out of date" on its card and in its player, with a Render again button.
+`GET /api/clips` lists the two videos apart, `edited` and `draft`, each null or with its `sizeBytes`, `renderedAt`, `stale`, `changed`, `notes`, `format` (ratio and size), `fps` and `fps3d`, plus `rendering` (`{resolution, progress}` while a render runs, else `null`); the Clips screen lists the draft as its own item and marks an out-of-date video on its card and in its player, with a Render again button.
 
-The edited video is H.264 (yuv420p, BT.709 tags for HD clips) at the clip's own size (or its format's size, see "Format") and frame rate, with AAC sound, and its length is exactly the output timeline's.
+### What a render needs
+
+`GET /api/clips/<id>/plan` answers what the editor's render dialog shows, judged by one planner on the server (`server/clip-plan.ts`) from the saved documents: `{moments, render, cameras}`.
+Every step is `{state, reason}`: `ready`, `needed`, `optional` (worth running again, what is there still works) or `blocked` (cannot run without a pitch calibration).
+
+- `moments`: each 3D moment in time order, with `from`, `to`, `shows` (`3d`, `footage` or `outside` the trim) and three steps.
+  `calibration` is `needed` when no pitch calibration reaches the moment.
+  `tracking` follows "When a moment needs tracking" in `docs/clip-tracking-format.md`.
+  `direction` is `needed` without a story, which is anything in the scene entry a person does not set in the editor (its range, look, players, shots, identities, ball, overlays and grass).
+  It is `optional` when the notes or drawings changed since the agent ran, or when the story does not cover the whole moment.
+  `missing` lists the players its story names that the tracking does not have ("Missing players" in `docs/clip-scene3d-format.md`).
+- `render`: `full` and `draft` (null without a draft), each with a step for a 3D rate of `30` and of `50`.
+  A render is needed when the video was never made, is out of date, was drawn at another 3D rate, or when a moment above still needs a step.
+- `cameras`: the stretches with a measured pitch camera, which decide what plays in 3D.
+
+A render never waits for these steps: it draws the clip as it is.
+The editor's button starts a run instead, which does them first.
+
+### The run
+
+`POST /api/clips/<id>/run` does the ticked steps one after the other, without anyone waiting beside it (`server/clip-run.ts`): Track and the director agent for each moment in time order, then one render.
+
+```json
+{ "moments": [{ "from": 31.4, "to": 34.4, "track": true, "direct": true }], "render": { "resolution": "draft", "fps3d": 30 }, "where": "mac" }
+```
+
+`moments` names 3D moments of the saved clip edit, `render` is `null` to leave the video out, and `where` (`server` or `mac`) is where every Track of the run runs.
+It does exactly these steps and never adds one.
+It answers 202 with `{run}`, 409 while anything else works on the clip, 422 when the request does not fit the saved clip, and 503 without the Mac or the agent it needs.
+While it goes, a manual Track, Ask the agent, a render and a second Start on that clip answer 409; saving the clip edit and the 3D scene stays open.
+Track and the agent each run for one clip at a time: a run waits for another clip's and says so in the step's `stage`.
+
+`GET /api/clips/<id>/run` answers `{run}`, the clip's run or its last ended one (null without): `state` (`running`, `done`, `failed`, `stopped` or `interrupted`), `message` (why it ended early), and `steps`, each with its `kind`, `moment`, `state`, `progress`, `stage`, `note` and `warning`.
+`DELETE` stops it: it reads as `stopping` until the active step's process is gone.
+
+- **Snapshot.** Start copies the clip's documents into `<library>/.runs/<run id>/`, with the video linked in, and every step reads that.
+  Edits made during the run are not in its video; the video carries the snapshot's fingerprints, so they show as changes afterwards.
+- **Agent.** It works on `/api/runs/<run id>/api/clips/<id>/...`, the same routes over the snapshot, and never reaches the live clip. Those answer 410 once the run is over.
+- **Results** are saved to the live clip after each step: the tracking as it is, the video moved into place, and the agent's story merged with what the person changed since Start.
+  The merge goes by fixed groups: camera (`shots`, `camera`, `shotsBy`), ball (`corrections.ball`, `ballWith`, `ballAir`, `ballBy`), `identities`, `look`, `players`, `grass` and `overlays`.
+  A group the person changed keeps their value whole; everything else is the agent's.
+  A story that does not validate after the merge, or whose moment was deleted, is not saved, and the step carries a `warning`.
+- **No camera found.** When Track finds no pitch camera in a moment, its agent is skipped, the moment plays as footage, and the run goes on.
+- **Ending early.** Any failure ends the run. Finished steps stay saved, no video is replaced, and a result that arrives later is dropped.
+  There is no resume: the next press plans again from the saved documents.
+  A snapshot found at start-up is a run the server was stopped in: it reads as `interrupted` and the snapshot is removed.
+- Deleting the clip stops its run first.
+
+The edited video is H.264 (yuv420p, BT.709 tags for HD clips) at the size above and always at the clip's own frame rate, with AAC sound, and its length is exactly the output timeline's.
 Frames are drawn by the same scene code as the editor (`shared/clip-scene.ts`) and rasterised on the server; the font is the same Barlow SemiBold.
 A 42-second 720p60 clip with every kind of drawing renders in about 30 seconds on an Apple M4.
 
 3D moments are drawn by the app's own 3D page (`/scene3d.html`, the same drawing as the editor's stage) in headless Chromium, one frame at a time, and stitched into the same encode: the 3D picture replaces the footage, cross-fades over it at the moment's edges, and gets the moment's footage pasted into its inset.
 The Chromium is the newest one Playwright cached (`~/Library/Caches/ms-playwright` or `~/.cache/ms-playwright`, or `PLAYWRIGHT_BROWSERS_PATH`); `SCORELINE_CHROMIUM` names another executable.
 It draws with SwiftShader (software WebGL), so the same document renders the same frames every time.
-Each 3D moment's scene entry `renderFps` (`30` or `50`, default `30`) caps how often the browser draws the 3D picture. The edited video still keeps the clip's own frame rate: at 30 fps a drawn 3D frame is held across the extra output frames (at a 50 fps source the hold cadence is 2,2,1), while at 50 fps every output frame up to 50 gets its own 3D draw. It changes render time and motion smoothness, not the output frame rate.
+The request's `fps3d` caps how often the browser draws the 3D picture, one rate for every 3D moment.
+The edited video still keeps the clip's own frame rate: at 30 a drawn 3D frame is held across the extra output frames (at a 50 fps source the hold cadence is 2,2,1), while at 50 every output frame up to 50 gets its own 3D draw.
+On a clip of 30 fps or less it changes nothing.
+Scenes saved before this choice may still hold a per-moment `renderFps`; it stays valid and nothing reads it.
 A render with no 3D moment never starts a browser.
+
+A draft is composed at 720p from the start: the footage, the drawings and the 3D page are all drawn at the draft's size, never scaled down from a finished full-size picture.
+The footage is decoded no larger than the draft can show, except with a magnifier, which needs the clip's own pixels.
 
 Every render also writes the edited video's notes, `<id>.edited.json`, beside it: every drawing with its note, the free-standing notes, freezes, slow stretches, zoom keys and each 3D moment (its camera, story and the director agent's summary), all timed in seconds of the edited video and marked as made by the person or the agent.
 They are built from the exact documents the render drew, renamed into place with the video, and deleted with it; the Clips screen saves the video alone or the video plus notes as one zip.

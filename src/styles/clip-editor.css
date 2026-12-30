@@ -252,6 +252,61 @@
   background: #000;
 }
 
+/* Players the story names but the tracking lost (ticket scl-hyt.1): above the stage until resolved. */
+.ce-missing {
+  display: grid;
+  flex: none;
+  gap: 10px;
+  max-height: 132px;
+  padding: 10px 14px;
+  overflow-y: auto;
+  border-bottom: 1px solid color-mix(in srgb, var(--orange) 45%, transparent);
+  background: color-mix(in srgb, var(--orange) 14%, #111113);
+  color: #fff;
+  font: var(--style-footnote);
+  letter-spacing: var(--track-footnote);
+}
+
+.ce-missing-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: #ff9f0a;
+  font: var(--style-footnote-em);
+  font-variant-numeric: tabular-nums;
+}
+
+.ce-missing .ce-mini {
+  flex: none;
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+}
+
+.ce-missing-list {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ce-help .ce-missing-list {
+  margin-bottom: 6px;
+  color: var(--label);
+}
+
+.ce-help .ce-missing-list strong,
+.ce-plan .ce-missing-list strong {
+  color: var(--orange);
+}
+
+.ce-plan .ce-missing-list {
+  margin-top: 8px;
+  font: var(--style-footnote);
+  letter-spacing: var(--track-footnote);
+}
+
 .ce-stage-wrap {
   position: relative;
   display: grid;
@@ -1378,6 +1433,10 @@ kbd {
   .ce-render-watch:hover {
     text-decoration: underline;
   }
+
+  .ce-run-chip:hover {
+    background: var(--fill-hover);
+  }
 }
 
 .ce-render-error {
@@ -1402,6 +1461,271 @@ kbd {
   border-radius: 3px;
   background: var(--label);
   transition: width 0.3s linear;
+}
+
+/* The render dialog (ticket scl-hyt.3): two output cards, then the 3D frame rate. */
+.ce-render-dialog {
+  width: min(520px, calc(100vw - 32px));
+  max-height: calc(100dvh - 48px);
+  overflow-y: auto;
+  outline: none;
+}
+
+/* What each 3D moment needs (ticket scl-hyt.4). */
+.ce-plan {
+  margin-top: 16px;
+}
+
+/* A tick beside what it switches on. */
+.ce-plan-tick {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.ce-plan-tick:has(:disabled) {
+  cursor: default;
+}
+
+.ce-plan-tick input {
+  flex: none;
+  margin: 0;
+  /* On the words' baseline, optically centred on them. */
+  transform: translateY(2px);
+  accent-color: var(--label);
+}
+
+.ce-plan-steps .ce-plan-tick {
+  gap: 6px;
+}
+
+.ce-plan-state.is-run-done {
+  color: var(--label);
+}
+
+.ce-plan-state.is-run-failed {
+  color: var(--red);
+}
+
+.ce-plan-state.is-run-skipped,
+.ce-plan-state.is-run-stopped,
+.ce-run-warning {
+  color: var(--orange);
+}
+
+.ce-plan-reason .ce-render-bar {
+  display: inline-block;
+  margin-right: 8px;
+  vertical-align: middle;
+}
+
+.ce-run-warning {
+  display: block;
+}
+
+/* The run in the top bar: opens its steps. */
+.ce-run-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 8px;
+  background: var(--fill);
+  color: var(--label);
+  font: var(--style-footnote-em);
+  font-variant-numeric: tabular-nums;
+}
+
+.ce-run-chip.is-warning {
+  color: var(--orange);
+}
+
+.ce-run-chip.is-error {
+  color: var(--red);
+}
+
+/* Start stays in reach however many moments the list holds. */
+.ce-render-dialog .clip-confirm-actions {
+  position: sticky;
+  bottom: -22px;
+  margin: 0 -22px -22px;
+  padding: 18px 22px 22px;
+  background: inherit;
+}
+
+.ce-plan h3 {
+  margin: 0 0 8px;
+  color: var(--label-2);
+  font: var(--style-footnote-em);
+  letter-spacing: var(--track-footnote);
+}
+
+.ce-plan ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ce-plan-moments {
+  display: grid;
+  gap: 8px;
+}
+
+.ce-plan-moment {
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--fill);
+}
+
+.ce-plan-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--label-2);
+  font: var(--style-footnote);
+  letter-spacing: var(--track-footnote);
+  font-variant-numeric: tabular-nums;
+}
+
+.ce-plan-head strong {
+  color: var(--label);
+  font: var(--style-subhead-em);
+  letter-spacing: var(--track-subhead);
+}
+
+.ce-plan-head .is-footage {
+  color: var(--orange);
+}
+
+.ce-plan-steps {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px !important;
+}
+
+.ce-plan-steps > li {
+  display: grid;
+  grid-template-columns: 62px 82px 1fr;
+  align-items: baseline;
+  gap: 8px;
+  font: var(--style-footnote);
+  letter-spacing: var(--track-footnote);
+}
+
+.ce-plan-name {
+  color: var(--label);
+}
+
+.ce-plan-state {
+  color: var(--label-2);
+  font: var(--style-footnote-em);
+}
+
+.ce-plan-state.is-needed {
+  color: var(--orange);
+}
+
+.ce-plan-state.is-optional {
+  color: var(--label);
+}
+
+.ce-plan-reason {
+  color: var(--label-2);
+}
+
+.ce-plan-link {
+  margin-top: 10px;
+  padding: 0;
+  color: var(--label);
+  font: var(--style-footnote-em);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.ce-render-cards {
+  display: flex;
+  gap: 10px;
+  margin-top: 16px;
+}
+
+.ce-render-card {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  border-radius: 14px;
+  background: var(--fill);
+}
+
+.ce-render-card.is-on {
+  background: var(--fill-strong);
+  box-shadow: inset 0 0 0 2px var(--label);
+}
+
+.ce-render-card > button {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  min-height: 116px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 12px 14px 38px;
+  border-radius: 14px;
+  color: var(--label-2);
+  font: var(--style-footnote);
+  letter-spacing: var(--track-footnote);
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+}
+
+.ce-render-card strong {
+  color: var(--label);
+  font: var(--style-subhead-em);
+  letter-spacing: var(--track-subhead);
+}
+
+.ce-render-card .is-stale {
+  color: var(--orange);
+}
+
+.ce-render-card > a {
+  position: absolute;
+  bottom: 10px;
+  left: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--label);
+  font: var(--style-footnote-em);
+  text-decoration: none;
+}
+
+.ce-render-fps {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 18px;
+  font: var(--style-subhead-em);
+  letter-spacing: var(--track-subhead);
+}
+
+.clip-confirm .ce-render-hint {
+  font: var(--style-footnote);
+  letter-spacing: var(--track-footnote);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ce-render-card:not(.is-on):hover {
+    background: var(--fill-hover);
+  }
+
+  .ce-render-card > a:hover {
+    text-decoration: underline;
+  }
 }
 
 /* The clip edit's calibrations, one per moment the camera view changed. */

@@ -26,7 +26,6 @@ import { cameraAt, pointsAt, round3, round4, type ClipEdit, type EditItem, type 
 import type { Vec2 } from "./clip-pitch.js";
 import { itemOpacity } from "./clip-scene.js";
 import {
-  renderFpsOf,
   SAME_INSTANT,
   sceneFor,
   type Beats,
@@ -37,10 +36,12 @@ import {
 import { groundDrawingOpacity, groundDrawings, toPitchFor, type GroundDrawing } from "./clip-drawings3d.js";
 import { prepareMoment, type Prepared } from "./clip-scene3d-state.js";
 import { buildTimeline, momentAtOutput, outputAtSource, type Timeline, type TimelinePiece } from "./clip-timeline.js";
-import { sliceTracking, type ClipTracking } from "./clip-tracking.js";
-import { activeFormat, cropAt, outputSize, RATIO_USE, type FollowPath } from "./clip-format.js";
+import { pitchCameraRanges, sliceTracking, type ClipTracking } from "./clip-tracking.js";
+import { activeFormat, cropAt, outputSize, RATIO_USE, type FollowPath, type FormatRatio } from "./clip-format.js";
+import type { Resolution } from "./clip-render-options.js";
 
-export const EDITED_NOTES_VERSION = 1;
+/** 2: the 3D draw rate is one value of the whole video (`video.fps3d`), no longer a `renderFps` per 3D moment (ticket scl-hyt.3). */
+export const EDITED_NOTES_VERSION = 2;
 
 /** Who made an item: the person (the clip edit, the editor's pickers), the director agent, or nobody (a default). */
 export type Author = "person" | "agent" | "default";
@@ -67,7 +68,8 @@ export type NotesClip = {
   clip: { startAt: string; endAt: string; durationSeconds: number };
 };
 
-export type NotesVideo = { file: string; sizeBytes: number; width: number; height: number; fps: number; renderedAt: string };
+/** `fps` is the video's own frame rate (the clip's); `fps3d` how often its 3D moments were drawn, null when it plays none. */
+export type NotesVideo = { file: string; resolution: Resolution; sizeBytes: number; width: number; height: number; fps: number; fps3d: number | null; renderedAt: string };
 
 export type DrawingPoints = { t: number; source: number; points: Point[] };
 
@@ -174,8 +176,10 @@ export const buildEditedNotes = (args: {
   const source = args.source ?? { width: video.width, height: video.height };
   const sourceAspect = source.width / source.height;
   const format = activeFormat(edit);
+  // How much the picture was enlarged for this video's own size (below 1: made smaller, as a draft usually is).
+  const enlarged = (ratio: FormatRatio): number => Math.round((video.height / outputSize(ratio, source).crop.height) * 100) / 100;
   const crop = (at: number) => cropAt(edit, args.follow ?? null, sourceAspect, at);
-  const timeline: Timeline = buildTimeline(edit, scene);
+  const timeline: Timeline = buildTimeline(edit, scene, pitchCameraRanges(tracking));
   const fps = video.fps;
   const totalFrames = Math.max(1, Math.round(timeline.duration * fps));
   const frameTimes = Array.from({ length: totalFrames }, (_, index) => index / fps);
@@ -365,7 +369,6 @@ export const buildEditedNotes = (args: {
       directedByAgent: directed(entry),
       look: { value: entry?.look ?? "grey", author: entry?.look === undefined ? ("default" as const) : ("person" as const) },
       players: { value: entry?.players ?? "solid", author: entry?.players === undefined ? ("default" as const) : ("person" as const) },
-      renderFps: { value: renderFpsOf(entry), author: entry?.renderFps === undefined ? ("default" as const) : ("person" as const) },
       grass: entry?.grass === undefined ? null : { author: "person" as const, ...entry.grass },
       beats: beatsOut(piece, piece.beats),
       // The 3D draws no words of the agent's (ticket scl-7rb.18): an entry's own title, header and callouts never show, so they are not listed.
@@ -415,17 +418,19 @@ export const buildEditedNotes = (args: {
       "What the person (and the director agent) put into this edited video. Times are seconds of the edited video (t, from, to; a span ends where its last frame ends); `source` is the original clip's seconds. Picture points are 0..1 of the video frame, x from the left and y from the top; 3D points are pitch metres on 105 x 68 (x from the left goal line, y from the far touchline). author: person = set in the editor, agent = written by the director agent, default = nobody set it. Format: docs/clip-edited-notes-format.md.",
     video: {
       file: video.file,
+      resolution: video.resolution,
       sizeBytes: video.sizeBytes,
       durationSeconds: t3(timeline.duration),
       width: video.width,
       height: video.height,
       fps: video.fps,
+      fps3d: video.fps3d,
       renderedAt: video.renderedAt,
       // The frame the video was cut to: the clip's own, or a social ratio whose crop frame followed the ball or the person's keys.
       format:
         format === null
-          ? { ratio: "original" as const, use: RATIO_USE.original, frame: null, upscale: 1 }
-          : { ratio: format.ratio, use: RATIO_USE[format.ratio], frame: format.frame, upscale: outputSize(format.ratio, source).upscale },
+          ? { ratio: "original" as const, use: RATIO_USE.original, frame: null, upscale: enlarged("original") }
+          : { ratio: format.ratio, use: RATIO_USE[format.ratio], frame: format.frame, upscale: enlarged(format.ratio) },
     },
     clip: {
       id: clip.id,

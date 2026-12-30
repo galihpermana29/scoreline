@@ -1,5 +1,6 @@
 import { AnimatePresence, motion } from "motion/react";
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react";
+import type { Resolution } from "../../shared/clip-render-options";
+import { Fragment, useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react";
 import {
   clipDownloadUrl,
   clipFileName,
@@ -14,6 +15,8 @@ import {
   editedRatio,
   editedNotesZipUrl,
   editedWatchUrl,
+  videoOf,
+  VIDEO_NAME,
   formatBytes,
   listClips,
   type LibraryClip,
@@ -98,6 +101,10 @@ const countLabel = (count: number): string => (count === 1 ? "1 clip" : `${count
  * out of date on its card and in the player, with a button that renders it
  * again (ticket scl-7rb.24, ClipRenders.tsx).
  *
+ * The 720p Draft video is an item of its own under its clip (ticket
+ * scl-hyt.3), with its own play, save, delete and out-of-date mark; Edit
+ * opens the clip's editor.
+ *
  * Every control is a plain button in DOM order, so the TV remote walks it
  * geometrically like the other browse screens; the two dialogs are
  * aria-modal, which traps the remote inside them, and Back closes the
@@ -116,6 +123,8 @@ export const ClipsScreen = () => {
   const tv = useTvMode();
   const canEdit = !phone && tv !== "on";
   const [playing, setPlaying] = useState<LibraryClip | null>(null);
+  /** The open player belongs to the clip's Draft video, not to the clip's own item. */
+  const [playingDraft, setPlayingDraft] = useState(false);
   const [confirming, setConfirming] = useState<{ clip: LibraryClip; target: Version } | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -288,8 +297,9 @@ export const ClipsScreen = () => {
     refresh();
   };
 
-  const openPlayer = (clip: LibraryClip) => {
+  const openPlayer = (clip: LibraryClip, draft = false) => {
     remember();
+    setPlayingDraft(draft);
     setPlaying(clip);
     refresh();
   };
@@ -311,8 +321,22 @@ export const ClipsScreen = () => {
     setDeleting(true);
     setDeleteError(null);
     try {
-      if (confirming.target === "edited") {
-        await deleteEditedVideo(confirming.clip.id);
+      if (confirming.target === "draft") {
+        await deleteEditedVideo(confirming.clip.id, "draft");
+        setRemoved((current) => new Set([...current, draftKey(confirming.clip)]));
+        setConfirming(null);
+        openers.current.pop();
+        // The item is gone, and its player with it: focus goes to its clip.
+        if (playing !== null) {
+          setPlaying(null);
+          openers.current.pop();
+        }
+        focusClip(confirming.clip.id);
+        refresh();
+        return;
+      }
+      if (confirming.target === "full") {
+        await deleteEditedVideo(confirming.clip.id, "full");
         const kept = { ...confirming.clip, edited: null };
         setConfirming(null);
         restore();
@@ -353,9 +377,11 @@ export const ClipsScreen = () => {
     return () => window.removeEventListener("keydown", onKey);
   });
 
-  const clips = state.status === "ready" ? state.data.clips.filter((clip) => !removed.has(clip.id)).map(withTitle).map(renders.current) : [];
+  const clips = state.status === "ready" ? state.data.clips.filter((clip) => !removed.has(clip.id)).map(withTitle).map(renders.current).map((clip) => (clip.draft != null && removed.has(draftKey(clip)) ? { ...clip, draft: null } : clip)) : [];
   // The open player follows the listing (a render that finished, an edit made elsewhere), not the clip as it was opened.
-  const shown = playing === null ? null : (clips.find((clip) => clip.id === playing.id) ?? renders.current(playing));
+  const followed = playing === null ? null : (clips.find((clip) => clip.id === playing.id) ?? renders.current(playing));
+  // A draft deleted elsewhere leaves nothing for its player to show.
+  const shown = playingDraft && followed?.draft == null ? null : followed;
 
   return (
     <div className="screen screen-padded clips">
@@ -423,9 +449,10 @@ export const ClipsScreen = () => {
         />
       ) : (
         <ul className="clip-list">
-          {clips.map((clip) =>
-            renaming === clip.id ? (
-              <li key={clip.id} className="clip-row">
+          {clips.map((clip) => (
+            <Fragment key={clip.id}>
+            {renaming === clip.id ? (
+              <li className="clip-row">
                 <TitleEditor
                   clip={clip}
                   className="clip-rename"
@@ -443,7 +470,7 @@ export const ClipsScreen = () => {
                 />
               </li>
             ) : (
-            <li key={clip.id} className="clip-row">
+            <li className="clip-row">
               <button className="clip-open" data-open={clip.id} aria-label={`Play ${clipTitle(clip)}, ${whenOf(clip)}`} onClick={() => openPlayer(clip)}>
                 <span className="clip-tile" aria-hidden>
                   <Icon name="play" size={18} />
@@ -454,7 +481,7 @@ export const ClipsScreen = () => {
                     {clipTitle(clip)}{" "}
                     {clip.edited != null ? (
                       <span className={`clip-badge${clip.edited.stale ? " is-stale" : ""}`} title={clip.edited.stale ? "The edited video is out of date" : "Has an edited video"}>
-                        {["Edited", editedRatio(clip), clip.edited.stale ? "out of date" : null].filter((part) => part !== null).join(" · ")}
+                        {["Edited", editedRatio(clip, "full"), clip.edited.stale ? "out of date" : null].filter((part) => part !== null).join(" · ")}
                       </span>
                     ) : null}
                   </span>
@@ -498,10 +525,16 @@ export const ClipsScreen = () => {
               >
                 <Icon name="trash" size={20} />
               </button>
-              <RenderNotice clip={clip} renders={renders} onGone={() => document.querySelector<HTMLElement>(`[data-open="${CSS.escape(clip.id)}"]`)?.focus({ preventScroll: true })} />
+              <RenderNotice clip={clip} resolution="full" renders={renders} onGone={() => focusClip(clip.id)} />
+              {/* A first draft has no item of its own yet: it is announced on its clip. */}
+              {clip.draft == null ? <RenderNotice clip={clip} resolution="draft" renders={renders} onGone={() => focusClip(clip.id)} /> : null}
             </li>
-            ),
-          )}
+            )}
+            {clip.draft != null ? (
+              <DraftRow clip={clip} renders={renders} canEdit={canEdit} onOpen={() => openPlayer(clip, true)} onDelete={() => askDelete(clip, "draft")} />
+            ) : null}
+            </Fragment>
+          ))}
         </ul>
       )}
 
@@ -510,6 +543,7 @@ export const ClipsScreen = () => {
           <ClipPlayer
             key={`player-${shown.id}`}
             clip={shown}
+            draft={playingDraft}
             renders={renders}
             phone={phone}
             canEdit={canEdit}
@@ -542,11 +576,60 @@ export const ClipsScreen = () => {
   );
 };
 
-/** Which file of a package the player shows: the clip as recorded, or its edited video. */
-type Version = "clip" | "edited";
+/** Which file of a package the player shows: the clip as recorded, or one of its edited videos. */
+type Version = "clip" | Resolution;
+
+/** One render of a draft: a later one of the same clip is another item. */
+const draftKey = (clip: LibraryClip): string => `${clip.id}:draft:${clip.draft?.renderedAt ?? ""}`;
+
+const focusClip = (id: string): void => {
+  requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-open="${CSS.escape(id)}"]`)?.focus({ preventScroll: true }));
+};
+
+/** The Draft video as an item of its own, right under the clip it was made from (ticket scl-hyt.3). */
+const DraftRow = ({ clip, renders, canEdit, onOpen, onDelete }: { clip: LibraryClip; renders: ClipRenders; canEdit: boolean; onOpen: () => void; onDelete: () => void }) => {
+  const open = useRef<HTMLButtonElement>(null);
+  const video = videoOf(clip, "draft");
+  if (video === null) return null;
+  const name = `the draft of ${clipTitle(clip)}`;
+  const made = new Date(video.renderedAt).toLocaleString([], { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  return (
+    <li className="clip-row is-draft">
+      <button ref={open} className="clip-open" aria-label={`Play ${name}`} onClick={onOpen}>
+        <span className="clip-tile" aria-hidden>
+          <Icon name="play" size={18} />
+        </span>
+        <span className="clip-text">
+          <span className="clip-title">
+            {clipTitle(clip)}{" "}
+            <span className={`clip-badge${video.stale ? " is-stale" : ""}`} title={video.stale ? "The draft video is out of date" : "The draft video of the clip above"}>
+              {["Draft 720p", editedRatio(clip, "draft"), video.stale ? "out of date" : null].filter((part) => part !== null).join(" · ")}
+            </span>
+          </span>
+          <span className="clip-details">
+            {[`Made ${made}`, video.format !== null ? `${video.format.width}x${video.format.height}` : null, formatBytes(video.sizeBytes)].filter((part) => part !== null).join(" · ")}
+          </span>
+        </span>
+      </button>
+      {canEdit ? (
+        <button className="clip-action" aria-label={`Edit ${clipTitle(clip)}`} title="Edit: open this draft's clip in the editor" onClick={() => navigate(browsePath({ kind: "clip-edit", id: clip.id }))}>
+          <Icon name="edit" size={20} />
+        </button>
+      ) : null}
+      <a className="clip-action" href={editedDownloadUrl(clip, "draft")} download={editedFileName(clip, "draft")} aria-label={`Save ${name} to this device`} title="Save to this device">
+        <Icon name="download" size={20} />
+      </a>
+      <button className="clip-action is-destructive" aria-label={`Delete ${name}`} title="Delete" onClick={onDelete}>
+        <Icon name="trash" size={20} />
+      </button>
+      <RenderNotice clip={clip} resolution="draft" renders={renders} onGone={() => open.current?.focus({ preventScroll: true })} />
+    </li>
+  );
+};
 
 const ClipPlayer = ({
   clip,
+  draft,
   renders,
   phone,
   canEdit,
@@ -555,6 +638,8 @@ const ClipPlayer = ({
   onRename,
 }: {
   clip: LibraryClip;
+  /** Opened from the Draft video's own item: only the draft plays here. */
+  draft: boolean;
   renders: ClipRenders;
   phone: boolean;
   canEdit: boolean;
@@ -567,14 +652,15 @@ const ClipPlayer = ({
   const videoRef = useRef<HTMLVideoElement>(null);
   const toggleRef = useRef<HTMLButtonElement>(null);
   const [paused, setPaused] = useState(false);
-  const hasEdited = clip.edited != null;
+  const hasEdited = !draft && clip.edited != null;
   // The edited video is what the analysis was for: it plays first.
-  const [version, setVersion] = useState<Version>(hasEdited ? "edited" : "clip");
-  const showing: Version = hasEdited ? version : "clip";
-  const src = showing === "edited" ? editedWatchUrl(clip.id, clip.edited?.renderedAt ?? "") : clipVideoUrl(clip.id);
-  const download = showing === "edited" ? { href: editedDownloadUrl(clip), name: editedFileName(clip) } : { href: clipDownloadUrl(clip), name: clipFileName(clip) };
+  const [version, setVersion] = useState<Version>(hasEdited ? "full" : "clip");
+  const showing: Version = draft ? "draft" : hasEdited ? version : "clip";
+  const video = showing === "clip" ? null : videoOf(clip, showing);
+  const src = showing === "clip" ? clipVideoUrl(clip.id) : editedWatchUrl(clip.id, showing, video?.renderedAt ?? "");
+  const download = showing !== "clip" ? { href: editedDownloadUrl(clip, showing), name: editedFileName(clip, showing) } : { href: clipDownloadUrl(clip), name: clipFileName(clip) };
   // The edited video's own shape (a social ratio is portrait or square): the player box takes it.
-  const shape = showing === "edited" && clip.edited?.format != null ? clip.edited.format : null;
+  const shape = video?.format ?? null;
 
   // The remote starts inside the dialog, on the one control it needs most.
   useEffect(() => {
@@ -611,7 +697,7 @@ const ClipPlayer = ({
       >
         <video
           // A re-rendered edited video is a new file behind the same address: a new element loads it from the start (its address carries the render time).
-          key={showing === "edited" ? `edited-${clip.edited?.renderedAt ?? ""}` : "clip"}
+          key={showing === "clip" ? "clip" : `${showing}-${video?.renderedAt ?? ""}`}
           ref={videoRef}
           className="clip-player-video"
           src={src}
@@ -622,7 +708,7 @@ const ClipPlayer = ({
           onPlay={() => setPaused(false)}
           onPause={() => setPaused(true)}
         />
-        {showing === "edited" ? <RenderNotice clip={clip} renders={renders} onGone={() => toggleRef.current?.focus({ preventScroll: true })} /> : null}
+        {showing !== "clip" ? <RenderNotice clip={clip} resolution={showing} renders={renders} onGone={() => toggleRef.current?.focus({ preventScroll: true })} /> : null}
         <div className="clip-player-bar">
           <div className="clip-player-text">
             {renaming ? (
@@ -648,13 +734,13 @@ const ClipPlayer = ({
               </h2>
             )}
             <p>
-              {showing === "edited" && clip.edited != null
+              {showing !== "clip" && video !== null
                 ? [
                     contextOf(clip),
-                    "Edited video",
-                    clip.edited.format != null ? `${editedRatio(clip) ?? "Original"} · ${clip.edited.format.width}x${clip.edited.format.height}` : null,
-                    formatBytes(clip.edited.sizeBytes),
-                    clip.edited.stale ? "out of date" : null,
+                    showing === "draft" ? "Draft video" : "Edited video",
+                    video.format !== null ? `${editedRatio(clip, showing) ?? "Original"} · ${video.format.width}x${video.format.height}` : null,
+                    formatBytes(video.sizeBytes),
+                    video.stale ? "out of date" : null,
                   ]
                     .filter((part): part is string => part !== null && part !== "")
                     .join(" · ")
@@ -664,7 +750,7 @@ const ClipPlayer = ({
           <div className="clip-player-actions">
             {hasEdited ? (
               <span className="clip-version" role="group" aria-label="Version">
-                <button type="button" aria-pressed={showing === "edited"} className={showing === "edited" ? "is-on" : ""} onClick={() => setVersion("edited")}>
+                <button type="button" aria-pressed={showing === "full"} className={showing === "full" ? "is-on" : ""} onClick={() => setVersion("full")}>
                   Edited
                 </button>
                 <button type="button" aria-pressed={showing === "clip"} className={showing === "clip" ? "is-on" : ""} onClick={() => setVersion("clip")}>
@@ -682,17 +768,17 @@ const ClipPlayer = ({
                 Edit
               </button>
             ) : null}
-            {showing === "edited" && clip.edited?.notes === true ? (
+            {showing !== "clip" && video?.notes === true ? (
               <>
-                <a className="button-tinted" href={download.href} download={download.name} title="Save the edited video to this device">
+                <a className="button-tinted" href={download.href} download={download.name} title={`Save the ${VIDEO_NAME[showing]} to this device`}>
                   <Icon name="download" size={16} />
                   Video
                 </a>
                 <a
                   className="button-tinted"
-                  href={editedNotesZipUrl(clip)}
-                  download={editedFileName(clip).replace(/\.mp4$/, ".zip")}
-                  title="Save the edited video with its notes (what was drawn, noted and directed) as one zip"
+                  href={editedNotesZipUrl(clip, showing)}
+                  download={editedFileName(clip, showing).replace(/\.mp4$/, ".zip")}
+                  title={`Save the ${VIDEO_NAME[showing]} with its notes (what was drawn, noted and directed) as one zip`}
                 >
                   <Icon name="download" size={16} />
                   Video + notes
@@ -706,7 +792,7 @@ const ClipPlayer = ({
             )}
             <button className="button-tinted is-destructive" onClick={() => onDelete(showing)}>
               <Icon name="trash" size={16} />
-              {showing === "edited" ? "Delete edited" : "Delete"}
+              {showing === "full" ? "Delete edited" : showing === "draft" ? "Delete draft" : "Delete"}
             </button>
             <button className="close-button" onClick={onClose} aria-label="Close">
               <Icon name="close" size={14} />
@@ -759,11 +845,11 @@ const ConfirmDelete = ({
         exit={{ opacity: 0, scale: 0.98 }}
         transition={{ type: "spring", bounce: 0, duration: 0.3 }}
       >
-        <h2 id="clip-confirm-title">{target === "edited" ? "Delete the edited video?" : "Delete this clip?"}</h2>
+        <h2 id="clip-confirm-title">{target === "clip" ? "Delete this clip?" : `Delete the ${VIDEO_NAME[target]}?`}</h2>
         <p id="clip-confirm-body">
-          {target === "edited"
-            ? `${clipTitle(clip)} · ${whenOf(clip)}. The edited video is removed from the home server; the clip and its clip edit stay, so it can be rendered again.`
-            : `${clipTitle(clip)} · ${lengthOf(clip)} · ${whenOf(clip)}. The video, its description, its clip edit and its edited video are removed from the home server. This cannot be undone.`}
+          {target !== "clip"
+            ? `${clipTitle(clip)} · ${whenOf(clip)}. The ${VIDEO_NAME[target]} is removed from the home server; the clip and its clip edit stay, so it can be rendered again.`
+            : `${clipTitle(clip)} · ${lengthOf(clip)} · ${whenOf(clip)}. The video, its description, its clip edit, its edited video and its draft are removed from the home server. This cannot be undone.`}
         </p>
         {error !== null ? (
           <p className="gate-error" role="alert">
