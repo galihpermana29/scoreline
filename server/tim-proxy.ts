@@ -240,8 +240,10 @@ const timMedia = async (request: Request, hooks: CaptureHooks | null): Promise<R
     "user-agent": BROWSER_UA,
     accept: "*/*",
     // The playlist host's gate: it answers only the play host's origin.
+    // Deliberately no Referer: their page carries `referrer no-referrer`,
+    // so a real browser sends none, and current segment hosts (gumlet.io)
+    // answer 403 to any request that carries one while accepting Origin.
     origin: `https://${playHost}`,
-    referer: `https://${playHost}/`,
   };
   const range = request.headers.get("range");
   if (range !== null) headers.range = range;
